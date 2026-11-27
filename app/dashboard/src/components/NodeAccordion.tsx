@@ -22,6 +22,7 @@ import { useLoaderData } from "react-router-dom";
 import { ReloadIcon } from "./Filters";
 import { NodeModalStatusBadge } from "./NodeModalStatusBadge";
 import { HaproxyPilotRoute } from "./HaproxyPilotRoute";
+import { NodeHosts } from "./NodeHosts";
 import { NodeAccordionForm } from "./NodeAccordionForm";
 import { ChevronDownIcon } from "@heroicons/react/24/outline";
 
@@ -73,6 +74,7 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
       >
         <Button
           variant="ghost"
+          aria-expanded={isOpen}
           w="full"
           justifyContent="space-between"
           onClick={() => onToggle(node.id!)}
@@ -159,8 +161,11 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
                 </Button>
               )}
             </VStack>
-            {isOpen && !node.deletion_pending && admin.is_sudo && node.id != null && (
-              <HaproxyPilotRoute nodeId={node.id} operator={admin.username} />
+            {isOpen && admin.is_sudo && node.id != null && (
+              <>
+                <NodeHosts nodeId={node.id} operator={admin.username} />
+                {!node.deletion_pending && <HaproxyPilotRoute nodeId={node.id} operator={admin.username} />}
+              </>
             )}
             {isOpen && !node.deletion_pending && (
               <NodeAccordionForm
