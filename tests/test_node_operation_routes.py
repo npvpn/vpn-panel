@@ -1,4 +1,4 @@
-"""Edit/Delete отвечают busy409 до изменений, queued lease отменяется."""
+"""Ручные команды принимаются независимо от фонового worker и учёта."""
 
 from __future__ import annotations
 
@@ -36,29 +36,34 @@ def load_route(monkeypatch):
     return route, operations
 
 
-@pytest.mark.parametrize("action", ["delete"])
-def test_busy_operation_blocks_admin_before_database_change(monkeypatch, action):
+def test_delete_is_accepted_during_running_background_operation(monkeypatch):
     route, operations = load_route(monkeypatch)
-    assert hasattr(operations, "node_mutation")
-    executor = Executor()
-    scheduler = NodeOperationScheduler(executor, lambda *_: None, lambda: {}, concurrency=1)
-    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    from app.utils.usage_runtime import UsageState
 
-    def execute(*_args):
-        node = SimpleNamespace(id=7, name="test")
-        with pytest.raises(HTTPException) as exc:
-            if action == "edit":
-                route.modify_node(Mock(), BackgroundTasks(), node, Mock(), Mock())
-            else:
-                route.remove_node(node, Mock(), Mock())
-        assert exc.value.status_code == 409
+    state = UsageState()
+    monkeypatch.setattr(route.node_lifecycle, "usage_state", state)
+    monkeypatch.setattr(operations, "usage_state", state)
+    executor = Executor()
+    scheduler = NodeOperationScheduler(executor, Mock(), lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    node = SimpleNamespace(id=7, name="test", deletion_pending=False, status=NodeStatus.connected)
+    db = Mock()
+    db.get.return_value = node
+
+    def execute(_node_id, kind, _config):
+        if kind is OperationKind.SOFT:
+            assert route.remove_node(node, db, Mock()) == {"deletion_pending": True}
+            assert node.deletion_pending and node.status is NodeStatus.disabled
+            assert not executor.jobs
+            scheduler.check_current(node.id)
+        return True
 
     scheduler.execute = execute
-    future = scheduler.request(7, OperationKind.SOFT)
+    background = scheduler.request(node.id, OperationKind.SOFT)
     executor.run()
-    future.result()
-    route.crud.update_node.assert_not_called()
-    route.crud.remove_node.assert_not_called()
+    assert background.result() is False
+    executor.run()
+    db.commit.assert_called_once()
 
 
 def test_queued_edit_cancels_old_intent_and_does_not_execute_it(monkeypatch):
@@ -130,61 +135,51 @@ def test_collection_during_transport_removal_cannot_refresh_after_edit(monkeypat
     assert any(row["last_success"] == 100 for row in state.snapshot()["nodes"])
 
 
-def test_cancelled_reconnect_future_returns_busy_instead_of_server_error(monkeypatch):
+@pytest.mark.parametrize("deletion_pending", [True, False])
+def test_reconnect_rejects_inactive_node_without_setting_apply_pending(monkeypatch, deletion_pending):
     route, operations = load_route(monkeypatch)
-    from concurrent.futures import Future
+    scheduler = NodeOperationScheduler(Executor(), Mock(), lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    node = SimpleNamespace(id=7, status=NodeStatus.disabled, deletion_pending=deletion_pending)
+    db = Mock()
+    db.get.return_value = node
 
-    future = Future()
-    future.cancel()
-    monkeypatch.setattr(operations, "connect_node", Mock(return_value=future))
     with pytest.raises(HTTPException) as exc:
-        route.reconnect_node(dbnode=SimpleNamespace(id=7), _=Mock())
-    assert exc.value.status_code == 409 and "повторите" in exc.value.detail
+        route.reconnect_node(dbnode=node, db=db, _=Mock())
+    assert exc.value.status_code == 409
+    route.crud.prepare_node_apply.assert_not_called()
+    db.commit.assert_not_called()
+    assert not scheduler.pending(7)
 
 
-def test_accounting_conflict_preserves_queued_reconnect(monkeypatch):
-    """Отказ до изменения БД не должен отменить уже ожидающий reconnect."""
+def test_delete_persists_intent_before_inflight_accounting_finishes(monkeypatch):
     route, operations = load_route(monkeypatch)
-    from app.utils.usage_runtime import UsageState
+    from app.utils.usage_runtime import StaleObservationError, UsageState
 
     state = UsageState()
     epoch = state.observe_nodes({7: "test"})[7]
     release = state.acquire_collection(7, epoch)
     monkeypatch.setattr(route.node_lifecycle, "usage_state", state)
+    monkeypatch.setattr(operations, "usage_state", state)
     executor = Executor()
-    scheduler = NodeOperationScheduler(executor, Mock(), lambda: {}, concurrency=1)
+    execute = Mock()
+    scheduler = NodeOperationScheduler(executor, execute, lambda: {}, concurrency=1)
     monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
-    future = scheduler.request(7, OperationKind.SOFT)
+    node = SimpleNamespace(id=7, name="test", deletion_pending=False, status=NodeStatus.connected)
+    db = Mock()
+    db.get.return_value = node
+    previous = scheduler.request(7, OperationKind.SOFT)
     try:
-        with pytest.raises(HTTPException) as exc:
-            route.remove_node(SimpleNamespace(id=7), Mock(), Mock())
-        assert exc.value.status_code == 409
-        assert not future.cancelled()
-        route.crud.remove_node.assert_not_called()
+        assert route.remove_node(node, db, Mock()) == {"deletion_pending": True}
+        assert node.deletion_pending and node.status is NodeStatus.disabled
+        with pytest.raises(StaleObservationError):
+            state.acquire_collection(7, epoch)
+        executor.run()
+        execute.assert_not_called()
+        assert previous.cancelled() and not executor.jobs
+        db.commit.assert_called_once()
     finally:
         release()
-        executor.run()
-    future.result()
-
-
-@pytest.mark.parametrize("stage", ["database", "transport"])
-def test_failed_mutation_always_releases_accounting_guard(monkeypatch, stage):
-    """Ошибки записи и удаления transport не оставляют ноду занятой."""
-    route, operations = load_route(monkeypatch)
-    from app.utils.usage_runtime import UsageState
-
-    state = UsageState()
-    old = state.observe_nodes({7: "test"})[7]
-    monkeypatch.setattr(route.node_lifecycle, "usage_state", state)
-    scheduler = NodeOperationScheduler(Executor(), Mock(), lambda: {}, concurrency=1)
-    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
-    remove = Mock(side_effect=RuntimeError("transport") if stage == "transport" else None)
-    monkeypatch.setattr(operations, "remove_node", remove)
-    if stage == "database":
-        route.crud.remove_node.side_effect = RuntimeError("database")
-    with pytest.raises(RuntimeError, match=stage):
-        route.remove_node(SimpleNamespace(id=7), Mock(), Mock())
-    fresh = state.observe_nodes({7: "test"})[7]
-    assert fresh != old
-    release = state.acquire_collection(7, fresh)
-    release()
+    executor.run()
+    execute.assert_called_once()
+    assert execute.call_args.args[:2] == (7, OperationKind.DELETE)

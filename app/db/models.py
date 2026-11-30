@@ -661,12 +661,12 @@ class TLS(Base):
 class Node(Base):
     __tablename__ = "nodes"
 
-    id = Column(Integer, primary_key=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name = Column(String(256, collation="NOCASE"), unique=True)
-    address = Column(String(256), unique=False, nullable=False)
-    port = Column(Integer, unique=False, nullable=False)
-    api_port = Column(Integer, unique=False, nullable=False)
-    protocol = Column(
+    address: Mapped[str] = mapped_column(String(256), unique=False, nullable=False)
+    port: Mapped[int] = mapped_column(Integer, unique=False, nullable=False)
+    api_port: Mapped[int] = mapped_column(Integer, unique=False, nullable=False)
+    protocol: Mapped[NodeProtocol] = mapped_column(
         Enum(NodeProtocol),
         nullable=False,
         default=NodeProtocol.rest,
@@ -680,15 +680,16 @@ class Node(Base):
     # Endpoint that may still run Xray while a manual apply is unfinished.
     # Includes its session; target settings can already refer to another server.
     config_apply_endpoint: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    deletion_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
     status: Mapped[NodeStatus] = mapped_column(Enum(NodeStatus), nullable=False, default=NodeStatus.connecting)
-    last_status_change = Column(DateTime, default=datetime.utcnow)
-    message = Column(String(1024), nullable=True)
+    last_status_change: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.utcnow)
+    message: Mapped[str | None] = mapped_column(String(1024))
     created_at = Column(DateTime, default=datetime.utcnow)
     uplink = Column(BigInteger, default=0)
     downlink = Column(BigInteger, default=0)
     user_usages = relationship("NodeUserUsage", back_populates="node", cascade="all, delete-orphan")
     usages = relationship("NodeUsage", back_populates="node", cascade="all, delete-orphan")
-    usage_coefficient = Column(Float, nullable=False, server_default=text("1.0"), default=1)
+    usage_coefficient: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("1.0"), default=1)
     inbounds = relationship(
         "ProxyInbound",
         secondary=node_inbounds_association,

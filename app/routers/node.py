@@ -1,6 +1,5 @@
 import asyncio
 import time
-from concurrent.futures import CancelledError
 from contextlib import contextmanager
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket
@@ -14,7 +13,9 @@ from app.dependencies import get_dbnode, validate_dates
 from app.models.admin import Admin
 from app.models.node import (
     NodeCreate,
+    NodeDeletionPendingError,
     NodeModify,
+    NodeNotFoundError,
     NodeResponse,
     NodeSettings,
     NodesUsageResponse,
@@ -31,8 +32,10 @@ router = APIRouter(tags=["Node"], prefix="/api", responses={401: responses._401,
 def _node_conflict():
     try:
         yield
-    except NodeBusyError as exc:
+    except (NodeBusyError, NodeDeletionPendingError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except NodeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Node not found") from exc
 
 
 def add_host_if_needed(new_node: NodeCreate, db: Session):
@@ -170,18 +173,15 @@ def modify_node(
     return dbnode
 
 
-@router.post("/node/{node_id}/reconnect")
+@router.post("/node/{node_id}/reconnect", responses={409: responses._409})
 def reconnect_node(
     dbnode: DBNode = Depends(get_node),
+    db: Session = Depends(get_db),
     _: Admin = Depends(Admin.check_sudo_admin),
 ):
-    """Trigger a reconnection for the specified node. Only accessible to sudo admins."""
-    future = xray.operations.connect_node(node_id=dbnode.id, force=True, manual=True)
-    if future.done():
-        try:
-            future.result()
-        except (NodeBusyError, CancelledError) as exc:
-            raise HTTPException(status_code=409, detail=str(NodeBusyError())) from exc
+    """Accept a manual reconnection. Only accessible to sudo admins."""
+    with _node_conflict():
+        node_lifecycle.reconnect_node(db, int(dbnode.id))
     return {"detail": "Reconnection task scheduled"}
 
 
@@ -191,13 +191,11 @@ def remove_node(
     db: Session = Depends(get_db),
     admin: Admin = Depends(Admin.check_sudo_admin),
 ):
-    """Delete a node and remove it from xray in the background."""
-    with _node_conflict():
-        node_lifecycle.remove_node(db, dbnode)
-
-    xray.hosts.update()
-    logger.info(f'Node "{dbnode.name}" deleted')
-    return {}
+    """Remove a node from service and schedule its final deletion."""
+    node_name = dbnode.name
+    pending = node_lifecycle.remove_node(db, dbnode)
+    logger.info('Deletion requested for node "%s"', node_name)
+    return {"deletion_pending": pending}
 
 
 @router.get("/nodes/usage", response_model=NodesUsageResponse)

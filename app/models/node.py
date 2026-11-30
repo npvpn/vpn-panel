@@ -33,6 +33,15 @@ class NodeStatus(str, Enum):
     disabled = "disabled"
 
 
+class NodeNotFoundError(LookupError):
+    pass
+
+
+class NodeDeletionPendingError(RuntimeError):
+    def __init__(self):
+        super().__init__("Нода уже удаляется")
+
+
 class NodeProtocol(str, Enum):
     rest = "rest"
     rpyc = "rpyc"
@@ -140,6 +149,7 @@ class NodeResponse(Node):
     xray_version: str | None = None
     status: NodeStatus
     message: str | None = None
+    deletion_pending: bool = False
     inbounds: list[str] = []
     role: NodeRole = NodeRole.direct
     cascade_routes: list[CascadeRouteModel] = []

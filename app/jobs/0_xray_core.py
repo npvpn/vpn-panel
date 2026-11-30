@@ -31,10 +31,13 @@ def _should_force_reconnect(node_id: int, status: NodeStatus, now: float) -> boo
     return False
 
 
-def _recover_pending_nodes(node_ids):
+def _recover_pending_nodes(node_ids, *, deleting=False):
     for node_id in node_ids:
         try:
-            xray.operations.apply_node(node_id, recover=True)
+            if deleting:
+                xray.operations.delete_node(node_id, recover=True)
+            else:
+                xray.operations.apply_node(node_id, recover=True)
         except Exception:
             # Durable pending remains available for the next tick. One failed
             # admission must not abort other nodes or startup job registration.
@@ -63,13 +66,16 @@ def core_health_check():
     with GetDB() as db:
         dbnodes = crud.get_nodes(db=db, enabled=True, include_pending=True)
 
-    _recover_pending_nodes(node.id for node in dbnodes if node.config_apply_pending is True)
+    _recover_pending_nodes((node.id for node in dbnodes if node.deletion_pending), deleting=True)
+    _recover_pending_nodes(
+        node.id for node in dbnodes if node.config_apply_pending is True and not node.deletion_pending
+    )
     reconnects_scheduled = 0
     max_reconnects = max(1, XRAY_NODE_MAX_CONCURRENT_CONNECTS)
 
     for dbnode in dbnodes:
         node_id = dbnode.id
-        if dbnode.config_apply_pending is True:
+        if dbnode.deletion_pending or dbnode.config_apply_pending is True:
             continue
 
         node = xray.nodes.get(node_id)
@@ -153,13 +159,17 @@ def start_core():
         dbnodes = crud.get_nodes(db=db, enabled=True, include_pending=True)
         node_ids = []
         pending_ids = []
+        deleting_ids = []
         for dbnode in dbnodes:
-            if dbnode.config_apply_pending is True:
+            if dbnode.deletion_pending:
+                deleting_ids.append(dbnode.id)
+            elif dbnode.config_apply_pending is True:
                 pending_ids.append(dbnode.id)
             else:
                 node_ids.append(dbnode.id)
                 crud.update_node_status(db, dbnode, NodeStatus.connecting)
 
+    _recover_pending_nodes(deleting_ids, deleting=True)
     _recover_pending_nodes(pending_ids)
     xray.operations.connect_nodes(node_ids)
 

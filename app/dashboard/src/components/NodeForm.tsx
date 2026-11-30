@@ -92,7 +92,7 @@ export const NodeForm: NodeFormType = ({
   const exitNodes = useMemo(
     () =>
       (allNodes || []).filter(
-        (n) => n.role === "exit" && typeof n.id === "number"
+        (n) => n.role === "exit" && !n.deletion_pending && typeof n.id === "number"
       ),
     [allNodes]
   );

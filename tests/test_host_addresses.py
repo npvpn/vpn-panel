@@ -118,3 +118,17 @@ def test_host_has_bs_node_static_address_counts_disabled_bs_node():
 def test_host_has_bs_node_ignores_disabled_bs_node_when_addresses_come_from_nodes():
     host = _host("", [_node("10.0.0.2", NodeStatus.disabled, node_id=2, is_bs=True)])
     assert host_has_bs_node(host) is False
+
+
+def test_deleting_nodes_are_excluded_from_dynamic_addresses():
+    live = _node("192.0.2.1", NodeStatus.connected, node_id=1)
+    withdrawing = _node("192.0.2.2", NodeStatus.disabled, node_id=2, is_bs=True)
+    withdrawing.deletion_pending = True
+    assert resolve_host_addresses(_host("", [live, withdrawing])) == [live.address]
+    assert resolve_host_node_ids(_host("", [live, withdrawing])) == [1]
+
+    # A static hostname can still reach the previous endpoint while it drains.
+    # Its existing BS policy must continue to apply during that interval.
+    static = _host("existing.example.com", [withdrawing])
+    assert resolve_host_addresses(static) == ["existing.example.com"]
+    assert host_has_bs_node(static)

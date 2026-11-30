@@ -1,9 +1,9 @@
 import _thread
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,7 +14,7 @@ from app.models.node import NodeProtocol, NodeStatus
 from app.models.user import UserResponse
 from app.utils.concurrency import get_node_executor, threaded_function
 from app.utils.usage_runtime import usage_state
-from app.xray.node import XRayNode
+from app.xray.node import ReSTXRayNode, XRayNode
 from app.xray.node_config import node_config_json, node_has_inbound
 from app.xray.node_operations import NodeOperationScheduler, NodeOperationSuperseded, OperationKind
 from config import (
@@ -54,6 +54,8 @@ def _get_ready_nodes():
     """
     ready = []
     for node in list(xray.nodes.values()):
+        if getattr(node, "_superseded", False) is True:
+            continue
         try:
             if hasattr(node, "_started"):
                 is_started = bool(getattr(node, "_started"))
@@ -519,6 +521,8 @@ _node_scheduler_lock = threading.Lock()
 
 
 def _execute_node_operation(node_id, kind, config_factory):
+    if kind == OperationKind.DELETE:
+        return _delete_node_impl(node_id)
     if kind == OperationKind.APPLY:
         return _apply_node_impl(node_id, config_factory)
     # A previous failed apply can leave the old endpoint in the registry.
@@ -529,6 +533,8 @@ def _execute_node_operation(node_id, kind, config_factory):
         scheduler.check_current(node_id)
         with GetDB() as db:
             dbnode = crud.get_node_by_id(db, node_id)
+            if dbnode is not None and getattr(dbnode, "deletion_pending", False) is True:
+                return False
             pending = dbnode is not None and getattr(dbnode, "config_apply_pending", False) is True
         if pending:
             apply_node(node_id)
@@ -552,10 +558,6 @@ def get_node_scheduler() -> NodeOperationScheduler:
         return _node_scheduler
 
 
-def node_mutation(node_id):
-    return get_node_scheduler().mutation(node_id)
-
-
 def apply_node(node_id: int, *, accounting=None, recover: bool = False):
     state = accounting if accounting is not None else usage_state
     scheduler = get_node_scheduler()
@@ -564,7 +566,11 @@ def apply_node(node_id: int, *, accounting=None, recover: bool = False):
             # Health/startup snapshots can precede a completed acknowledgement.
             with GetDB() as db:
                 dbnode = crud.get_node_by_id(db, node_id)
-                if dbnode is None or not dbnode.config_apply_pending:
+                if (
+                    dbnode is None
+                    or not dbnode.config_apply_pending
+                    or getattr(dbnode, "deletion_pending", False) is True
+                ):
                     return None
             if scheduler.pending(node_id):
                 return None
@@ -572,6 +578,108 @@ def apply_node(node_id: int, *, accounting=None, recover: bool = False):
         future = scheduler.prepare_apply(node_id, priority=not recover)
         state.when_idle(node_id, lambda: scheduler.ready(node_id, future))
     return future
+
+
+def delete_node(node_id: int, *, accounting=None, recover: bool = False):
+    state = accounting if accounting is not None else usage_state
+    scheduler = get_node_scheduler()
+    with scheduler.metadata(node_id):
+        if recover:
+            with GetDB() as db:
+                dbnode = crud.get_node_by_id(db, node_id)
+                if dbnode is None or not dbnode.deletion_pending:
+                    return
+        state.pause(node_id)
+        future = scheduler.prepare_priority(node_id, OperationKind.DELETE)
+        if not recover:
+            # Publish the disabled view before this command can delete the row.
+            _refresh_hosts_after_delete(node_id)
+        state.when_idle(node_id, lambda: scheduler.ready(node_id, future))
+
+
+def _refresh_hosts_after_delete(node_id: int) -> None:
+    try:
+        xray.hosts.update()
+    except Exception:
+        # An empty cache rebuilds on the next read.
+        xray.hosts.clear()
+        logger.exception("Failed to refresh subscription hosts after node deletion: node_id=%s", node_id)
+
+
+@dataclass(frozen=True)
+class _TransportEndpoint:
+    id: int
+    address: str
+    port: int
+    api_port: int
+    protocol: NodeProtocol
+    usage_coefficient: float
+
+
+def _transport_from_endpoint(node_id: int, dbnode: "DBNode", endpoint: dict):
+    return add_node(
+        _TransportEndpoint(
+            id=node_id,
+            address=endpoint["address"],
+            port=endpoint["port"],
+            api_port=endpoint["api_port"],
+            protocol=NodeProtocol(endpoint["protocol"]),
+            usage_coefficient=dbnode.usage_coefficient,
+        )
+    )
+
+
+def _retire_deleted_transport(node_id: int, dbnode: "DBNode") -> None:
+    with _node_lifecycle_lock(node_id):
+        try:
+            transport = xray.nodes.get(node_id)
+            if transport is None:
+                # A panel restart closes local transports but leaves REST Xray running.
+                endpoint = dbnode.config_apply_endpoint
+                if endpoint is None:
+                    endpoint = {
+                        "address": dbnode.address,
+                        "port": dbnode.port,
+                        "api_port": dbnode.api_port,
+                        "protocol": dbnode.protocol,
+                        "control_session_id": dbnode.control_session_id,
+                    }
+                session = endpoint.get("control_session_id")
+                if endpoint["protocol"] == NodeProtocol.rest and session and not endpoint.get("stopped"):
+                    transport = _transport_from_endpoint(node_id, dbnode, endpoint)
+                    transport.adopt_control_session(session)
+            if isinstance(transport, ReSTXRayNode):
+                transport.stop_owned_session()
+        except Exception:
+            logger.exception("Could not stop the node's previously owned session: node_id=%s", node_id)
+        finally:
+            release_node_transport(node_id)
+
+
+def _delete_node_impl(node_id: int) -> bool:
+    scheduler = get_node_scheduler()
+    try:
+        with GetDB() as db:
+            dbnode = crud.get_node_by_id(db, node_id)
+            if dbnode is None or not dbnode.deletion_pending:
+                return False
+        # The existing accounting lease has already written its delta.
+        _retire_deleted_transport(node_id, dbnode)
+        with scheduler.metadata(node_id), GetDB() as db:
+            dbnode = crud.get_node_by_id(db, node_id)
+            if dbnode is None or not dbnode.deletion_pending:
+                return False
+            crud.remove_node(db, dbnode)
+            usage_state.resume(node_id)
+    except Exception:
+        with scheduler.metadata(node_id), GetDB() as db:
+            dbnode = crud.get_node_by_id(db, node_id)
+            if dbnode is not None and dbnode.deletion_pending:
+                dbnode.message = "Could not finish node deletion"
+                db.commit()
+        raise
+    _refresh_hosts_after_delete(node_id)
+    return True
 
 
 def _stop_apply_endpoint(node_id, dbnode, old_endpoint):
@@ -584,12 +692,7 @@ def _stop_apply_endpoint(node_id, dbnode, old_endpoint):
         # The registry can contain a transport for another saved target;
         # reconstruct from durable metadata, never from the latest PUT.
         remove_node(node_id, invalidate_slot=False)
-        source = SimpleNamespace(
-            id=node_id,
-            usage_coefficient=dbnode.usage_coefficient,
-            **{**old_endpoint, "protocol": NodeProtocol(old_endpoint["protocol"])},
-        )
-        transport = add_node(source)
+        transport = _transport_from_endpoint(node_id, dbnode, old_endpoint)
     elif transport is None:
         transport = add_node(dbnode)
     if isinstance(saved_session, str) and saved_session:
@@ -645,6 +748,8 @@ def _apply_node_impl(node_id, config_factory):
             if dbnode is None:
                 usage_state.resume(node_id)
                 return False
+            if getattr(dbnode, "deletion_pending", False) is True:
+                return False
             disabled = dbnode.status == NodeStatus.disabled
             endpoint = getattr(dbnode, "config_apply_endpoint", None)
             target = {key: getattr(dbnode, key, None) for key in ("address", "port", "api_port", "protocol")}
@@ -652,9 +757,13 @@ def _apply_node_impl(node_id, config_factory):
         scheduler.check_current(node_id)
         changed_endpoint = old_endpoint is not None and any(old_endpoint[key] != target[key] for key in target)
         was_stopped = old_endpoint is not None and old_endpoint.get("stopped", False)
-        if (disabled or changed_endpoint) and not was_stopped:
+        if disabled and not was_stopped:
             _stop_apply_endpoint(node_id, dbnode, old_endpoint)
-        remove_node(node_id, invalidate_slot=False)
+        if changed_endpoint and not disabled:
+            # The old server may be unreachable or still serving existing clients.
+            release_node_transport(node_id)
+        else:
+            remove_node(node_id, invalidate_slot=False)
         scheduler.check_current(node_id)
         if not disabled:
             if not _record_apply_endpoint(node_id, target):
@@ -718,6 +827,16 @@ def remove_node(node_id: int, *, invalidate_slot: bool = True):
                     pass
 
 
+def release_node_transport(node_id: int) -> None:
+    with _node_lifecycle_lock(node_id):
+        node = xray.nodes.pop(node_id, None)
+        if node is not None:
+            try:
+                node.release_local()
+            except Exception:
+                logger.exception("Failed to release previous local transport: node_id=%s", node_id)
+
+
 def release_remote_nodes() -> None:
     if _node_scheduler is not None:
         _node_scheduler.shutdown(wait=True)
@@ -747,7 +866,7 @@ def _persist_control_session(node_id: int, session_id: str | None, *, endpoint=N
         db.commit()
 
 
-def add_node(dbnode: "DBNode"):
+def add_node(dbnode: "DBNode | _TransportEndpoint"):
     # Replace local object only — do not invalidate the connect slot of the caller
     # (connect_node may already hold it after Edit wiped xray.nodes).
     node_id = int(dbnode.id)
@@ -924,11 +1043,11 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                 blocked_user_ids = _blocked_user_ids(db, node_id)
 
         get_node_scheduler().check_current(node_id)
-        if not dbnode:
+        if not dbnode or getattr(dbnode, "deletion_pending", False) is True:
             return
 
         if dbnode.status == NodeStatus.disabled:
-            remove_node(dbnode.id)
+            remove_node(dbnode.id, invalidate_slot=False)
             logger.info(f"[connect_node] skip disabled node_id={dbnode.id}")
             return
 

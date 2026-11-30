@@ -66,6 +66,7 @@ export const NodeSchema = z.object({
     .nullable()
     .optional(),
   message: z.string().nullable().optional(),
+  deletion_pending: z.boolean().optional(),
   add_as_new_host: z.boolean().optional(),
   usage_coefficient: z.number().or(z.string().transform((v) => parseFloat(v))),
   inbounds: z.array(z.string()).optional(),
@@ -127,7 +128,7 @@ export type NodeStore = {
   updateNode: (node: NodeType) => Promise<unknown>;
   reconnectNode: (node: NodeType) => Promise<unknown>;
   deletingNode?: NodeType | null;
-  deleteNode: () => Promise<unknown>;
+  deleteNode: () => Promise<{ deletion_pending?: boolean }>;
   setDeletingNode: (node: NodeType | null) => void;
 };
 

@@ -1,3 +1,6 @@
+from threading import Lock
+
+
 class MemoryStorage:
     def __init__(self):
         self._data = {}
@@ -46,6 +49,7 @@ class DictStorage(dict):
     def __init__(self, update_func):
         super().__init__()
         self.update_func = update_func
+        self._update_lock = Lock()
 
     def __getitem__(self, key):
         if not self:
@@ -84,4 +88,8 @@ class DictStorage(dict):
         return super().get(key, default)
 
     def update(self):
-        self.update_func(self)
+        with self._update_lock:
+            updated: dict = {}
+            self.update_func(updated)
+            super().clear()
+            super().update(updated)

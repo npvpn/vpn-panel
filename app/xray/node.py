@@ -592,6 +592,12 @@ class ReSTXRayNode:
 
         return res
 
+    def stop_owned_session(self) -> None:
+        """Stop the saved session without taking control of an unrelated server."""
+        if self._session_id:
+            self._ensure_peer_cert()
+            self.make_request("/stop", timeout=XRAY_NODE_REST_STOP_TIMEOUT)
+
     def stop(self):
         self._ensure_control_session()
 
@@ -719,6 +725,15 @@ class RPyCXRayNode:
             del self.connection
         except AttributeError:
             pass
+
+    def release_local(self) -> None:
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            del self.connection
+            # RPyC 6 close() waits for a synchronous HANDLE_CLOSE reply.
+            # Tear down the socket locally when retiring an unreachable peer.
+            if not connection.closed:
+                connection._cleanup()
 
     def connect(self):
         self.disconnect()

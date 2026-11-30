@@ -21,11 +21,12 @@ class OperationKind(IntEnum):
     RESTART = 1
     HARD = 2
     APPLY = 3
+    DELETE = 4
 
 
 class NodeBusyError(RuntimeError):
-    def __init__(self):
-        super().__init__("Нода занята текущей операцией; повторите после её завершения")
+    def __init__(self, message: str = "Нода занята текущей операцией; повторите после её завершения"):
+        super().__init__(message)
 
 
 class NodeOperationSuperseded(RuntimeError):
@@ -113,7 +114,12 @@ class NodeOperationScheduler:
 
     def _admit(self, node_id: int, kind: OperationKind, manual: bool) -> Future:
         active = self._active.get(node_id)
-        if active is not None and not active.cancel_requested and not active.future.cancelled() and not manual:
+        if (
+            active is not None
+            and not active.cancel_requested
+            and not active.future.cancelled()
+            and (not manual or active.kind is OperationKind.DELETE)
+        ):
             self._outcomes[(kind.name.lower(), "coalesced")] += 1
             return active.future
         pending = self._waiting.get(node_id)
@@ -220,6 +226,33 @@ class NodeOperationScheduler:
     def check_current(self, node_id: int) -> None:
         if not self.is_current(node_id):
             raise NodeOperationSuperseded()
+
+    def prepare_priority(self, node_id: int, kind: OperationKind) -> Future:
+        """Replace older intent, keeping the physical slot until its worker exits."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("node scheduler shutdown")
+            active = self._active.get(node_id)
+            waiting = self._waiting.get(node_id)
+            if kind is OperationKind.DELETE:
+                for candidate in (waiting, active):
+                    if (
+                        candidate is not None
+                        and candidate.kind is kind
+                        and not candidate.cancel_requested
+                        and not candidate.future.cancelled()
+                    ):
+                        return candidate.future
+            cancelled = self._cancel_queued(node_id)
+            if active is not None:
+                active.cancel_requested = True
+                active.wake.set()
+            self._blocked.add(node_id)
+            future = self._admit(node_id, kind, manual=True)
+            self._waiting.move_to_end(node_id, last=False)
+        for old in cancelled:
+            old.cancel()
+        return future
 
     def _prepare_apply(self, node_id: int, *, priority: bool = True) -> Future:
         active = self._active.get(node_id)

@@ -52,7 +52,15 @@ from app.db.models import (
 )
 from app.models.admin import AdminCreate, AdminModify, AdminPartialModify
 from app.models.bot import apply_bot_settings_fallback
-from app.models.node import NodeCreate, NodeModify, NodeRole, NodeStatus, NodeUsageResponse
+from app.models.node import (
+    NodeCreate,
+    NodeDeletionPendingError,
+    NodeModify,
+    NodeNotFoundError,
+    NodeRole,
+    NodeStatus,
+    NodeUsageResponse,
+)
 from app.models.proxy import ProxyHost as ProxyHostModify
 from app.models.settings import PANEL_SETTING_KEYS
 from app.models.user import (
@@ -2139,7 +2147,7 @@ def get_nodes(
     if enabled:
         criterion = Node.status != NodeStatus.disabled
         if include_pending:
-            criterion = or_(criterion, Node.config_apply_pending.is_(True))
+            criterion = or_(criterion, Node.config_apply_pending.is_(True), Node.deletion_pending.is_(True))
         query = query.filter(criterion)
 
     return query.all()
@@ -2269,6 +2277,22 @@ def remove_node(db: Session, dbnode: Node) -> Node:
     return dbnode
 
 
+def prepare_node_apply(dbnode: Node) -> None:
+    if dbnode.deletion_pending:
+        raise NodeDeletionPendingError()
+    was_stopped = dbnode.status == NodeStatus.disabled and not dbnode.config_apply_pending
+    dbnode.config_apply_pending = True
+    if dbnode.config_apply_endpoint is None:
+        dbnode.config_apply_endpoint = {
+            "address": dbnode.address,
+            "port": dbnode.port,
+            "api_port": dbnode.api_port,
+            "protocol": dbnode.protocol.value,
+            "control_session_id": dbnode.control_session_id,
+            "stopped": was_stopped,
+        }
+
+
 def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool = True) -> Node:
     """
     Updates an existing node with new information.
@@ -2283,18 +2307,11 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool =
     """
     # Dependency resolution may have loaded this instance before the previous
     # APPLY acknowledged it. FOR UPDATE is a current read on MySQL as well.
-    db.refresh(dbnode, with_for_update=True)
-    was_stopped = dbnode.status == NodeStatus.disabled and not dbnode.config_apply_pending
-    dbnode.config_apply_pending = True
-    if dbnode.config_apply_endpoint is None:
-        dbnode.config_apply_endpoint = {
-            "address": dbnode.address,
-            "port": dbnode.port,
-            "api_port": dbnode.api_port,
-            "protocol": dbnode.protocol.value,
-            "control_session_id": dbnode.control_session_id,
-            "stopped": was_stopped,
-        }
+    current = db.get(Node, dbnode.id, populate_existing=True, with_for_update=True)
+    if current is None:
+        raise NodeNotFoundError()
+    dbnode = current
+    prepare_node_apply(dbnode)
     if any(
         getattr(modify, key) is not None and getattr(modify, key) != getattr(dbnode, key)
         for key in ("address", "port", "api_port", "protocol")
@@ -2327,6 +2344,8 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool =
         dbnode.message = None
     else:
         dbnode.status = NodeStatus.connecting
+        dbnode.last_status_change = datetime.utcnow()
+        dbnode.message = None
 
     if modify.usage_coefficient:
         dbnode.usage_coefficient = modify.usage_coefficient

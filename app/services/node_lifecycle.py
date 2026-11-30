@@ -1,64 +1,76 @@
-"""Изменение ноды исключает переподключение и необратимый сбор статистики."""
+"""Ручное сохранение настроек и приём команд управления нодой."""
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from datetime import datetime
 
-from app import logger, xray
+from app import xray
 from app.db import Session, crud
 from app.db.models import Node
-from app.models.node import NodeModify
-from app.utils.usage_runtime import UsageBusyError, usage_state
-from app.xray.node_operations import NodeBusyError
+from app.models.node import NodeDeletionPendingError, NodeModify, NodeNotFoundError, NodeStatus
+from app.utils.usage_runtime import usage_state
+from app.xray.node_operations import NodeBusyError, NodeOperationScheduler
+
+
+def _retire_transport(node_id: int) -> None:
+    transport = xray.nodes.get(node_id)
+    if transport is not None:
+        vars(transport)["_superseded"] = True
 
 
 @contextmanager
-def _mutation(node_id: int):
-    try:
-        # Check accounting first: a rejected edit must not cancel a reconnect.
-        with usage_state.mutation(node_id), xray.operations.node_mutation(node_id):
-            try:
-                yield
-            finally:
-                usage_state.retire_node(node_id)
-    except UsageBusyError as exc:
-        raise NodeBusyError() from exc
+def _save_apply(db: Session, node_id: int, scheduler: NodeOperationScheduler):
+    # The caller holds metadata through commit, admission and any response read.
+    with scheduler.edit(node_id), usage_state.edit(node_id):
+        yield
+        db.commit()
+        _retire_transport(node_id)
+    xray.operations.apply_node(node_id, accounting=usage_state)
 
 
 def modify_node(db: Session, dbnode: Node, modified_node: NodeModify, schedule: Callable[..., None]) -> Node:
     node_id = int(dbnode.id)
     scheduler = xray.operations.get_node_scheduler()
     with scheduler.metadata(node_id):
-        with scheduler.edit(node_id), usage_state.edit(node_id):
+        with _save_apply(db, node_id, scheduler):
             updated = crud.update_node(db, dbnode, modified_node, commit=False)
-            db.commit()
-            transport = xray.nodes.get(node_id)
-            if transport is not None:
-                vars(transport)["_superseded"] = True
-        # Commit and admission belong to one save. Refresh can fail after commit
-        # without letting the superseded worker acknowledge the new settings.
-        xray.operations.apply_node(node_id, accounting=usage_state)
-    db.refresh(updated)
+        db.refresh(updated)
     return updated
 
 
-def remove_node(db: Session, dbnode: Node) -> None:
+def reconnect_node(db: Session, node_id: int) -> None:
+    scheduler = xray.operations.get_node_scheduler()
+    with scheduler.metadata(node_id), _save_apply(db, node_id, scheduler):
+        current = db.get(Node, node_id, populate_existing=True, with_for_update=True)
+        if current is None:
+            raise NodeNotFoundError()
+        if current.deletion_pending:
+            raise NodeDeletionPendingError()
+        if current.status == NodeStatus.disabled:
+            raise NodeBusyError("Сначала включите ноду")
+        crud.prepare_node_apply(current)
+        current.status = NodeStatus.connecting
+        current.last_status_change = datetime.utcnow()
+        current.message = None
+
+
+def remove_node(db: Session, dbnode: Node) -> bool:
     node_id = int(dbnode.id)
-    with _mutation(node_id):
-        paused = usage_state.is_paused(node_id)
-        try:
-            crud.remove_node(db, dbnode)
-        except BaseException:
-            db.rollback()
-            if paused:
-                try:
-                    # Re-admit while mutation still excludes a concurrent save.
-                    # Dispatch happens when the mutation guard is released.
-                    xray.operations.apply_node(node_id, accounting=usage_state, recover=True)
-                except Exception:
-                    logger.exception("Failed to recover pending apply after delete failure: node_id=%s", node_id)
-            raise
+    scheduler = xray.operations.get_node_scheduler()
+    with scheduler.metadata(node_id):
+        current = db.get(Node, node_id, populate_existing=True, with_for_update=True)
+        if current is None:
+            return False
+        if current.deletion_pending:
+            # Release the row lock before waking the executor.
+            db.commit()
         else:
-            try:
-                xray.operations.remove_node(node_id)
-            finally:
-                usage_state.resume(node_id)
+            with usage_state.edit(node_id):
+                current.deletion_pending = True
+                current.config_apply_pending = False
+                current.status = NodeStatus.disabled
+                current.message = None
+                db.commit()
+                _retire_transport(node_id)
+        xray.operations.delete_node(node_id, accounting=usage_state)
+        return True

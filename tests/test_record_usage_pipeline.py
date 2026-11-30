@@ -300,41 +300,58 @@ def test_queued_retired_collection_does_not_reset_or_write(pipeline, monkeypatch
     assert remote.calls == 0
 
 
-@pytest.mark.parametrize("action", ["delete"])
-def test_node_mutation_is_busy_until_collected_delta_is_written(pipeline, monkeypatch, action):
-    """Изменять владельца/коэффициент между reset и SQL нельзя."""
+def test_delete_after_reset_waits_for_the_real_usage_write(pipeline, monkeypatch):
+    """SQL-строка остаётся доступной до завершения уже начатого учёта."""
     from unittest.mock import Mock
 
-    from fastapi import BackgroundTasks, HTTPException
-
+    from app.db.models import Node as DBNode
+    from app.db.models import NodeUserUsage, User
+    from app.models.node import NodeResponse
     from app.utils.usage_runtime import UsageState
+    from app.xray.host_addresses import resolve_host_addresses, resolve_host_node_ids
+    from app.xray.node_operations import NodeOperationScheduler
     from tests.test_node_operation_routes import load_route
+    from tests.test_node_operations import Executor
 
-    job, _engine = pipeline
+    job, engine = pipeline
     route, operations = load_route(monkeypatch)
     state = UsageState()
     monkeypatch.setattr(job, "usage_state", state)
-    # Keep the read model and lifecycle service on the same process registry.
     monkeypatch.setattr(route.node_lifecycle, "usage_state", state)
-    from app.xray.node_operations import NodeOperationScheduler
-    from tests.test_node_operations import Executor
+    monkeypatch.setattr(operations, "usage_state", state)
+    executor = Executor()
+    control = NodeOperationScheduler(executor, operations._execute_node_operation, lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: control)
+    monkeypatch.setattr(operations, "GetDB", lambda: Session(engine))
+    refreshed = []
 
-    monkeypatch.setattr(operations, "get_node_scheduler", lambda: NodeOperationScheduler(Executor(), Mock(), Mock()))
-    monkeypatch.setattr(operations, "remove_node", Mock())
+    def refresh():
+        with Session(engine) as db:
+            current = db.get(DBNode, 1)
+            nodes = [current] if current is not None else []
+            refreshed.append(
+                (
+                    resolve_host_addresses(SimpleNamespace(address="", nodes=nodes)),
+                    resolve_host_node_ids(SimpleNamespace(address="static.example.com", nodes=nodes)),
+                )
+            )
+
+    route.xray.hosts.update.side_effect = refresh
     reset_finished, release_write = threading.Event(), threading.Event()
-    monkeypatch.setattr(job, "xray", SimpleNamespace(api=API(None), nodes={1: Node(API(1))}))
+    remote = API(1)
+    monkeypatch.setattr(job, "xray", SimpleNamespace(api=API(None), nodes={1: Node(remote)}))
     original = job._record_user_node
 
     def write(params, node_id, *args):
         if node_id == 1:
             reset_finished.set()
-            assert release_write.wait(3)
+            assert release_write.wait(5)
         return original(params, node_id, *args)
 
     monkeypatch.setattr(job, "_record_user_node", write)
     errors = []
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        monkeypatch.setattr(job, "get_usage_executor", lambda: executor)
+    with ThreadPoolExecutor(max_workers=2) as usage_executor:
+        monkeypatch.setattr(job, "get_usage_executor", lambda: usage_executor)
 
         def run():
             try:
@@ -345,21 +362,27 @@ def test_node_mutation_is_busy_until_collected_delta_is_written(pipeline, monkey
         thread = threading.Thread(target=run)
         thread.start()
         try:
-            assert reset_finished.wait(2), errors
-            node = SimpleNamespace(id=1, name="node1", status=NodeStatus.disabled)
-            route.crud.update_node.return_value = node
-            with pytest.raises(HTTPException) as exc:
-                if action == "edit":
-                    route.modify_node(SimpleNamespace(), BackgroundTasks(), node, Mock(), Mock())
-                else:
-                    route.remove_node(node, Mock(), Mock())
-            assert exc.value.status_code == 409
-            route.crud.update_node.assert_not_called()
-            route.crud.remove_node.assert_not_called()
+            assert reset_finished.wait(5), errors
+            with Session(engine) as db:
+                node = db.get(DBNode, 1)
+                assert route.remove_node(node, db, Mock()) == {"deletion_pending": True}
+                assert NodeResponse.model_validate(node).deletion_pending and node.status == NodeStatus.disabled
+            assert refreshed == [([], [1])]
+            assert not executor.jobs
         finally:
             release_write.set()
-            thread.join(4)
+            thread.join(5)
     assert not errors and not thread.is_alive()
+    assert remote.calls == 1 and len(executor.jobs) == 1
+    with Session(engine) as db:
+        assert db.get(User, 1).used_traffic == 100
+        assert db.query(NodeUserUsage.used_traffic).filter_by(node_id=1).scalar() == 100
+        assert db.get(DBNode, 1).deletion_pending
+    executor.run()
+    assert refreshed == [([], [1]), ([], [])]
+    with Session(engine) as db:
+        assert db.get(DBNode, 1) is None
+        assert db.get(User, 1).used_traffic == 100
 
 
 def test_edit_after_reset_writes_old_delta_once_before_apply(pipeline, monkeypatch):
