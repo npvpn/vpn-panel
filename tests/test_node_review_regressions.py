@@ -826,6 +826,7 @@ def test_recovered_delete_stops_only_the_persisted_rest_session(monkeypatch, nod
 
     def restore(node):
         assert (node.address, node.port, node.api_port) == ("192.0.2.1", 3, 4)
+        restored.address, restored.port = node.address, node.port
         ops.xray.nodes[node.id] = restored
         return restored
 
@@ -888,3 +889,46 @@ def test_put_reads_the_response_under_the_delete_guard(monkeypatch):
     monkeypatch.setattr(scheduler, "metadata", metadata)
     db.refresh.side_effect = refresh
     assert lifecycle.modify_node(db, row, Mock(), Mock()) is row
+
+
+@pytest.mark.parametrize("port", [62050, 62060])
+def test_delete_adopts_saved_session_only_for_matching_transport_after_failed_hard_connect(monkeypatch, port):
+    _, ops, _, _, _ = arrange(monkeypatch)
+    import app.xray.node as node_module
+
+    transport = node_module.ReSTXRayNode.__new__(node_module.ReSTXRayNode)
+    transport.address = "192.0.2.1"
+    transport.port = port
+    transport._session_id = "saved-session"
+    transport._node_certfile = None
+    transport._reset_local_state = lambda: setattr(transport, "_session_id", None)
+    transport._ensure_peer_cert = Mock()
+    transport.release_local = Mock()
+    transport.make_request = Mock(side_effect=node_module.NodeAPIError(0, "disconnect failed"))
+    cert = Mock(side_effect=TimeoutError("certificate fetch failed"))
+    monkeypatch.setattr(node_module, "fetch_server_certificate", cert)
+    with pytest.raises(TimeoutError, match="certificate fetch failed"):
+        transport.connect()
+    assert transport._session_id is None
+    transport.make_request.reset_mock(side_effect=True)
+    ops.xray.nodes[7] = transport
+
+    row = SimpleNamespace(
+        config_apply_endpoint={
+            "address": "192.0.2.1",
+            "port": 62050,
+            "api_port": 62051,
+            "protocol": "rest",
+            "control_session_id": "saved-session",
+        }
+    )
+    ops._retire_deleted_transport(7, row)
+
+    if port == 62050:
+        assert transport._session_id == "saved-session"
+        assert [call.args for call in transport.make_request.call_args_list] == [("/stop",)]
+    else:
+        assert transport._session_id is None
+        transport.make_request.assert_not_called()
+    transport.release_local.assert_called_once()
+    assert 7 not in ops.xray.nodes

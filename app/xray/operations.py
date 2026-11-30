@@ -633,20 +633,25 @@ def _retire_deleted_transport(node_id: int, dbnode: "DBNode") -> None:
     with _node_lifecycle_lock(node_id):
         try:
             transport = xray.nodes.get(node_id)
-            if transport is None:
-                # A panel restart closes local transports but leaves REST Xray running.
-                endpoint = dbnode.config_apply_endpoint
-                if endpoint is None:
-                    endpoint = {
-                        "address": dbnode.address,
-                        "port": dbnode.port,
-                        "api_port": dbnode.api_port,
-                        "protocol": dbnode.protocol,
-                        "control_session_id": dbnode.control_session_id,
-                    }
-                session = endpoint.get("control_session_id")
-                if endpoint["protocol"] == NodeProtocol.rest and session and not endpoint.get("stopped"):
+            endpoint = dbnode.config_apply_endpoint
+            if endpoint is None:
+                endpoint = {
+                    "address": dbnode.address,
+                    "port": dbnode.port,
+                    "api_port": dbnode.api_port,
+                    "protocol": dbnode.protocol,
+                    "control_session_id": dbnode.control_session_id,
+                }
+            session = endpoint.get("control_session_id")
+            if endpoint["protocol"] == NodeProtocol.rest and session and not endpoint.get("stopped"):
+                # A restart loses the transport. A failed HARD can leave it without a session.
+                if transport is None:
                     transport = _transport_from_endpoint(node_id, dbnode, endpoint)
+                if (
+                    isinstance(transport, ReSTXRayNode)
+                    and transport.address == endpoint["address"]
+                    and transport.port == endpoint["port"]
+                ):
                     transport.adopt_control_session(session)
             if isinstance(transport, ReSTXRayNode):
                 transport.stop_owned_session()
