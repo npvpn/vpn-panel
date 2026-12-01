@@ -1089,6 +1089,7 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
             if adopt is not None:
                 adopt(saved_session)
 
+        hard_session_started = False
         for attempt in range(1, retries + 1):
             get_node_scheduler().check_current(node_id)
             _connect_semaphore.acquire()
@@ -1103,23 +1104,28 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                 )
 
                 if force:
-                    config_json = prepare_config_json()
-                    # HARD: first attempt (or no local session) → new REST session + /restart.
-                    # Later retries keep session and only /restart — avoids takeover storm when
-                    # /connect succeeded but /restart timed out on a large config upload.
-                    if has_session and attempt > 1:
+                    # Reuse only a session established by this HARD operation.
+                    # A TLS failure can leave an older session intact.
+                    if hard_session_started and has_session:
                         logger.debug(
                             f'[connect_node] HARD decision node_id={node_id} ("{dbnode.name}"): '
                             f"reuse session → /restart only (no /connect)"
                         )
-                        node.restart(config_json=config_json)
+                        node.restart(config_json=prepare_config_json())
                     else:
                         logger.debug(
                             f'[connect_node] HARD decision node_id={node_id} ("{dbnode.name}"): '
                             f"cleanup local session → /connect → /restart (Xray will stop)"
                         )
+                        # Offline nodes retry before loading users. Prepare the config
+                        # before /connect, which can stop the remote Xray on takeover.
+                        peer_certificate = node.fetch_peer_certificate()
+                        get_node_scheduler().check_current(node_id)
+                        config_json = prepare_config_json()
+                        get_node_scheduler().check_current(node_id)
                         _cleanup_node_connection(node)
-                        node.connect()
+                        node.connect(peer_certificate=peer_certificate)
+                        hard_session_started = True
                         get_node_scheduler().check_current(node_id)
                         node.restart(config_json=config_json)
                     logger.debug(

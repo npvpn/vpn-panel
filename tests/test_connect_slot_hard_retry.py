@@ -6,6 +6,8 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.xray.node_operations import NodeOperationScheduler
 
 for _name, _module in list(sys.modules.items()):
@@ -94,8 +96,8 @@ def test_add_node_does_not_invalidate_connect_slot():
     assert not operations.is_connect_in_progress(6)
 
 
-def test_hard_retry_reuses_session_without_second_connect():
-    """After /connect ok + /restart write timeout, attempt 2 must only /restart."""
+@pytest.mark.parametrize("failed_probes", [0, 1, 3])
+def test_hard_connect_builds_config_after_tls_probe_and_reuses_session(failed_probes):
     dbnode = MagicMock()
     dbnode.id = 149
     dbnode.name = "usnyc"
@@ -103,11 +105,28 @@ def test_hard_retry_reuses_session_without_second_connect():
     dbnode.inbounds = []
 
     node = MagicMock()
-    node._session_id = None
+    node._session_id = "old-session"
+    steps = []
+    remaining_failures = failed_probes
 
-    def connect_side_effect():
-        node._session_id = "sess-after-connect"
+    def probe():
+        nonlocal remaining_failures
+        if remaining_failures:
+            remaining_failures -= 1
+            steps.append("timeout")
+            raise ConnectionError("certificate timeout")
+        steps.append("probe")
+        return "peer certificate"
 
+    def build():
+        steps.append("build")
+        return MagicMock()
+
+    def connect_side_effect(**kwargs):
+        steps.append("connect")
+        node._session_id = "new-session"
+
+    node.fetch_peer_certificate.side_effect = probe
     node.connect.side_effect = connect_side_effect
     node.restart.side_effect = [Exception("write timed out"), None]
     node.get_version.return_value = "26.3.27"
@@ -124,7 +143,7 @@ def test_hard_retry_reuses_session_without_second_connect():
         patch.object(operations, "_cascade_kwargs", return_value={"role": "direct"}),
         patch.object(operations, "_blocked_user_ids", return_value=set()),
         patch.object(operations, "_cleanup_node_connection") as cleanup,
-        patch.object(operations, "XRAY_NODE_CONNECT_RETRIES", 2),
+        patch.object(operations, "XRAY_NODE_CONNECT_RETRIES", 3),
         patch.object(operations, "XRAY_NODE_CONNECT_RETRY_DELAY", 0),
     ):
         sem.acquire = MagicMock()
@@ -134,11 +153,21 @@ def test_hard_retry_reuses_session_without_second_connect():
         crud.get_node_by_id.return_value = dbnode
         xray_mod.nodes = {149: node}
 
-        operations._connect_node_impl(149, config=MagicMock(), force=True)
+        result = operations._connect_node_impl(149, force=True, config_factory=build)
 
-    assert node.connect.call_count == 1
-    assert node.restart.call_count == 2
-    assert cleanup.call_count == 1
+    if failed_probes == 3:
+        assert result is False
+        assert steps == ["timeout"] * 3
+        assert node._session_id == "old-session"
+        cleanup.assert_not_called()
+        node.connect.assert_not_called()
+        node.restart.assert_not_called()
+    else:
+        assert result is True
+        assert steps == ["timeout"] * failed_probes + ["probe", "build", "connect"]
+        cleanup.assert_called_once_with(node)
+        node.connect.assert_called_once_with(peer_certificate="peer certificate")
+        assert node.restart.call_count == 2
 
 
 def test_manual_hard_reconnect_waits_for_active_soft_connect():
@@ -163,7 +192,7 @@ def test_manual_hard_reconnect_waits_for_active_soft_connect():
         assert allow_soft_finish.wait(5), "soft connect did not finish"
         return True
 
-    def hard_connect():
+    def hard_connect(**kwargs):
         hard_connect_started.set()
         node._session_id = "hard-session"
 
@@ -295,7 +324,7 @@ def test_node_connects_respect_parallelism_limit():
         node._session_id = None
         node.get_version.return_value = "26.3.27"
 
-        def connect(*, _node=node):
+        def connect(*, _node=node, **kwargs):
             nonlocal active, peak_active
             with active_lock:
                 active += 1

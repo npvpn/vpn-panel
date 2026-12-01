@@ -322,19 +322,22 @@ def test_newer_session_publication_wins_over_inflight_write():
     assert stored["session_id"] == "new-session"
 
 
-def test_connect_publishes_new_session_and_release_local_does_not():
+@pytest.mark.parametrize("peer_certificate", [None, "PREFETCHED"])
+def test_connect_publishes_new_session_and_release_local_does_not(peer_certificate):
     node = _make_node()
     node._session_id = None
     seen = []
     node.set_control_session_listener(seen.append)
 
     with (
-        patch("app.xray.node.fetch_server_certificate", return_value="CERT"),
-        patch("app.xray.node.string_to_temp_file", return_value=MagicMock(name="certfile")),
+        patch("app.xray.node.fetch_server_certificate", return_value="CERT") as fetch,
+        patch("app.xray.node.string_to_temp_file", return_value=MagicMock(name="certfile")) as write_cert,
         patch.object(node, "make_request", return_value={"session_id": "22222222-2222-2222-2222-222222222222"}),
     ):
-        node.connect()
+        node.connect(peer_certificate=peer_certificate)
 
+    assert fetch.call_count == (1 if peer_certificate is None else 0)
+    write_cert.assert_called_once_with(peer_certificate or "CERT")
     assert seen == ["22222222-2222-2222-2222-222222222222"]
     node.release_local()
     assert seen == ["22222222-2222-2222-2222-222222222222"]

@@ -636,7 +636,8 @@ def test_edit_after_restart_response_skips_old_grpc_readiness(monkeypatch):
     api.assert_not_called()
 
 
-def test_rpyc_connect_does_not_retry_after_edit(monkeypatch):
+@pytest.mark.parametrize("peer_certificate", [None, "PREFETCHED"])
+def test_rpyc_connect_does_not_retry_after_edit(monkeypatch, peer_certificate):
     from app.xray import node as module
     from app.xray.node_operations import NodeOperationSuperseded
 
@@ -648,7 +649,8 @@ def test_rpyc_connect_does_not_retry_after_edit(monkeypatch):
     executor = Executor()
     scheduler = NodeOperationScheduler(executor, Mock(), lambda: {}, concurrency=1)
     legacy._operation_check = lambda: scheduler.check_current(7)
-    monkeypatch.setattr(module, "fetch_server_certificate", Mock(return_value="CERT"))
+    fetch = Mock(return_value="CERT")
+    monkeypatch.setattr(module, "fetch_server_certificate", fetch)
     monkeypatch.setattr(module, "string_to_temp_file", Mock(return_value=SimpleNamespace(name="cert")))
     conn = Mock()
 
@@ -663,13 +665,15 @@ def test_rpyc_connect_does_not_retry_after_edit(monkeypatch):
 
     def execute(*_args):
         with pytest.raises(NodeOperationSuperseded):
-            legacy.connect()
+            legacy.connect(peer_certificate=peer_certificate)
 
     scheduler.execute = execute
     future = scheduler.request(7, OperationKind.HARD)
     executor.run()
     future.result()
     connect.assert_called_once()
+    assert fetch.call_count == (1 if peer_certificate is None else 0)
+    assert legacy._node_cert == (peer_certificate or "CERT")
 
 
 @pytest.mark.parametrize("failed_save", [False, True])

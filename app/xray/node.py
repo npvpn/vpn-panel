@@ -444,7 +444,11 @@ class ReSTXRayNode:
         logger.debug(f"[node.session] no local session ({self._node_tag()}); calling /connect")
         self.connect()
 
-    def connect(self):
+    def fetch_peer_certificate(self) -> str:
+        _check_operation(self)
+        return fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+
+    def connect(self, *, peer_certificate: str | None = None):
         _check_operation(self)
         old = self._session_tag()
         if self._session_id:
@@ -456,9 +460,10 @@ class ReSTXRayNode:
         self._reset_local_state()
 
         self._close_temp_file(getattr(self, "_node_certfile", None))
-        self._node_cert = fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
-        self._node_certfile = string_to_temp_file(self._node_cert)
-        self.session.verify = self._node_certfile.name
+        self._node_cert = peer_certificate if peer_certificate is not None else self.fetch_peer_certificate()
+        certfile = string_to_temp_file(self._node_cert)
+        self._node_certfile = certfile
+        self.session.verify = certfile.name
 
         logger.debug(
             f"[node.session] POST /connect ({self._node_tag()}, previous {old}) — "
@@ -491,7 +496,7 @@ class ReSTXRayNode:
         _check_operation(self)
         if getattr(self, "_node_cert", None):
             return
-        cert = fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+        cert = self.fetch_peer_certificate()
         self._close_temp_file(getattr(self, "_node_certfile", None))
         certfile = string_to_temp_file(cert)
         self._node_certfile = certfile
@@ -735,14 +740,19 @@ class RPyCXRayNode:
             if not connection.closed:
                 connection._cleanup()
 
-    def connect(self):
+    def fetch_peer_certificate(self) -> str:
+        _check_operation(self)
+        return fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+
+    def connect(self, *, peer_certificate: str | None = None):
         self.disconnect()
 
         tries = 0
         while True:
             _check_operation(self)
             tries += 1
-            self._node_cert = fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+            self._node_cert = peer_certificate if peer_certificate is not None else self.fetch_peer_certificate()
+            peer_certificate = None
             self._node_certfile = string_to_temp_file(self._node_cert)
             _check_operation(self)
             conn = rpyc.ssl_connect(
@@ -924,7 +934,10 @@ class XRayNode:
     def started(self) -> bool:
         raise NotImplementedError
 
-    def connect(self) -> None:
+    def fetch_peer_certificate(self) -> str:
+        raise NotImplementedError
+
+    def connect(self, *, peer_certificate: str | None = None) -> None:
         raise NotImplementedError
 
     def disconnect(self) -> None:
