@@ -24,11 +24,12 @@ inbound_tag, а внутри — список словарей БЕЗ host_id (�
 import time
 from datetime import UTC, datetime
 
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app import logger, scheduler
 from app.db import GetDB, crud
-from app.db.models import ProxyHost
+from app.db.models import ManagedRoute, ProxyHost
+from app.services.managed_host_routes import host_available
 from app.services.xray_templates import composition_classifier
 from app.subscription.address_context_builder import day_index
 from app.xray.address_policy import ARCHIVE_RETENTION_DAYS
@@ -74,7 +75,11 @@ def snapshot_host_composition() -> None:
         # хост (N+1) в джобе, которая крутится каждый час (NPVPN-2072).
         hosts = (
             db.query(ProxyHost)
-            .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes))
+            .options(
+                selectinload(ProxyHost.nodes),
+                selectinload(ProxyHost.balancer_nodes),
+                joinedload(ProxyHost.managed_route).joinedload(ManagedRoute.entry_node),
+            )
             .filter(ProxyHost.is_disabled.isnot(True))
             .all()
         )
@@ -85,7 +90,7 @@ def snapshot_host_composition() -> None:
                 db,
                 epoch,
                 host.id,
-                [] if composite else _host_payload(host),
+                [] if composite or not host_available(host) else _host_payload(host),
                 is_composite=composite,
                 is_hidden=bool(host.is_hidden),
             )

@@ -26,6 +26,7 @@ import { RHFInput } from "./RHFInput";
 import { hostItemSchema, hostsFormSchema } from "./schema";
 
 export const EMPTY_HOST: z.infer<typeof hostItemSchema> = {
+  managed_route_id: null,
   host: "",
   sni: "",
   port: null,
@@ -106,7 +107,7 @@ export const AddHostForm: FC<Props> = ({
 
   useEffect(() => {
     const tag = defaultInboundTag || inboundTags[0] || "";
-    if (tag) {
+    if (tag && !form.getValues("hosts.0.managed_route_id")) {
       form.setValue("hosts.0.inbound_tag", tag);
     }
   }, [defaultInboundTag, inboundTags, form]);
@@ -122,6 +123,7 @@ export const AddHostForm: FC<Props> = ({
     name: "hosts.0.inbound_tag",
   });
 
+  const routeId = useWatch({ control: form.control, name: "hosts.0.managed_route_id" });
   const remark = useWatch({ control: form.control, name: "hosts.0.remark" });
   const isPlaceholder = useWatch({ control: form.control, name: "hosts.0.is_placeholder" });
 
@@ -168,6 +170,7 @@ export const AddHostForm: FC<Props> = ({
                   <Box as="span" alignSelf="center">
                     <Switch
                       aria-label={t("hostsDialog.placeholder")}
+                      isDisabled={!!routeId}
                       isChecked={field.value}
                       onChange={(e) => field.onChange(e.target.checked)}
                     />
@@ -180,6 +183,7 @@ export const AddHostForm: FC<Props> = ({
               <Select
                 size="sm"
                 aria-label={t("hostsDialog.selectInbound") ?? undefined}
+                isDisabled={!!routeId}
                 value={inboundTag || ""}
                 onChange={(e) =>
                   form.setValue("hosts.0.inbound_tag", e.target.value, {
@@ -187,6 +191,7 @@ export const AddHostForm: FC<Props> = ({
                   })
                 }
               >
+                {inboundTag && !inboundTags.includes(inboundTag) && <option value={inboundTag}>{inboundTag}</option>}
                 {inboundTags.map((tag) => (
                   <option key={tag} value={tag}>
                     {tag}
@@ -227,6 +232,7 @@ export const AddHostForm: FC<Props> = ({
                 inputProps={{
                   size: "sm",
                   borderRadius: "4px",
+                  isReadOnly: !!routeId,
                   "aria-label": "Address",
                 }}
               />

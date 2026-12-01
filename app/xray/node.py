@@ -172,6 +172,7 @@ class ReSTXRayNode:
 
         # Реальный набор тегов инбаундов ноды; заполняется после успешного
         # start/restart (NPVPN-1779), None до первого коннекта.
+        self.excluded_inbound_tags: set[str] = set()
         self.inbound_tags: set[str] | None = None
 
     def _recreate_session(self):
@@ -487,7 +488,7 @@ class ReSTXRayNode:
         res = self.make_request("/", timeout=XRAY_NODE_REST_INFO_TIMEOUT)
         return res.get("core_version")
 
-    def pilot_request(self, session_id: str, path: str, **params):
+    def pilot_request(self, session_id: str, path: str, *, _timeout: int = XRAY_NODE_REST_INFO_TIMEOUT, **params):
         """Use the existing peer certificate and session without modifying Xray ownership."""
         certfile = getattr(self, "_node_certfile", None)
         if not session_id or self._session_id != session_id or not certfile or getattr(self, "_superseded", False):
@@ -498,7 +499,7 @@ class ReSTXRayNode:
                 json={"session_id": session_id, **params},
                 verify=certfile.name,
                 allow_redirects=False,
-                timeout=XRAY_NODE_REST_INFO_TIMEOUT,
+                timeout=_timeout,
             )
             if res.status_code != 200:
                 raise NodeAPIError(res.status_code, res.json().get("detail", "Node rejected request"))
@@ -736,6 +737,7 @@ class RPyCXRayNode:
 
         # Реальный набор тегов инбаундов ноды; заполняется после успешного
         # start/restart (NPVPN-1779), None до первого коннекта.
+        self.excluded_inbound_tags: set[str] = set()
         self.inbound_tags: set[str] | None = None
 
     def disconnect(self):
@@ -932,6 +934,7 @@ class XRayNode:
     # __new__ возвращает ReSTXRayNode/RPyCXRayNode, но для mypy это остаётся типом
     # XRayNode — атрибут/методы нужно продублировать здесь (см. те же в реализациях).
     inbound_tags: set[str] | None = None
+    excluded_inbound_tags: set[str]
     address: str
 
     # Тела не вызываются: __new__ всегда возвращает ReST/RPyC-реализацию.

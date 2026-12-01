@@ -24,6 +24,7 @@ from app.models.node import (
 from app.models.proxy import ProxyHost
 from app.services import node_lifecycle
 from app.services.node_host_memberships import get_node_host_memberships
+from app.services.route_node_changes import RouteNodeConflict
 from app.utils import responses
 from app.xray.node_operations import NodeBusyError
 
@@ -34,7 +35,7 @@ router = APIRouter(tags=["Node"], prefix="/api", responses={401: responses._401,
 def _node_conflict():
     try:
         yield
-    except (NodeBusyError, NodeDeletionPendingError) as exc:
+    except (NodeBusyError, NodeDeletionPendingError, RouteNodeConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except NodeNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Node not found") from exc

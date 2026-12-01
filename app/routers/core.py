@@ -10,6 +10,7 @@ from app import xray
 from app.db import Session, crud, get_db
 from app.models.admin import Admin
 from app.models.core import CoreStats, MasterInbounds
+from app.services.route_catalog import validate_managed_bindings
 from app.utils import responses
 from app.xray import XRayConfig
 from config import XRAY_JSON
@@ -104,12 +105,19 @@ def get_core_config(admin: Admin = Depends(Admin.check_sudo_admin)) -> dict:
 
 
 @router.put("/core/config", responses={403: responses._403})
-def modify_core_config(payload: dict, admin: Admin = Depends(Admin.check_sudo_admin)) -> dict:
+def modify_core_config(
+    payload: dict, admin: Admin = Depends(Admin.check_sudo_admin), db: Session = Depends(get_db)
+) -> dict:
     """Modify the core configuration and restart the core."""
     try:
         config = XRayConfig(payload, api_port=xray.config.api_port)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err))
+
+    try:
+        validate_managed_bindings(db, config)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
     xray.config = config
     with open(XRAY_JSON, "w") as f:

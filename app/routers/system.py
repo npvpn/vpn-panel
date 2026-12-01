@@ -4,11 +4,12 @@ from app import __version__, xray
 from app.db import Session, crud, get_db
 from app.models.admin import Admin
 from app.models.host_injection import InjectionPreview, InjectionPreviewRequest
-from app.models.proxy import ProxyHost, ProxyInbound, ProxyTypes
+from app.models.proxy import ManagedHostOption, ProxyHost, ProxyInbound, ProxyTypes
 from app.models.system import SystemStats
 from app.models.user import UserStatus
 from app.services import xray_templates as xray_templates_service
 from app.services.address_history import LocationComposition, location_members
+from app.services.managed_host_routes import list_host_options
 from app.utils import responses
 from app.utils.system import cpu_usage, memory_usage, realtime_bandwidth
 
@@ -101,6 +102,11 @@ def _host_response(db, *, exclude_placeholders: bool = False):
                 view.template_injection = None
             result[tag].append(view)
     return result
+
+
+@router.get("/managed-routes/host-options", response_model=list[ManagedHostOption])
+def managed_route_host_options(db: Session = Depends(get_db), admin: Admin = Depends(Admin.check_sudo_admin)):
+    return list_host_options(db)
 
 
 @router.get("/hosts", response_model=dict[str, list[ProxyHost]], responses={403: responses._403})

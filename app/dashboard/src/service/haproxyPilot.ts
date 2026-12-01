@@ -103,7 +103,7 @@ export function errorDetail(error: unknown) {
 }
 
 // getRandomValues also works on plain HTTP in a local panel installation.
-function operationId() {
+export function operationId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;

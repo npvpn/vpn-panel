@@ -77,6 +77,7 @@ function flattenHosts(hosts: HostsDict | null | undefined) {
       ...host,
       // NPVPN-2044: id с бэкенда переносим в host_id — имя `id` в форме занято
       // ключом useFieldArray, см. комментарий в hostsDialog/schema.tsx.
+      managed_route_id: host.managed_route_id ?? null,
       host_id: typeof id === "number" ? id : undefined,
       inbound_tag,
       order: typeof host.order === "number" ? host.order : 0,
@@ -301,6 +302,7 @@ export const HostsDialog: FC = () => {
       return setHosts(payload)
         .then(() => {
           queryClient.resetQueries(nodeHostsQueryKey);
+          void queryClient.invalidateQueries("managed-routes");
           toast({
             title: t("hostsDialog.savedSuccess"),
             status: "success",

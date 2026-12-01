@@ -5,12 +5,13 @@ from dataclasses import dataclass
 from time import monotonic
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, load_only, selectinload
+from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 
 from app import logger
 from app.db.models import Bot, CascadeRoute, Node, ProxyHost
 from app.models.host_injection import SELECTION_SECONDS
 from app.models.node import NodeHostInventory, NodeHostMembership, NodeHostRole, NodeHostSource, NodeRole
+from app.services.managed_host_routes import publishable
 from app.services.xray_templates import build_template_lookup, get_active_bodies
 from app.subscription.host_candidates import compose_endpoints
 from app.xray.host_addresses import entry_nodes_by_address, host_allowed_for_bot, resolve_host_addresses
@@ -54,6 +55,15 @@ def _candidate(host, node_id, exits, lookup, incomplete):
         entry = by_address.get(address)
         endpoint_roles = _entry_roles(node_id, (entry.id,), tag, selected, exits) if entry is not None else set()
         endpoints.append(_Endpoint(host.id, endpoint_roles | linked))
+    route = host.managed_route
+    if route is not None:
+        configured = set()
+        if route.entry_node_id == node_id:
+            configured.add("entry")
+        if route.exit_node_id == node_id:
+            configured.add("exit")
+        endpoints = [_Endpoint(host.id, configured)] if publishable(route) else []
+
     try:
         injection = resolve_host_injection(host.host_injection, lookup(host.client_config_id))
     except ValueError:
@@ -69,7 +79,7 @@ def _candidate(host, node_id, exits, lookup, incomplete):
         "blocked": False,  # The configured pool precedes per-user usage limits and pins.
         "endpoints": endpoints,
         "configured": configured,
-        "explicit": node_id in entries or node_id in linked_ids,
+        "explicit": bool(configured) if route is not None else node_id in entries or node_id in linked_ids,
     }
 
 
@@ -130,6 +140,7 @@ def get_node_host_memberships(db: Session, node_id: int, active_inbounds: set[st
                 ProxyHost.client_config_id,
                 ProxyHost.balancer_nodes_source,
             ),
+            joinedload(ProxyHost.managed_route),
             selectinload(ProxyHost.nodes).load_only(Node.id, Node.address, Node.status),
             selectinload(ProxyHost.balancer_nodes).load_only(Node.id, Node.address, Node.status),
             selectinload(ProxyHost.bots).load_only(Bot.username),

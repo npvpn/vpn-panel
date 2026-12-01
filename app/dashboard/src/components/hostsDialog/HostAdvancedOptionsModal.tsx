@@ -53,6 +53,7 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
 }) => {
   const { t, index } = advancedOptionsProps;
   const form = useFormContext<HostsForm>();
+  const routeId = useWatch({control:form.control, name:`hosts.${index}.managed_route_id`});
   const isPlaceholder = useWatch({ control: form.control, name: `hosts.${index}.is_placeholder` });
 
   const [snapshot, setSnapshot] = useState<HostValues | null>(null);
@@ -80,6 +81,7 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
           shouldDirty: true,
         });
       });
+      form.setValue(`hosts.${index}.manual_route_fields`, snapshot.manual_route_fields);
       form.clearErrors(`hosts.${index}`);
     }
   };
@@ -190,6 +192,7 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
                 render={({ field }) => (
                   <Switch
                     aria-label={t("hostsDialog.placeholder")}
+                    isDisabled={!!routeId}
                     isChecked={field.value}
                     onChange={(e) => field.onChange(e.target.checked)}
                   />

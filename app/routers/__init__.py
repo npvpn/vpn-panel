@@ -10,6 +10,7 @@ from . import (
     haproxy_pilot,
     home,
     managed,
+    managed_routes,
     memory,
     node,
     settings,
@@ -37,6 +38,7 @@ routers: list[APIRouter] = [
     user.router,
     user_activity.router,
     haproxy_pilot.router,
+    managed_routes.router,
     home.router,
     xray_templates.router,  # type: ignore[has-type]
 ]

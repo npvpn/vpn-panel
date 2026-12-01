@@ -12,6 +12,8 @@ cascade_config копирует входной конфиг (base_config.copy() 
 
 from __future__ import annotations
 
+from app.xray.route_bindings import binding_conflicts
+
 CASCADE_CLIENT_FLOW = "xtls-rprx-vision"
 CASCADE_FINGERPRINT = "chrome"
 
@@ -128,7 +130,17 @@ def build_burst_observatory() -> dict:
     }
 
 
-def cascade_config(base_config, *, role, cascade_clients=None, entry_routes=None, strategy="random"):
+def cascade_config(
+    base_config,
+    *,
+    role,
+    cascade_clients=None,
+    entry_routes=None,
+    strategy="random",
+    excluded_tags=(),
+    managed_entry_tags=(),
+    managed_bindings=(),
+):
     """Добавить каскадную часть конфига по роли ноды.
 
     role="exit"  → в указанные каталожные инбаунды дописать служебный cascade-client.
@@ -136,7 +148,14 @@ def cascade_config(base_config, *, role, cascade_clients=None, entry_routes=None
     role="direct"/нет данных → вернуть base_config без изменений.
     Базовые inbounds/outbounds/routing сохраняются — каскад только добавляется.
     """
-    if role == "exit" and cascade_clients:
+    excluded = set(excluded_tags)
+    if managed_bindings:
+        excluded.update(binding_conflicts(base_config["inbounds"], managed_bindings))
+    if excluded:
+        base_config = base_config.copy()
+        base_config["inbounds"] = [ib for ib in base_config["inbounds"] if ib.get("tag") not in excluded]
+
+    if role in ("entry", "exit") and cascade_clients:
         cfg = base_config.copy()
         # Один служебный uuid на выходную ноду (конфиг строится per-node), поэтому
         # дубликат inbound_tag отображается на тот же uuid — first-wins безопасно.
@@ -147,7 +166,7 @@ def cascade_config(base_config, *, role, cascade_clients=None, entry_routes=None
             _inject_cascade_client(ib, uuid_by_tag[ib.get("tag")]) if ib.get("tag") in uuid_by_tag else ib
             for ib in cfg["inbounds"]
         ]
-        return cfg
+        base_config = cfg
 
     if role == "entry" and entry_routes:
         cfg = base_config.copy()
@@ -167,6 +186,8 @@ def cascade_config(base_config, *, role, cascade_clients=None, entry_routes=None
 
         routing = cfg.setdefault("routing", {})
         has_balancer = False
+        managed = set(managed_entry_tags)
+        managed_rules = []
         for entry_tag, group in groups.items():
             # уникальные outbound-теги группы, сохраняя порядок.
             selector = []
@@ -187,7 +208,28 @@ def cascade_config(base_config, *, role, cascade_clients=None, entry_routes=None
             else:
                 # одиночный exit на инбаунд — прежнее поведение.
                 # Same append-after invariant applies (see comment above).
-                routing["rules"] = routing.get("rules", []) + [build_routing_rule(group[0])]
+                rule = build_routing_rule(group[0])
+                if entry_tag in managed:
+                    managed_rules.append(rule)
+                else:
+                    routing["rules"] = routing.get("rules", []) + [rule]
+
+        if managed_rules:
+            # First-match routing: scope copies of the original blackhole policies
+            # to managed entries, then claim all their other traffic. Original
+            # rules retain their relative order for API, legacy and adjacent tags.
+            deny_outbounds = {ob["tag"] for ob in cfg["outbounds"] if ob.get("protocol") == "blackhole"}
+            base_rules = routing.get("rules", [])
+            deny_rules = []
+            for rule in base_rules:
+                if rule.get("outboundTag") not in deny_outbounds:
+                    continue
+                applicable = managed.intersection(rule["inboundTag"]) if rule.get("inboundTag") else managed
+                if applicable:
+                    deny = {**rule, "inboundTag": sorted(applicable)}
+                    deny.pop("ruleTag", None)
+                    deny_rules.append(deny)
+            routing["rules"] = deny_rules + managed_rules + base_rules
 
         # 3) observatory только для ping/load-стратегий и только если есть балансировщики.
         if has_balancer:

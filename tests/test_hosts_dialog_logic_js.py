@@ -508,3 +508,8 @@ def test_changed_inbound_stays_visible_under_original_filter():
     assert _visible(
         ([_host(inbound="OLD")], {"inboundFilter": "OLD"}), ([_host(inbound="NEW")], {"inboundFilter": "OLD"})
     ) == [[0], [0]]
+
+
+def test_managed_route_forms():
+    suite = _HARNESS.with_name("managed_routes.test.mjs")
+    subprocess.run([_NODE, "--test", str(suite)], check=True, timeout=30)

@@ -470,6 +470,53 @@ class CascadeRoute(Base):
     exit_node = relationship("Node", foreign_keys=[exit_node_id])
 
 
+class ManagedRoute(Base):
+    """Confirmed public route and the Xray configuration used by all reconnect paths."""
+
+    __tablename__ = "managed_routes"
+    __table_args__ = (
+        UniqueConstraint("entry_node_id", "entry_inbound_tag", name="uq_managed_route_inbound"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    entry_node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"))
+    entry_inbound_tag: Mapped[str] = mapped_column(String(256))
+    listen_address: Mapped[str] = mapped_column(String(45))
+    listen_port: Mapped[int]
+    exit_node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"))
+    exit_inbound_tag: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(16))
+    enabled: Mapped[bool] = mapped_column(default=False)
+    revision: Mapped[int] = mapped_column(default=0)
+    node_revision: Mapped[int] = mapped_column(default=0)
+    destination: Mapped[dict | None] = mapped_column(JSON)
+    previous: Mapped[dict | None] = mapped_column(JSON)
+    xray_excluded: Mapped[bool] = mapped_column(default=False)
+    xray_exit_node_id: Mapped[int | None] = mapped_column(ForeignKey("nodes.id"), index=True)
+    xray_exit_tag: Mapped[str | None] = mapped_column(String(256))
+    pending_operation_id: Mapped[str | None] = mapped_column(String(36))
+    operation_id: Mapped[str | None] = mapped_column(String(36))
+    detail: Mapped[str | None] = mapped_column(String(1024))
+    entry_node = relationship("Node", foreign_keys=[entry_node_id])
+    exit_node = relationship("Node", foreign_keys=[exit_node_id])
+
+
+class ManagedRouteOperation(Base):
+    __tablename__ = "managed_route_operations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    route_id: Mapped[int | None] = mapped_column(ForeignKey("managed_routes.id", ondelete="SET NULL"), index=True)
+    command: Mapped[dict] = mapped_column(JSON)
+    destination: Mapped[dict] = mapped_column(JSON)
+    endpoint: Mapped[dict] = mapped_column(JSON)
+    operator: Mapped[str] = mapped_column(String(256))
+    stage: Mapped[str] = mapped_column(String(24))
+    prior_listener: Mapped[str | None] = mapped_column(String(16))
+    node_revision: Mapped[int]
+    detail: Mapped[str | None] = mapped_column(String(1024))
+
+
 class NextPlan(Base):
     __tablename__ = "next_plans"
 
@@ -528,6 +575,10 @@ class ProxyInbound(Base):
 
 class ProxyHost(Base):
     __tablename__ = "hosts"
+    managed_route_id: Mapped[int | None] = mapped_column(
+        ForeignKey("managed_routes.id", ondelete="RESTRICT"), index=True
+    )
+    managed_route = relationship("ManagedRoute")
     # __table_args__ = (
     #     UniqueConstraint('inbound_tag', 'remark'),
     # )

@@ -20,7 +20,7 @@ export function groupHosts(
   );
 
   hosts.forEach((host, index) => {
-    const { inbound_tag, host_id, template_injection, ...rest } = host;
+    const { inbound_tag, host_id, template_injection, manual_route_fields, ...rest } = host;
     if (!payload[inbound_tag]) payload[inbound_tag] = [];
 
     const identity = typeof host_id === "number" ? { id: host_id } : {};

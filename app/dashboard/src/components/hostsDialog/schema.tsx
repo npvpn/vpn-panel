@@ -67,6 +67,9 @@ export const hostItemSchema = z
     // payload уехал бы с ключом формы вместо настоящего id. Переименование
     // обратно в `id` делает groupHosts при отправке.
     host_id: z.number().optional(),
+    // Manual connection settings are kept only while editing an unsubmitted binding.
+    manual_route_fields: z.record(z.union([z.string(), z.number(), z.boolean(), z.array(z.number()), z.null()])).optional(),
+    managed_route_id: z.number().int().positive().nullable().optional(),
     inbound_tag: z.string().min(1),
     order: z.number().int(),
     remark: z.string().min(1, "hostsDialog.errors.remarkRequired"),

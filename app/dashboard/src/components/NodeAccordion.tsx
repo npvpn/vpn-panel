@@ -21,6 +21,7 @@ import { Status, UserApi } from "types/User";
 import { useLoaderData } from "react-router-dom";
 import { ReloadIcon } from "./Filters";
 import { NodeModalStatusBadge } from "./NodeModalStatusBadge";
+import { ManagedInboundRoutes } from "./ManagedInboundRoutes";
 import { HaproxyPilotRoute } from "./HaproxyPilotRoute";
 import { NodeHosts } from "./NodeHosts";
 import { NodeAccordionForm } from "./NodeAccordionForm";
@@ -163,6 +164,7 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
             </VStack>
             {isOpen && admin.is_sudo && node.id != null && (
               <>
+                <ManagedInboundRoutes key={JSON.stringify([admin.username, node.id])} nodeId={node.id} operator={admin.username} />
                 <NodeHosts nodeId={node.id} operator={admin.username} />
                 {!node.deletion_pending && <HaproxyPilotRoute nodeId={node.id} operator={admin.username} />}
               </>

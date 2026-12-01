@@ -1,0 +1,77 @@
+"""Protect registered routes during ordinary node CRUD and legacy cascade edits."""
+
+from sqlalchemy import delete, or_, select, update
+
+from app.db.models import ManagedRoute, ManagedRouteOperation, ProxyHost
+
+
+class RouteNodeConflict(ValueError):
+    pass
+
+
+def _dependencies(db, node_id):
+    return db.scalars(
+        select(ManagedRoute).where(
+            or_(
+                ManagedRoute.entry_node_id == node_id,
+                ManagedRoute.exit_node_id == node_id,
+                ManagedRoute.xray_exit_node_id == node_id,
+            )
+        )
+    ).all()
+
+
+def _pending_destination(db, node_id):
+    # A pending retarget can refer to an exit different from the confirmed one.
+    candidates = db.scalars(
+        select(ManagedRouteOperation.destination).join(
+            ManagedRoute, ManagedRoute.pending_operation_id == ManagedRouteOperation.id
+        )
+    )
+    return any(target["exit_node_id"] == node_id for target in candidates)
+
+
+def check_node_edit(db, node, change):
+    if _pending_destination(db, node.id):
+        raise RouteNodeConflict("Выходная нода участвует в незавершённой операции")
+    for route in _dependencies(db, node.id):
+        if route.pending_operation_id:
+            raise RouteNodeConflict("Завершите операцию маршрута перед редактированием ноды")
+        if not route.enabled:
+            continue
+        endpoint_changed = any(
+            getattr(change, name) is not None and getattr(change, name) != getattr(node, name)
+            for name in ("address", "port", "api_port", "protocol", "role")
+        )
+        tag = route.entry_inbound_tag if route.entry_node_id == node.id else route.exit_inbound_tag
+        legacy_collision = route.entry_node_id == node.id and any(
+            r.entry_inbound_tag == tag for r in change.cascade_routes or []
+        )
+        bs_changed = route.mode == "haproxy" and change.is_bs is not None and change.is_bs != node.is_bs
+        if (
+            bs_changed
+            or endpoint_changed
+            or change.status == "disabled"
+            or (change.inbounds and tag not in change.inbounds)
+            or legacy_collision
+        ):
+            raise RouteNodeConflict(f"Сначала отключите управляемый маршрут {route.id}")
+
+
+def release_disabled_routes(db, node_id):
+    if _pending_destination(db, node_id):
+        raise RouteNodeConflict("Выходная нода участвует в незавершённой операции")
+    for route in _dependencies(db, node_id):
+        if (
+            route.enabled
+            or route.pending_operation_id
+            or db.scalar(select(ProxyHost.id).where(ProxyHost.managed_route_id == route.id).limit(1))
+        ):
+            raise RouteNodeConflict(f"Перед удалением ноды отключите маршрут {route.id} и отвяжите его хосты")
+        if route.entry_node_id != node_id and route.revision and route.xray_excluded:
+            raise RouteNodeConflict(f"Выберите другой выход для маршрута {route.id} перед удалением прежней ноды")
+        # Preserve the addressed UUID journal even on SQLite with foreign_keys off.
+        db.execute(
+            update(ManagedRouteOperation).where(ManagedRouteOperation.route_id == route.id).values(route_id=None)
+        )
+        db.execute(delete(ManagedRoute).where(ManagedRoute.id == route.id))

@@ -76,6 +76,8 @@ from app.models.user import (
     UserUsageResponse,
 )
 from app.models.user_template import UserTemplateCreate, UserTemplateModify
+from app.services.managed_host_routes import bind_route
+from app.services.route_node_changes import check_node_edit, release_disabled_routes
 from app.subscription.device_ua import unknown_user_agents_match as _unknown_user_agents_match
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
 from app.utils.jwt import create_subscription_token
@@ -172,7 +174,12 @@ def get_hosts(db: Session, inbound_tag: str) -> list[ProxyHost]:
     return (
         db.query(ProxyHost)
         .filter(ProxyHost.inbound_tag == inbound_tag)
-        .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes), selectinload(ProxyHost.bots))
+        .options(
+            joinedload(ProxyHost.managed_route),
+            selectinload(ProxyHost.nodes),
+            selectinload(ProxyHost.balancer_nodes),
+            selectinload(ProxyHost.bots),
+        )
         .order_by(ProxyHost.order, ProxyHost.id)
         .all()
     )
@@ -351,31 +358,32 @@ def add_host(db: Session, inbound_tag: str, host: ProxyHostModify) -> list[Proxy
     bots = _get_bots_by_usernames(db, host.bot_usernames)
     nodes = [] if host.is_placeholder else _get_nodes_by_ids(db, host.node_ids)
     order = host.order if host.order is not None else _max_host_order(db) + 1
-    inbound.hosts.append(
-        ProxyHost(
-            remark=host.remark,
-            address="" if host.is_placeholder else host.address,
-            is_placeholder=host.is_placeholder,
-            port=host.port,
-            path=host.path,
-            sni=host.sni,
-            host=host.host,
-            inbound=inbound,
-            security=host.security,
-            alpn=host.alpn,
-            fingerprint=host.fingerprint,
-            xhttp_extra=host.xhttp_extra,
-            order=order,
-            client_config_id=host.client_config_id,
-            # NPVPN-2072: сужение адресов настраивается на хосте.
-            address_subset_enabled=host.address_subset_enabled,
-            address_subset_size=host.address_subset_size,
-            address_rotation_days=host.address_rotation_days,
-            bots=bots,
-            nodes=nodes,
-            **balancing_fields,
-        )
+    target = ProxyHost(
+        remark=host.remark,
+        address="" if host.is_placeholder else host.address,
+        is_placeholder=host.is_placeholder,
+        port=host.port,
+        path=host.path,
+        sni=host.sni,
+        host=host.host,
+        inbound=inbound,
+        security=host.security,
+        alpn=host.alpn,
+        fingerprint=host.fingerprint,
+        xhttp_extra=host.xhttp_extra,
+        order=order,
+        client_config_id=host.client_config_id,
+        # NPVPN-2072: сужение адресов настраивается на хосте.
+        address_subset_enabled=host.address_subset_enabled,
+        address_subset_size=host.address_subset_size,
+        address_rotation_days=host.address_rotation_days,
+        bots=bots,
+        nodes=nodes,
+        **balancing_fields,
     )
+    with db.no_autoflush:
+        bind_route(db, target, host, inbound_tag)
+    db.add(target)
     db.commit()
     db.refresh(inbound)
     return get_hosts(db, inbound_tag)
@@ -480,6 +488,7 @@ def update_hosts(
             target.balancer_nodes = []
             target.balancer_nodes_source = "host"
             target.is_hidden = False
+        bind_route(db, target, host, inbound_tag)
         if host.id is None:
             db.add(target)
 
@@ -2274,6 +2283,7 @@ def remove_node(db: Session, dbnode: Node) -> Node:
         Node: The removed Node object.
     """
     db.refresh(dbnode, with_for_update=True)
+    release_disabled_routes(db, dbnode.id)
     # SQLite may assign this id to the next registration. Archive the original
     # observations and release its pending slot in the same delete transaction.
     db.execute(
@@ -2321,6 +2331,7 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool =
         raise NodeNotFoundError()
     dbnode = current
     prepare_node_apply(dbnode)
+    check_node_edit(db, dbnode, modify)
     if any(
         getattr(modify, key) is not None and getattr(modify, key) != getattr(dbnode, key)
         for key in ("address", "port", "api_port", "protocol")
