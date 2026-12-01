@@ -11,24 +11,30 @@ class RouteNodeConflict(ValueError):
 
 def _dependencies(db, node_id):
     return db.scalars(
-        select(ManagedRoute).where(
+        select(ManagedRoute)
+        .where(
             or_(
                 ManagedRoute.entry_node_id == node_id,
                 ManagedRoute.exit_node_id == node_id,
                 ManagedRoute.xray_exit_node_id == node_id,
             )
         )
+        .with_for_update(read=True)
     ).all()
 
 
 def _pending_destination(db, node_id):
     # A pending retarget can refer to an exit different from the confirmed one.
-    candidates = db.scalars(
-        select(ManagedRouteOperation.destination).join(
-            ManagedRoute, ManagedRoute.pending_operation_id == ManagedRouteOperation.id
+    return (
+        db.scalar(
+            select(ManagedRouteOperation.id)
+            .join(ManagedRoute, ManagedRoute.pending_operation_id == ManagedRouteOperation.id)
+            .where(ManagedRouteOperation.destination["exit_node_id"].as_integer() == node_id)
+            .limit(1)
+            .with_for_update(read=True)
         )
+        is not None
     )
-    return any(target["exit_node_id"] == node_id for target in candidates)
 
 
 def check_node_edit(db, node, change):
@@ -58,18 +64,26 @@ def check_node_edit(db, node, change):
             raise RouteNodeConflict(f"Сначала отключите управляемый маршрут {route.id}")
 
 
-def release_disabled_routes(db, node_id):
+def get_removable_routes(db, node_id):
     if _pending_destination(db, node_id):
         raise RouteNodeConflict("Выходная нода участвует в незавершённой операции")
-    for route in _dependencies(db, node_id):
+    routes = _dependencies(db, node_id)
+    for route in routes:
         if (
             route.enabled
             or route.pending_operation_id
-            or db.scalar(select(ProxyHost.id).where(ProxyHost.managed_route_id == route.id).limit(1))
+            or db.scalar(
+                select(ProxyHost.id).where(ProxyHost.managed_route_id == route.id).limit(1).with_for_update(read=True)
+            )
         ):
             raise RouteNodeConflict(f"Перед удалением ноды отключите маршрут {route.id} и отвяжите его хосты")
         if route.entry_node_id != node_id and route.revision and route.xray_excluded:
             raise RouteNodeConflict(f"Выберите другой выход для маршрута {route.id} перед удалением прежней ноды")
+    return routes
+
+
+def release_disabled_routes(db, node_id):
+    for route in get_removable_routes(db, node_id):
         # Preserve the addressed UUID journal even on SQLite with foreign_keys off.
         db.execute(
             update(ManagedRouteOperation).where(ManagedRouteOperation.route_id == route.id).values(route_id=None)

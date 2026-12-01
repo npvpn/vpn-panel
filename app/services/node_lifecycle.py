@@ -65,6 +65,8 @@ def remove_node(db: Session, dbnode: Node) -> bool:
             # Release the row lock before waking the executor.
             db.commit()
         else:
+            scheduler.check_mutation_idle(node_id)
+            crud.get_removable_routes(db, node_id)
             with usage_state.edit(node_id):
                 current.deletion_pending = True
                 current.config_apply_pending = False

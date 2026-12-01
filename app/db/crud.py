@@ -78,6 +78,7 @@ from app.models.user import (
 from app.models.user_template import UserTemplateCreate, UserTemplateModify
 from app.services.managed_host_routes import bind_route
 from app.services.route_node_changes import check_node_edit, release_disabled_routes
+from app.services.route_node_changes import get_removable_routes as get_removable_routes
 from app.subscription.device_ua import unknown_user_agents_match as _unknown_user_agents_match
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
 from app.utils.jwt import create_subscription_token

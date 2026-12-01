@@ -206,7 +206,8 @@ def remove_node(
 ):
     """Remove a node from service and schedule its final deletion."""
     node_name = dbnode.name
-    pending = node_lifecycle.remove_node(db, dbnode)
+    with _node_conflict():
+        pending = node_lifecycle.remove_node(db, dbnode)
     logger.info('Deletion requested for node "%s"', node_name)
     return {"deletion_pending": pending}
 

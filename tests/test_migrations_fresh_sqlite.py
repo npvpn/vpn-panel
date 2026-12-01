@@ -72,6 +72,21 @@ def test_fresh_sqlite_reaches_head(alembic_cfg):
         engine.dispose()
 
 
+@pytest.mark.parametrize("installed_revision", ["6e482dae1d73", "cb6ea1321a6a"])
+def test_managed_routes_and_node_deletion_upgrade_from_either_branch(alembic_cfg, installed_revision):
+    command.upgrade(alembic_cfg, installed_revision)
+    command.upgrade(alembic_cfg, "head")
+
+    engine = _engine(alembic_cfg)
+    try:
+        assert _current_revision(engine) == ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        inspector = sa.inspect(engine)
+        assert "deletion_pending" in {column["name"] for column in inspector.get_columns("nodes")}
+        assert "managed_route_id" in {column["name"] for column in inspector.get_columns("hosts")}
+    finally:
+        engine.dispose()
+
+
 def test_half_applied_8908_recovers(alembic_cfg):
     command.upgrade(alembic_cfg, PREV_REVISION)
 

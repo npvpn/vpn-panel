@@ -182,8 +182,9 @@ class ManagedRoutes:
 
     @contextmanager
     def _guard(self, ids):
-        from app.xray.operations import node_mutation
+        from app.xray.operations import get_node_scheduler
 
+        scheduler = get_node_scheduler()
         with ExitStack() as stack:
             # One web process normally owns node sessions. MySQL advisory locks also
             # exclude an old web worker completing an HTTP request during a rollout.
@@ -197,14 +198,23 @@ class ManagedRoutes:
                         raise conflict("Нода занята применением маршрута")
                     stack.callback(connection.execute, text("SELECT RELEASE_LOCK(:name)"), {"name": name})
                 stack.enter_context(usage_state.mutation(node_id))
-                stack.enter_context(node_mutation(node_id))
+                stack.enter_context(scheduler.mutation(node_id))
             yield
 
     def _reserve(self, command, operator, peer):
         key = str(command.operation_id)
         with self.sessions.begin() as db:
-            entry = db.scalar(select(Node).where(Node.id == self.node_id).with_for_update())
-            if entry is None or entry.control_session_id != peer.session_id or entry.config_apply_pending:
+            nodes = {
+                node_id: db.get(Node, node_id, with_for_update=True)
+                for node_id in sorted({self.node_id, command.exit_node_id})
+            }
+            entry = nodes[self.node_id]
+            if (
+                entry is None
+                or entry.deletion_pending
+                or entry.control_session_id != peer.session_id
+                or entry.config_apply_pending
+            ):
                 raise conflict("Регистрация ноды изменилась")
             row = db.scalar(
                 select(ManagedRoute)
@@ -232,6 +242,9 @@ class ManagedRoutes:
                     raise conflict("Выключить можно текущее подтверждённое назначение")
                 destination = row.destination
             else:
+                exit_node = nodes[command.exit_node_id]
+                if exit_node is None or exit_node.deletion_pending:
+                    raise conflict("Выходная нода удаляется или уже удалена")
                 inbounds, exits = catalog(db, entry)
                 inbound = next((ib for ib in inbounds if ib.tag == command.entry_inbound_tag), None)
                 target = next((node for node in exits if node.id == command.exit_node_id), None)

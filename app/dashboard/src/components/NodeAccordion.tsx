@@ -164,7 +164,9 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
             </VStack>
             {isOpen && admin.is_sudo && node.id != null && (
               <>
-                <ManagedInboundRoutes key={JSON.stringify([admin.username, node.id])} nodeId={node.id} operator={admin.username} />
+                {!node.deletion_pending && (
+                  <ManagedInboundRoutes key={JSON.stringify([admin.username, node.id])} nodeId={node.id} operator={admin.username} />
+                )}
                 <NodeHosts nodeId={node.id} operator={admin.username} />
                 {!node.deletion_pending && <HaproxyPilotRoute nodeId={node.id} operator={admin.username} />}
               </>
