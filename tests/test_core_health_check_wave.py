@@ -89,6 +89,7 @@ def _healthy_node():
     node = MagicMock()
     node.connected = True
     node.started = True
+    node._session_id = None
     return node
 
 
@@ -229,7 +230,7 @@ def test_pending_after_exhausted_ordinary_budget_is_still_recovered(job, monkeyp
     job.xray.nodes = {1: MagicMock(), 2: MagicMock()}
     job.xray.operations.is_connect_in_progress.return_value = False
     monkeypatch.setattr(job, "XRAY_NODE_MAX_CONCURRENT_CONNECTS", 1)
-    monkeypatch.setattr(job, "_should_force_reconnect", lambda *_args: True)
+    monkeypatch.setattr(job, "_reconnect_decision", lambda *_args, **_kwargs: True)
 
     for _ in range(3):
         job.core_health_check()
@@ -270,3 +271,105 @@ def test_pending_recovered_before_slow_normal_health_probes(job, monkeypatch):
     job.core_health_check()
     job.xray.operations.apply_node.assert_called_once_with(4, recover=True)
     job.xray.nodes[3].api.get_sys_stats.assert_not_called()
+
+
+def _decide(job, node_id, status, now, *, stale_age=None, has_session=False):
+    job.xray.operations.connecting_age_seconds.return_value = stale_age
+    return job._reconnect_decision(node_id, status, now, has_session=has_session)
+
+
+def test_connecting_stale_reconnect_is_backed_off(job):
+    """A stale connecting node must not open /connect on every health tick."""
+    base = job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+    stale = job.XRAY_NODE_CONNECT_STALE_TIMEOUT
+
+    assert _decide(job, 1, _NodeStatus.connecting, 1000, stale_age=stale - 1, has_session=True) is False
+    assert _decide(job, 1, _NodeStatus.connecting, 1000, stale_age=stale) is True
+    assert _decide(job, 1, _NodeStatus.connecting, 1000 + base - 1, stale_age=stale) is None
+    assert _decide(job, 1, _NodeStatus.connecting, 1000 + base, stale_age=stale) is True
+
+
+def test_connecting_without_session_is_soft_then_backed_off(job):
+    """Without a session the first retry is SOFT; later ones are spaced out."""
+    base = job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+    stale = job.XRAY_NODE_CONNECT_STALE_TIMEOUT
+
+    assert _decide(job, 7, _NodeStatus.connecting, 0.0, stale_age=stale - 1, has_session=False) is False
+    assert _decide(job, 7, _NodeStatus.connecting, 1.0, stale_age=stale - 1, has_session=False) is None
+    assert _decide(job, 7, _NodeStatus.connecting, base, stale_age=stale - 1, has_session=False) is True
+
+
+def test_connecting_backoff_grows_and_resets(job):
+    base = job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+    stale = job.XRAY_NODE_CONNECT_STALE_TIMEOUT
+
+    assert _decide(job, 2, _NodeStatus.connecting, 0.0, stale_age=stale) is True
+    assert _decide(job, 2, _NodeStatus.connecting, base, stale_age=stale) is True
+    assert _decide(job, 2, _NodeStatus.connecting, base + 2 * base - 1, stale_age=stale) is None
+    assert _decide(job, 2, _NodeStatus.connecting, base + 2 * base, stale_age=stale) is True
+
+    job._reset_reconnect_backoff(2)
+    assert _decide(job, 2, _NodeStatus.connecting, base + 2 * base, stale_age=stale) is True
+
+
+def test_error_reconnect_is_soft_then_hard(job):
+    base = job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+
+    # First automatic attempt is non-destructive SOFT.
+    assert _decide(job, 3, _NodeStatus.error, 0.0) is False
+    assert _decide(job, 3, _NodeStatus.error, 1.0) is None
+    assert _decide(job, 3, _NodeStatus.error, base - 1) is None
+    # Repeated failure escalates to HARD only once per window.
+    assert _decide(job, 3, _NodeStatus.error, base) is True
+    assert _decide(job, 3, _NodeStatus.error, base + 1) is None
+
+
+def test_error_reconnect_delay_is_capped(job):
+    cap = job.XRAY_NODE_RECONNECT_MAX_INTERVAL
+    assert job._reconnect_delay(1) == job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+    assert job._reconnect_delay(6) == cap
+    assert job._reconnect_delay(100) == cap
+
+
+def test_connected_health_tick_resets_backoff(job):
+    assert _decide(job, 4, _NodeStatus.error, 0.0) is False
+    assert job._reconnect_attempts[4] == 1
+
+    _arrange(job, [_DBNode(4, _NodeStatus.connected)])
+    job.core_health_check()
+
+    assert 4 not in job._reconnect_attempts
+    assert 4 not in job._reconnect_next_at
+
+
+def test_connecting_with_session_retries_soft_without_backoff(job):
+    """A live session makes SOFT retries non-destructive, so keep them frequent."""
+    stale = job.XRAY_NODE_CONNECT_STALE_TIMEOUT
+
+    for _ in range(3):
+        assert _decide(job, 6, _NodeStatus.connecting, 1000, stale_age=stale - 1, has_session=True) is False
+
+    assert 6 not in job._reconnect_attempts
+    assert _decide(job, 6, _NodeStatus.connecting, 1000, stale_age=stale - 1, has_session=False) is False
+
+
+def test_health_ticks_do_not_spam_reconnect_for_stale_connecting(job, monkeypatch):
+    """Three ticks inside one window schedule exactly one HARD reconnect."""
+    base = job.XRAY_NODE_ERROR_RECONNECT_INTERVAL
+    stale = job.XRAY_NODE_CONNECT_STALE_TIMEOUT
+    _arrange(job, [_DBNode(5, _NodeStatus.connecting)])
+    job.xray.operations.connecting_age_seconds.return_value = stale + 1
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(job.time, "time", lambda: clock["now"])
+
+    job.core_health_check()
+    clock["now"] += 10
+    job.core_health_check()
+    clock["now"] += 10
+    job.core_health_check()
+    assert job.xray.operations.connect_node.call_count == 1
+
+    clock["now"] += base
+    job.core_health_check()
+    assert job.xray.operations.connect_node.call_count == 2
