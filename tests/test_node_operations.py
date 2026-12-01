@@ -247,3 +247,39 @@ def test_manual_request_does_not_inherit_already_built_cohort_config():
     executor.run()
     executor.run()
     assert calls == [(1, 1), (2, 1), (2, 2)]
+
+
+def test_priority_reconnect_supersedes_active_background_and_jumps_queue():
+    module, executor, scheduler = runtime(concurrency=1)
+    calls = []
+    kind = module.OperationKind
+
+    def execute(node_id, operation, _config):
+        calls.append((node_id, operation))
+        if operation is kind.SOFT:
+            queued.append(scheduler.request(9, kind.SOFT))
+            waiting = scheduler.prepare_priority(7, kind.HARD)
+            scheduler.ready(7, waiting)
+            assert not waiting.done()
+            scheduler.check_current(7)
+        return True
+
+    scheduler.execute = execute
+    queued = []
+    old = scheduler.request(7, kind.SOFT)
+    executor.run()
+    assert old.result() is False
+    executor.run()
+    assert calls == [(7, kind.SOFT), (7, kind.HARD)]
+    executor.run()
+    assert queued[0].done()
+
+
+def test_pending_delete_cannot_be_restarted_by_another_admin_action():
+    module, executor, scheduler = runtime(concurrency=1)
+    kind = module.OperationKind
+    deletion = scheduler.prepare_priority(7, kind.DELETE)
+    scheduler.ready(7, deletion)
+    assert scheduler.request(7, kind.RESTART, manual=True) is deletion
+    executor.run()
+    assert not executor.jobs

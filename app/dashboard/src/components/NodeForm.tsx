@@ -462,11 +462,18 @@ export const NodeForm: NodeFormType = ({
                         value={field.value ?? ""}
                         onChange={(e) => field.onChange(Number(e.target.value))}
                       >
-                        {exitNodes.map((n) => (
-                          <option key={n.id} value={n.id as number}>
-                            {n.name}
-                          </option>
-                        ))}
+                        {exitNodes
+                          .filter((n) => !n.deletion_pending || n.id === field.value)
+                          .map((n) => (
+                            <option
+                              key={n.id}
+                              value={n.id as number}
+                              disabled={n.deletion_pending}
+                            >
+                              {n.name}
+                              {n.deletion_pending ? ` (${t("nodes.deleting")})` : ""}
+                            </option>
+                          ))}
                       </Select>
                     )}
                   />

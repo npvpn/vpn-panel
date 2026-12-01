@@ -253,6 +253,27 @@ def test_migration_adds_default_to_existing_rows_and_downgrades():
     engine.dispose()
 
 
+def test_delete_pending_migration_preserves_existing_nodes():
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, inspect, text
+
+    migration = import_module("app.db.migrations.versions.a2eb6a1de461_npvpn_2461_pending_node_deletion")
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE nodes (id INTEGER PRIMARY KEY, name VARCHAR(256))"))
+        conn.execute(text("INSERT INTO nodes VALUES (7, 'existing')"))
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            assert conn.execute(text("SELECT deletion_pending FROM nodes")).scalar_one() == 0
+            migration.downgrade()
+        assert [column["name"] for column in inspect(conn).get_columns("nodes")] == ["id", "name"]
+        assert conn.execute(text("SELECT name FROM nodes")).scalar_one() == "existing"
+    engine.dispose()
+
+
 def test_new_response_does_not_expose_internal_apply_flag():
     """Публичный контракт ноды не раскрывает внутренний флаг оркестрации."""
     from app.models.node import NodeResponse
@@ -827,7 +848,7 @@ def test_repeated_save_uses_latest_sql_settings_and_config(monkeypatch, tmp_path
         transport._session_id = None
         transport.get_version.return_value = "26.10.21"
         transports.append(transport)
-        if len(transports) == 2:
+        if len(transports) == 1:
 
             def second_save(**_args):
                 generation[0] = 2
@@ -854,20 +875,21 @@ def test_repeated_save_uses_latest_sql_settings_and_config(monkeypatch, tmp_path
         with Session(engine) as db:
             assert db.get(Node, 7).config_apply_pending is True
         executor.run()
-        stopped_old, first, stopped_previous, latest = factory.call_args_list
-        assert stopped_old.kwargs["address"] == "192.0.2.1"
-        assert stopped_previous.kwargs["address"] == "192.0.2.10"
+        first, latest = factory.call_args_list
+        transports[0].release_local.assert_called_once()
+        transports[0].stop.assert_not_called()
+        transports[0].disconnect.assert_not_called()
         assert first.kwargs["address"] == "192.0.2.10"
         assert (latest.kwargs["address"], latest.kwargs["port"], latest.kwargs["api_port"]) == (
             "198.51.100.20",
             63050,
             63051,
         )
-        assert json.loads(transports[1].restart.call_args.kwargs["config_json"]) == {
+        assert json.loads(transports[0].restart.call_args.kwargs["config_json"]) == {
             "generation": 1,
             "inbounds": ["first"],
         }
-        assert json.loads(transports[3].restart.call_args.kwargs["config_json"]) == {
+        assert json.loads(transports[1].restart.call_args.kwargs["config_json"]) == {
             "generation": 2,
             "inbounds": ["second"],
         }

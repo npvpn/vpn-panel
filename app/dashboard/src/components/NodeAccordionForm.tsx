@@ -44,7 +44,7 @@ export const NodeAccordionForm: FC<Props> = ({
 
   const { isLoading, mutate } = useMutation(updateNode, {
     onSuccess: () => {
-      generateSuccessMessage("Node updated successfully", toast);
+      generateSuccessMessage(t("nodes.settingsSaved"), toast);
       queryClient.invalidateQueries(FetchNodesQueryKey);
     },
     onError: (e) => {

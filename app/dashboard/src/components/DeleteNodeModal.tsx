@@ -34,9 +34,11 @@ export const DeleteNodeModal: FC<DeleteUserModalProps> = ({
   };
 
   const { isLoading, mutate: onDelete } = useMutation(deleteNode, {
-    onSuccess: () => {
+    onSuccess: (result) => {
       generateSuccessMessage(
-        t("deleteNode.deleteSuccess", {name: deletingNode && deletingNode.name}),
+        t(result?.deletion_pending ? "deleteNode.deleteAccepted" : "deleteNode.deleteSuccess", {
+          name: deletingNode?.name,
+        }),
         toast
       );
       setDeletingNode(null);

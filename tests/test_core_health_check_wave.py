@@ -33,6 +33,7 @@ class _DBNode:
     def __init__(self, node_id, status, name=None):
         self.id = node_id
         self.config_apply_pending = False
+        self.deletion_pending = False
         self.status = status
         self.name = name or f"node-{node_id}"
 
@@ -270,3 +271,19 @@ def test_pending_recovered_before_slow_normal_health_probes(job, monkeypatch):
     job.core_health_check()
     job.xray.operations.apply_node.assert_called_once_with(4, recover=True)
     job.xray.nodes[3].api.get_sys_stats.assert_not_called()
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_pending_delete_is_recovered_without_starting_node(job, startup):
+    node = _DBNode(7, _NodeStatus.disabled)
+    node.deletion_pending = True
+    _arrange(job, [node])
+
+    if startup:
+        job.start_core()
+        job.xray.operations.connect_nodes.assert_called_once_with([])
+    else:
+        job.core_health_check()
+    job.xray.operations.delete_node.assert_called_once_with(7, recover=True)
+    job.xray.operations.apply_node.assert_not_called()
+    job.xray.operations.connect_node.assert_not_called()
