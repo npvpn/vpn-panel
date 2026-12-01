@@ -311,6 +311,8 @@ XRAY_NODE_CERT_FETCH_TIMEOUT = config("XRAY_NODE_CERT_FETCH_TIMEOUT", cast=int, 
 XRAY_NODE_CONNECT_RETRIES = config("XRAY_NODE_CONNECT_RETRIES", cast=int, default=3)
 XRAY_NODE_CONNECT_RETRY_DELAY = config("XRAY_NODE_CONNECT_RETRY_DELAY", cast=int, default=10)
 XRAY_NODE_ERROR_RECONNECT_INTERVAL = config("XRAY_NODE_ERROR_RECONNECT_INTERVAL", cast=int, default=60)
+# Верхний предел экспоненциальной паузы между автоматическими реконнектами ноды.
+XRAY_NODE_RECONNECT_MAX_INTERVAL = config("XRAY_NODE_RECONNECT_MAX_INTERVAL", cast=int, default=1800)
 XRAY_NODE_MAX_CONCURRENT_CONNECTS = config("XRAY_NODE_MAX_CONCURRENT_CONNECTS", cast=int, default=10)
 # Сколько нод реально подключаются одновременно (тяжёлый build+POST). Развязано с
 # XRAY_NODE_MAX_CONCURRENT_CONNECTS (тот — cap планирования на тик health-check).
