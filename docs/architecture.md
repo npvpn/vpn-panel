@@ -213,6 +213,7 @@ default/file lookup и передаёт чистому `xray.host_injection.diag
   (entry/exit/direct) и каскадной сборки конфига.
 - [`logging.md`](logging.md) — стандарт логирования панели, env-переменные,
   правила для нового кода.
+- [`torrent-block.md`](torrent-block.md) — приём вебхука tblocker и заглушка локации.
 
 ### Клиентские конфиги
 
@@ -249,7 +250,8 @@ bot/effective-inbound доступы. Hidden не равен disabled. Поля 
 ### Блокировка торрента
 
 tblocker на ноде шлёт штатный вебхук `POST /api/torrent-block`. Секрет —
-`TORRENT_WEBHOOK_TOKEN` в заголовке `Authorization: Bearer`. Поле `username`
+`TORRENT_WEBHOOK_TOKEN` в заголовке `Authorization`. Слово `Bearer` необязательно:
+если оно есть, сравнивается остаток строки. Поле `username`
 тела — email Xray `{id}.{username}`. Нода — это IP запроса (`get_client_ip`),
 совпавший с `nodes.address`. `block` пишет `torrent_user_blocks.blocked_until`
 на `duration` минут, `unblock` удаляет строку.
