@@ -100,7 +100,7 @@ def _compose_sources(catalog, usernames, active_inbounds, malformed):
                 continue
             recipient_id = item["host"]["id"]
             try:
-                endpoints, _, _ = compose_endpoints(item, valid)
+                endpoints, _, _, _ = compose_endpoints(item, valid)
             except InjectionError as exc:
                 logger.warning("Node host inventory: composition for host %s failed: %s", recipient_id, exc.code)
                 incomplete.add(recipient_id)
