@@ -1,6 +1,6 @@
 import { Box, Tooltip } from "@chakra-ui/react";
 import { memo } from "react";
-import { Controller, useFormContext } from "react-hook-form";
+import { Controller, useFormContext, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { Select } from "./constants";
@@ -18,6 +18,7 @@ export const HostInboundSelect = memo(function HostInboundSelect({
 }) {
   const { control, getValues, setValue } =
     useFormContext<z.infer<typeof hostsFormSchema>>();
+  const routeId = useWatch({control, name: `hosts.${index}.managed_route_id`});
   const { t } = useTranslation();
   return (
     <Controller
@@ -29,6 +30,7 @@ export const HostInboundSelect = memo(function HostInboundSelect({
           <Box minW={0}>
             <Select
               {...field}
+              isDisabled={!!routeId}
               aria-label={t("hostsDialog.selectInbound") ?? "Inbound"}
               size="xs"
               minW={0}
@@ -50,6 +52,7 @@ export const HostInboundSelect = memo(function HostInboundSelect({
                 }
               }}
             >
+              {field.value && !inboundTags.includes(field.value) && <option value={field.value}>{field.value}</option>}
               {inboundTags.map((tag) => (
                 <option key={tag} value={tag}>
                   {tag}

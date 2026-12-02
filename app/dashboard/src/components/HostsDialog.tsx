@@ -35,7 +35,9 @@ import {
   useForm,
 } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "react-query";
 import { fetch } from "service/http";
+import { nodeHostsQueryKey } from "service/nodeHosts";
 import { Bot } from "types/Bot";
 import { z } from "zod";
 import { clearHashParam, readHashParams } from "utils/hashParams";
@@ -75,6 +77,7 @@ function flattenHosts(hosts: HostsDict | null | undefined) {
       ...host,
       // NPVPN-2044: id с бэкенда переносим в host_id — имя `id` в форме занято
       // ключом useFieldArray, см. комментарий в hostsDialog/schema.tsx.
+      managed_route_id: host.managed_route_id ?? null,
       host_id: typeof id === "number" ? id : undefined,
       inbound_tag,
       order: typeof host.order === "number" ? host.order : 0,
@@ -95,6 +98,7 @@ export const HostsDialog: FC = () => {
   const { isLoading, hosts, fetchHosts, isPostLoading, setHosts } = useHosts();
 
   const toast = useToast();
+  const queryClient = useQueryClient();
   const { t } = useTranslation();
 
   const [bots, setBots] = useState<Bot[]>([]);
@@ -297,6 +301,8 @@ export const HostsDialog: FC = () => {
 
       return setHosts(payload)
         .then(() => {
+          queryClient.resetQueries(nodeHostsQueryKey);
+          void queryClient.invalidateQueries("managed-routes");
           toast({
             title: t("hostsDialog.savedSuccess"),
             status: "success",
@@ -341,7 +347,7 @@ export const HostsDialog: FC = () => {
           return false;
         });
     },
-    [setHosts, toast, t, refetchUsers, onClose, inboundTags, form]
+    [setHosts, toast, t, refetchUsers, onClose, inboundTags, form, queryClient]
   );
 
   const handleFormSubmit = useCallback(

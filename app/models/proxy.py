@@ -174,7 +174,22 @@ class FormatVariables(dict):
         return key.join("{}")
 
 
+class ManagedHostOption(BaseModel):
+    id: int
+    entry_node_id: int
+    entry_node_name: str
+    entry_inbound_tag: str
+    mode: Literal["haproxy", "xray"]
+    public_address: str
+    public_port: int
+    exit_node_id: int
+    exit_node_name: str
+    exit_inbound_tag: str
+    profile_inbound_tag: str
+
+
 class ProxyHost(BaseModel):
+    managed_route_id: int | None = Field(default=None, gt=0)
     # NPVPN-2044: id нужен для upsert в update_hosts. None на запись = новый хост.
     # Класс один на чтение и запись (crud.py: ProxyHost as ProxyHostModify), поэтому
     # id заодно появляется в ответе GET — фронт обязан вернуть его назад, иначе хост

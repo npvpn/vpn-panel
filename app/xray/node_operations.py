@@ -282,14 +282,18 @@ class NodeOperationScheduler:
             failures = self._dispatch()
         self._fail(failures)
 
+    def check_mutation_idle(self, node_id: int) -> None:
+        with self._lock:
+            if node_id in self._mutating:
+                raise NodeBusyError()
+
     @contextmanager
     def edit(self, node_id: int):
         with self.metadata(node_id):
             with self._lock:
                 if self._closed:
                     raise RuntimeError("node scheduler shutdown")
-                if node_id in self._mutating:
-                    raise NodeBusyError()
+                self.check_mutation_idle(node_id)
             yield
             with self._lock:
                 active = self._active.get(node_id)
@@ -333,7 +337,12 @@ class NodeOperationScheduler:
         with self.metadata(node_id):
             with self._lock:
                 active = self._active.get(node_id)
-                if node_id in self._mutating or (active is not None and active.running):
+                waiting = self._waiting.get(node_id)
+                if (
+                    node_id in self._mutating
+                    or (active is not None and (active.running or active.kind >= OperationKind.APPLY))
+                    or (waiting is not None and waiting.kind >= OperationKind.APPLY)
+                ):
                     raise NodeBusyError()
                 self._mutating.add(node_id)
                 cancelled = self._cancel_queued(node_id)

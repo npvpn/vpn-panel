@@ -1,9 +1,11 @@
 import _thread
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -43,7 +45,9 @@ def _node_has_inbound(node, inbound_tag: str) -> bool:
     `node.inbound_tags` заполняется после успешного start/restart набором тегов,
     с которым нода была поднята (см. node_has_inbound в app/xray/node_config.py).
     """
-    return node_has_inbound(getattr(node, "inbound_tags", None), inbound_tag)
+    return inbound_tag not in getattr(node, "excluded_inbound_tags", ()) and node_has_inbound(
+        getattr(node, "inbound_tags", None), inbound_tag
+    )
 
 
 def _get_ready_nodes():
@@ -442,22 +446,46 @@ def _cascade_kwargs(db, dbnode) -> dict:
     # Ленивый импорт: app.db.models тянет за собой app.xray (через цепочку моделей),
     # а top-level импорт CascadeRoute здесь замыкал цикл и ломал инициализацию
     # app.db.models при старте сервера (config.py:db_models становился частичным).
-    from app.db.models import CascadeRoute
+    from app.db.models import CascadeRoute, ManagedRoute
 
     role = dbnode.role.value if dbnode.role else "direct"
 
-    if role == "exit":
-        params = dbnode.cascade_params or {}
-        uuid = params.get("uuid")
-        if not uuid:
-            return {"role": "exit"}  # роль есть, но uuid ещё не сгенерён — нечего инъектить
+    managed = db.query(ManagedRoute).filter(ManagedRoute.entry_node_id == dbnode.id).all()
+    excluded = sorted(row.entry_inbound_tag for row in managed if row.xray_excluded)
+    exclusions = {"excluded_tags": excluded} if excluded else {}
+    bindings = [
+        (r.entry_inbound_tag, r.listen_address, r.listen_port)
+        for r in managed
+        if r.revision or r.pending_operation_id or r.xray_excluded or r.xray_exit_node_id is not None
+    ]
+    if bindings:
+        exclusions["managed_bindings"] = sorted(bindings)
+
+    if role == "exit" and (uuid := (dbnode.cascade_params or {}).get("uuid")):
         exit_routes = db.query(CascadeRoute).filter(CascadeRoute.exit_node_id == dbnode.id).all()
         clients = [{"inbound_tag": r.cascade_inbound_tag, "uuid": uuid} for r in exit_routes]
-        return {"role": "exit", "cascade_clients": clients}
+        exit_tags = db.query(ManagedRoute.xray_exit_tag).filter(ManagedRoute.xray_exit_node_id == dbnode.id)
+        clients.extend({"inbound_tag": tag, "uuid": uuid} for (tag,) in exit_tags)
+        exclusions["cascade_clients"] = clients
 
-    if role == "entry":
+    managed_cascades = [
+        SimpleNamespace(
+            entry_inbound_tag=row.entry_inbound_tag,
+            exit_node_id=row.xray_exit_node_id,
+            cascade_inbound_tag=row.xray_exit_tag,
+            exit_node=db.get(type(dbnode), row.xray_exit_node_id),
+        )
+        for row in managed
+        if row.xray_exit_node_id is not None
+    ]
+    if role == "entry" or managed_cascades:
+        managed_tags = {row.entry_inbound_tag for row in managed_cascades}
+        resolved = set()
         routes = []
-        for r in dbnode.cascade_routes:
+        legacy_routes = (
+            [r for r in dbnode.cascade_routes if r.entry_inbound_tag not in managed_tags] if role == "entry" else []
+        )
+        for r in [*legacy_routes, *managed_cascades]:
             exit_node = r.exit_node
             if not exit_node:
                 continue
@@ -471,11 +499,27 @@ def _cascade_kwargs(db, dbnode) -> dict:
             private_key = reality.get("privateKey")
             if not private_key:
                 continue  # инбаунд не REALITY — пропускаем
-            keys = xray.core.get_x25519(private_key=private_key)
-            if not keys:
+            try:
+                keys = xray.core.get_x25519(private_key=private_key)
+            except (OSError, subprocess.SubprocessError):
+                if r.entry_inbound_tag not in managed_tags:
+                    raise
+                continue
+            if not keys or not keys.get("public_key"):
                 continue
             server_names = reality.get("serverNames") or []
             short_ids = reality.get("shortIds") or []
+            if r.entry_inbound_tag in managed_tags:
+                stream = inbound.get("streamSettings") or {}
+                if (
+                    not server_names
+                    or not isinstance(inbound.get("port"), int)
+                    or inbound.get("protocol") != "vless"
+                    or stream.get("security") != "reality"
+                    or stream.get("network", "tcp") not in ("tcp", "raw")
+                ):
+                    continue
+                resolved.add(r.entry_inbound_tag)
             routes.append(
                 {
                     "entry_inbound_tag": r.entry_inbound_tag,
@@ -490,10 +534,17 @@ def _cascade_kwargs(db, dbnode) -> dict:
                     "fingerprint": reality.get("fingerprint") or "",
                 }
             )
+        # Every projected managed entry must have a resolved outbound on every
+        # start/restart. Omit only the failed listener; other routes stay usable.
+        unresolved = managed_tags - resolved
+        if unresolved:
+            exclusions["excluded_tags"] = sorted(set(excluded) | unresolved)
+        if resolved:
+            exclusions["managed_entry_tags"] = sorted(resolved)
         strategy = getattr(dbnode.cascade_balancer_strategy, "value", None) or "random"
-        return {"role": "entry", "entry_routes": routes, "strategy": strategy}
+        return {"role": "entry", "entry_routes": routes, "strategy": strategy, **exclusions}
 
-    return {"role": "direct"}
+    return {"role": role, **exclusions}
 
 
 _node_lifecycle_locks: dict[int, _thread.RLock] = {}
@@ -1175,6 +1226,7 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                         raise
 
                 get_node_scheduler().check_current(node_id)
+                node.excluded_inbound_tags = set(cascade_kwargs.get("excluded_tags", ()))
                 node.inbound_tags = set(node_inbound_tags)
                 version = node.get_version()
                 get_node_scheduler().check_current(node_id)
@@ -1284,6 +1336,7 @@ def _restart_node_impl(node_id, config=None, *, config_factory=None):
         get_node_scheduler().check_current(node_id)
         node.restart(config_json=node_config_json(config, node_inbound_tags, cascade_kwargs, blocked_user_ids))
         get_node_scheduler().check_current(node_id)
+        node.excluded_inbound_tags = set(cascade_kwargs.get("excluded_tags", ()))
         node.inbound_tags = set(node_inbound_tags)
         logger.debug(f'[restart_node] done node_id={node_id} ("{dbnode.name}")')
         logger.info(f'Xray core of "{dbnode.name}" node restarted')

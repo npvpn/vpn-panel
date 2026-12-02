@@ -66,6 +66,42 @@ def test_delete_is_accepted_during_running_background_operation(monkeypatch):
     db.commit.assert_called_once()
 
 
+def test_delete_with_an_active_route_leaves_node_running(monkeypatch):
+    route, operations = load_route(monkeypatch)
+    scheduler = NodeOperationScheduler(Executor(), Mock(), lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    node = SimpleNamespace(id=7, name="test", deletion_pending=False, status=NodeStatus.connected)
+    db = Mock()
+    db.get.return_value = node
+    route.crud.get_removable_routes.side_effect = route.RouteNodeConflict("Отключите управляемый маршрут")
+
+    with pytest.raises(HTTPException) as exc:
+        route.remove_node(node, db, Mock())
+
+    assert exc.value.status_code == 409
+    assert not node.deletion_pending
+    assert node.status is NodeStatus.connected
+    db.commit.assert_not_called()
+    assert not scheduler.pending(7)
+
+
+def test_delete_cannot_interrupt_route_admission_before_reserve(monkeypatch):
+    route, operations = load_route(monkeypatch)
+    scheduler = NodeOperationScheduler(Executor(), Mock(), lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    node = SimpleNamespace(id=7, name="test", deletion_pending=False, status=NodeStatus.connected)
+    db = Mock()
+    db.get.return_value = node
+
+    with scheduler.mutation(node.id), pytest.raises(HTTPException) as exc:
+        route.remove_node(node, db, Mock())
+
+    assert exc.value.status_code == 409
+    assert not node.deletion_pending
+    assert node.status is NodeStatus.connected
+    db.commit.assert_not_called()
+
+
 def test_queued_edit_cancels_old_intent_and_does_not_execute_it(monkeypatch):
     route, operations = load_route(monkeypatch)
     executor = Executor()

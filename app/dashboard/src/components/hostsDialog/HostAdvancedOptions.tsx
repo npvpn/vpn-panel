@@ -54,6 +54,7 @@ import { HostInjectionOptions } from "./HostInjectionOptions";
 import { templateInjection } from "./hostInjection";
 import { isSameHostValues } from "./hostValues";
 import { HostBalancingOptions } from "./HostBalancingOptions";
+import { ManagedHostRouteSelect } from "./ManagedHostRouteSelect";
 import { RHFInput } from "./RHFInput";
 import { RHFCheckbox } from "./RHFCheckbox";
 import { RHFSelect } from "./RHFSelect";
@@ -69,6 +70,7 @@ const HOST_TABS: { labelKey: string; fields: string[] }[] = [
   {
     labelKey: "hostsDialog.tabs.connection",
     fields: [
+      "managed_route_id",
       "port",
       "sni",
       "host",
@@ -174,6 +176,7 @@ export const HostAdvancedOptions = memo(
     const [botSearch, setBotSearch] = useState("");
     const form = useFormContext();
     const currentHost = useWatch({ control, name: `${hostKey}.${index}` }) || {};
+    const routeBound = !!currentHost.managed_route_id;
     const effectiveInjection = currentHost.host_injection ?? currentHost.template_injection;
     const composite = !!effectiveInjection?.enabled;
     const [templatesLoaded, setTemplatesLoaded] = useState(false);
@@ -341,6 +344,7 @@ export const HostAdvancedOptions = memo(
                 >
                 {/* Remark и Address — в начале «Подключения»; какой хост открыт,
                     видно в заголовке окна */}
+                {!isPlaceholder && <ManagedHostRouteSelect path={`${hostKey}.${index}`} />}
                 {hideRemarkAddress && remarkAddressInvalid && (
                   <Text gridColumn="1 / -1" fontSize="sm" color="red.500">
                     {t("hostsDialog.errors.fixRemarkAddressInList")}
@@ -380,6 +384,7 @@ export const HostAdvancedOptions = memo(
                         gridColumn: { md: "1 / -1" },
                       }}
                       inputProps={{
+                        isReadOnly: routeBound,
                         size: "sm",
                         borderRadius: "4px",
                       }}
@@ -392,6 +397,7 @@ export const HostAdvancedOptions = memo(
                     />
                   </>
                 )}
+                {!routeBound && <>
                 <RHFInput
                   label={t("hostsDialog.port")}
                   registerProps={register(`${hostKey}.${index}.port`)}
@@ -614,6 +620,7 @@ export const HostAdvancedOptions = memo(
                   })}
                 </RHFSelect>
 
+                </>}
                 <RHFSelect
                   label={t("hostsDialog.fingerprint")}
                   registerProps={register(`${hostKey}.${index}.fingerprint`)}
@@ -634,6 +641,7 @@ export const HostAdvancedOptions = memo(
                   })}
                 </RHFSelect>
 
+                {!routeBound && <>
                 <RHFCheckbox
                   label={t("hostsDialog.useSniAsHost")}
                   registerProps={register(`${hostKey}.${index}.use_sni_as_host`)}
@@ -645,6 +653,7 @@ export const HostAdvancedOptions = memo(
                   registerProps={register(`${hostKey}.${index}.allowinsecure`)}
                   error={accordionErrors?.allowinsecure}
                 />
+                </>}
               </SimpleGrid>
             </TabPanel>
             <TabPanel px={0}>
@@ -800,7 +809,7 @@ export const HostAdvancedOptions = memo(
                   }}
                 />
 
-                {["splithttp", "xhttp"].includes(inbound?.network) && (
+                {!routeBound && ["splithttp", "xhttp"].includes(inbound?.network) && (
                   <FormControl
                     isInvalid={!!accordionErrors?.xhttp_extra}
                     gridColumn={{ md: "1 / -1" }}
@@ -1084,7 +1093,7 @@ export const HostAdvancedOptions = memo(
                   </FormControl>
                 {!isPlaceholder && (
                 <>
-                {nodes.filter((n) => n.id != null).length > 0 && (
+                {!routeBound && nodes.filter((n) => n.id != null).length > 0 && (
                   <FormControl gridColumn={{ md: "1 / -1" }}>
                     <FormLabel>{t("hostsDialog.linkedNodes")}</FormLabel>
                     <Text
@@ -1338,7 +1347,7 @@ export const HostAdvancedOptions = memo(
                   errors={accordionErrors}
                   completeCatalog={completeCatalog}
                 />
-                <HostBalancingOptions hostKey={hostKey} index={index} nodes={nodes} errors={accordionErrors} composite={composite} />
+                <HostBalancingOptions hostKey={hostKey} index={index} nodes={nodes} errors={accordionErrors} composite={composite || routeBound} />
               </SimpleGrid>
             </TabPanel>
           </TabPanels>

@@ -25,10 +25,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.db import crud
-from app.db.models import LocationMembership, ProxyHost, User, UserNodePin
+from app.db.models import LocationMembership, ManagedRoute, ProxyHost, User, UserNodePin
+from app.services.managed_host_routes import host_available
 from app.services.xray_templates import composition_classifier
 from app.subscription.address_context import (
     choose_nodes,
@@ -218,14 +219,19 @@ def _location_catalog(db, tags):
     lookup = build_template_lookup(get_active_bodies(db))
     hosts = (
         db.query(ProxyHost)
-        .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes), selectinload(ProxyHost.bots))
+        .options(
+            selectinload(ProxyHost.nodes),
+            selectinload(ProxyHost.balancer_nodes),
+            selectinload(ProxyHost.bots),
+            joinedload(ProxyHost.managed_route).joinedload(ManagedRoute.entry_node),
+        )
         .filter(ProxyHost.is_disabled.isnot(True), ProxyHost.inbound_tag.in_(tags))
         .order_by(ProxyHost.id)
         .all()
     )
     candidates = []
     for host in hosts:
-        if host.is_placeholder:
+        if host.is_placeholder or not host_available(host):
             continue
         try:
             injection = resolve_host_injection(host.host_injection, lookup(host.client_config_id))
@@ -370,14 +376,19 @@ def _build_scope(db: Session, user_id: int, first_day: int, last_day: int) -> _H
     # несуществующего юзера лишённым вообще всех хостов было бы новым, никем не
     # проверенным поведением ради случая, который никогда не должен наступить.
     visible_tags = _visible_inbound_tags(dbuser) if dbuser else set()
-    all_hosts = db.query(ProxyHost).order_by(ProxyHost.id).all()
+    all_hosts = (
+        db.query(ProxyHost)
+        .options(joinedload(ProxyHost.managed_route).joinedload(ManagedRoute.entry_node))
+        .order_by(ProxyHost.id)
+        .all()
+    )
     # Та же логика, что и в рендере подписки и в list_pinnable_hosts: пустой
     # bot_usernames значит «никому», кроме соло-панели и панели с одним ботом,
     # где это решает panel_bot_count. Плюс фильтры is_disabled и инбаундов юзера.
     hosts = [
         host
         for host in all_hosts
-        if not host.is_disabled
+        if host_available(host)
         and host_allowed_for_bot(host.bot_usernames, user_bot_username, panel_bot_count=panel_bot_count)
         and (dbuser is None or host.inbound_tag in visible_tags)
     ]

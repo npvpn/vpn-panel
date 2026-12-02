@@ -177,6 +177,7 @@ export const HostRow = memo(function HostRow({
 }: HostRowProps) {
   const { register, control } =
     useFormContext<z.infer<typeof hostsFormSchema>>();
+  const routeId = useWatch({ control, name: `hosts.${index}.managed_route_id` });
   const isPlaceholder = useWatch({ control, name: `${HOST_KEY}.${index}.is_placeholder` });
 
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
@@ -303,6 +304,7 @@ export const HostRow = memo(function HostRow({
                     <Box as="span">
                       <Switch
                         aria-label={t("hostsDialog.placeholder")}
+                        isDisabled={!!routeId}
                         isChecked={field.value}
                         onChange={(e) => field.onChange(e.target.checked)}
                       />
@@ -337,6 +339,7 @@ export const HostRow = memo(function HostRow({
               placeholder="{SERVER_IP}"
               rightElement={<HostInfoPopover t={t} />}
               formControlProps={{
+                isReadOnly: !!routeId,
                 isInvalid: !!accordionErrors?.address,
               }}
               formLabelProps={{ mb: 1 }}

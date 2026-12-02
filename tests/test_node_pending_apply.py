@@ -467,7 +467,8 @@ def test_delete_admission_is_serialized_with_metadata_save():
     entered = threading.Event()
 
     def deleting():
-        with scheduler.mutation(7):
+        with scheduler.metadata(7):
+            scheduler.check_mutation_idle(7)
             entered.set()
 
     with scheduler.edit(7):

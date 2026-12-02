@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 def hosts(storage: dict):
     global panel_bot_count
     from app.db import GetDB, crud
+    from app.services.managed_host_routes import host_available
 
     storage.clear()
     with GetDB() as db:
@@ -133,7 +134,7 @@ def hosts(storage: dict):
                     "order": host.order,
                 }
                 for host in inbound_hosts
-                if not host.is_disabled
+                if host_available(host)
             ]
 
     from app.services.location_history import topology_changed

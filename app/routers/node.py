@@ -14,6 +14,7 @@ from app.models.admin import Admin
 from app.models.node import (
     NodeCreate,
     NodeDeletionPendingError,
+    NodeHostInventory,
     NodeModify,
     NodeNotFoundError,
     NodeResponse,
@@ -22,6 +23,8 @@ from app.models.node import (
 )
 from app.models.proxy import ProxyHost
 from app.services import node_lifecycle
+from app.services.node_host_memberships import get_node_host_memberships
+from app.services.route_node_changes import RouteNodeConflict
 from app.utils import responses
 from app.xray.node_operations import NodeBusyError
 
@@ -32,7 +35,7 @@ router = APIRouter(tags=["Node"], prefix="/api", responses={401: responses._401,
 def _node_conflict():
     try:
         yield
-    except (NodeBusyError, NodeDeletionPendingError) as exc:
+    except (NodeBusyError, NodeDeletionPendingError, RouteNodeConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except NodeNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Node not found") from exc
@@ -85,6 +88,16 @@ def get_node(
 ):
     """Retrieve details of a specific node by its ID."""
     return dbnode
+
+
+@router.get("/node/{node_id}/hosts", response_model=NodeHostInventory)
+def get_node_hosts(
+    _: Admin = Depends(Admin.check_sudo_admin),
+    dbnode: DBNode = Depends(get_dbnode),
+    db: Session = Depends(get_db),
+):
+    """List the node's saved host roles and contributing composite sources."""
+    return get_node_host_memberships(db, int(dbnode.id), set(xray.config.inbounds_by_tag))
 
 
 @router.websocket("/node/{node_id}/logs")
@@ -193,7 +206,8 @@ def remove_node(
 ):
     """Remove a node from service and schedule its final deletion."""
     node_name = dbnode.name
-    pending = node_lifecycle.remove_node(db, dbnode)
+    with _node_conflict():
+        pending = node_lifecycle.remove_node(db, dbnode)
     logger.info('Deletion requested for node "%s"', node_name)
     return {"deletion_pending": pending}
 

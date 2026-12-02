@@ -106,6 +106,21 @@ def test_running_admin_mutation_rejected_and_queued_mutation_cancels():
     assert calls == []
 
 
+@pytest.mark.parametrize("kind", ["APPLY", "DELETE"])
+def test_route_mutation_does_not_cancel_queued_lifecycle_operation(kind):
+    module, executor, scheduler = runtime(concurrency=1)
+    operation = getattr(module.OperationKind, kind)
+    queued = scheduler.prepare_priority(1, operation)
+
+    with pytest.raises(module.NodeBusyError), scheduler.mutation(1):
+        pytest.fail("Route mutation must wait for the lifecycle operation")
+
+    assert not queued.cancelled()
+    scheduler.ready(1, queued)
+    executor.run()
+    assert queued.done()
+
+
 def test_future_cancel_and_submit_failure_do_not_leave_pending():
     module, executor, scheduler = runtime(concurrency=1)
     first = scheduler.request(1, module.OperationKind.SOFT)
