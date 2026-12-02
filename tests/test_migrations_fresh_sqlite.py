@@ -66,8 +66,27 @@ def test_fresh_sqlite_reaches_head(alembic_cfg):
     engine = _engine(alembic_cfg)
     try:
         assert _current_revision(engine) == heads[0]
-        columns = {col["name"] for col in sa.inspect(engine).get_columns("nodes")}
+        inspector = sa.inspect(engine)
+        columns = {col["name"] for col in inspector.get_columns("nodes")}
         assert "control_session_id" in columns
+        assert "torrent_user_blocks" in inspector.get_table_names()
+        host_columns = {col["name"] for col in inspector.get_columns("hosts")}
+        assert "managed_route_id" in host_columns
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("installed_revision", ["9a2653f4d190", "a91c3e7b4d20"])
+def test_torrent_blocks_and_managed_routes_upgrade_from_either_head(alembic_cfg, installed_revision):
+    command.upgrade(alembic_cfg, installed_revision)
+    command.upgrade(alembic_cfg, "head")
+
+    engine = _engine(alembic_cfg)
+    try:
+        assert _current_revision(engine) == ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        inspector = sa.inspect(engine)
+        assert "torrent_user_blocks" in inspector.get_table_names()
+        assert "managed_route_id" in {column["name"] for column in inspector.get_columns("hosts")}
     finally:
         engine.dispose()
 
