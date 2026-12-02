@@ -31,6 +31,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_torrent_user_blocks_user_id", table_name="torrent_user_blocks")
+    # Индекс user_id — единственный, который держит FK на users.id: MySQL
+    # снимает служебный индекс при создании ix_torrent_user_blocks_user_id
+    # и отвечает 1553, если снять его до drop_table. Индекс node_id можно
+    # снять: внешний ключ обслуживает uq_torrent_user_blocks.
     op.drop_index("ix_torrent_user_blocks_node_id", table_name="torrent_user_blocks")
     op.drop_table("torrent_user_blocks")
