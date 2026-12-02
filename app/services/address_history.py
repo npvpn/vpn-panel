@@ -274,7 +274,7 @@ def _audience_locations(catalog, bot_username, blocked, bot_count, inspect_host_
     def resolve(item, catalog):
         if not item["injection"]:
             return item["endpoints"]
-        selected, _, _ = compose_endpoints(item, catalog)
+        selected, _, _, _ = compose_endpoints(item, catalog)
         return [entry for _, entry in selected]
 
     result = []
