@@ -14,6 +14,8 @@ class ManagedPushRequest(BaseModel):
 
 class ManagedBotSettingsPayload(BaseModel):
     username: str = Field(min_length=1, max_length=64)
+    # Non-secret identity metadata is part of every push, including queue retries.
+    external_bot: bool = False
     title: str | None = Field(None, max_length=128)
     bot_url: str
     web_url: str

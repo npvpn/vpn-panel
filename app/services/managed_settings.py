@@ -219,7 +219,7 @@ def _apply_locked_managed_bot_push(
         )
         db.add(bot)
         db.flush()
-        if is_first_bot:
+        if is_first_bot and not normalized["external_bot"]:
             db.query(User).update({User.bot_id: bot.id}, synchronize_session=False)
         logger.info(
             "managed bot push: created panel bot id=%s username=%s source_bot_id=%s",

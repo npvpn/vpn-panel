@@ -160,6 +160,24 @@ def test_first_push_creates_enabled_bot_and_later_uses_stable_source_id(db):
     assert bots[0].admin_sync_enabled is True
 
 
+@pytest.mark.parametrize("external_bot", [True, False, None])
+def test_only_first_platform_bot_claims_legacy_users(db, external_bot):
+    legacy = User(username="legacy", bot_id=None)
+    db.add(legacy)
+    db.commit()
+    data = dict(MANAGED_DATA)
+    if external_bot is not None:
+        data["external_bot"] = external_bot
+
+    svc.apply_managed_bot_push(db, svc.BOT_SETTINGS_KEY, 42, data=data, version="v1", source="admin")
+    # A retry has no access_token and must preserve the same ownership rule.
+    svc.apply_managed_bot_push(db, svc.BOT_SETTINGS_KEY, 42, data=data, version="v1", source="admin")
+
+    db.refresh(legacy)
+    bot = db.query(Bot).filter(Bot.source_bot_id == 42).one()
+    assert legacy.bot_id == (None if external_bot else bot.id)
+
+
 def test_disabled_existing_bot_rejects_push(db):
     db.add(Bot(username="synced_bot", admin_sync_enabled=False))
     db.commit()
