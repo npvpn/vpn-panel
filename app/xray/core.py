@@ -19,6 +19,8 @@ class XRayCore:
         self.version = self.get_version()
         self.process = None
         self.restarting = False
+        self._restart_lock = threading.Lock()
+        self.config_factory: Callable[[], XRayConfig] | None = None
         self.inbound_filter: Callable[[XRayConfig], XRayConfig] | None = None  # применяется в start()
 
         self._logs_buffer = deque(maxlen=100)
@@ -146,16 +148,16 @@ class XRayCore:
             threading.Thread(target=func).start()
 
     def restart(self, config: XRayConfig):
-        if self.restarting is True:
-            return
-
-        try:
-            self.restarting = True
-            logger.warning("Restarting Xray core...")
-            self.stop()
-            self.start(config)
-        finally:
-            self.restarting = False
+        with self._restart_lock:
+            try:
+                self.restarting = True
+                logger.warning("Restarting Xray core...")
+                if factory := getattr(self, "config_factory", None):
+                    config = factory()
+                self.stop()
+                self.start(config)
+            finally:
+                self.restarting = False
 
     def on_start(self, func: callable):
         self._on_start_funcs.append(func)

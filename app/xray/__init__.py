@@ -33,6 +33,7 @@ try:
 finally:
     config = XRayConfig(XRAY_JSON, api_port=api_port)
     del api_port
+core.config_factory = lambda: config.include_db_users()
 
 api = XRayAPI(config.api_host, config.api_port)
 
