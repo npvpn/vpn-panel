@@ -17,7 +17,7 @@ def push_managed_bot(
     source_bot_id: int,
     payload: ManagedPushRequest,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(Admin.check_sudo_admin),
 ):
     del admin
     if key not in svc.MANAGED_BOT_SECTIONS:
@@ -48,7 +48,7 @@ def get_managed_bot(
     key: str,
     source_bot_id: int,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(Admin.check_sudo_admin),
 ):
     del admin
     if key not in svc.MANAGED_BOT_SECTIONS:
