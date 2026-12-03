@@ -45,23 +45,15 @@ def _recover_pending_nodes(node_ids, *, deleting=False):
 
 
 def core_health_check():
-    config = None
     now = time.time()
 
     # Возвращаем уже освобождённые арены прошлых работ. Snapshot активной
     # команды живёт до её реального завершения, а не до следующего health tick.
     trim_malloc()
 
-    def wave_config():
-        """Snapshot только для локального core; ноды строят его после admission."""
-        nonlocal config
-        if config is None:
-            config = xray.config.include_db_users()
-        return config
-
     # main core
     if not xray.core.started:
-        xray.core.restart(wave_config())
+        xray.core.restart(only_if_stopped=True)
 
     with GetDB() as db:
         dbnodes = crud.get_nodes(db=db, enabled=True, include_pending=True)

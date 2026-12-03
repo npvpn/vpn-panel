@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from threading import Lock
 
 import commentjson
 from fastapi import APIRouter, Depends, HTTPException, WebSocket
@@ -8,14 +9,46 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import xray
 from app.db import Session, crud, get_db
+from app.db.models import CascadeRoute, ManagedRoute, Node
 from app.models.admin import Admin
 from app.models.core import CoreStats, MasterInbounds
+from app.models.node import NodeRole
 from app.services.route_catalog import validate_managed_bindings
 from app.utils import responses
 from app.xray import XRayConfig
+from app.xray.config_changes import classify_config_change
+from app.xray.node_config import node_has_local_connection, node_uses_inbound
 from config import XRAY_JSON
 
 router = APIRouter(tags=["Core"], prefix="/api", responses={401: responses._401})
+
+_core_config_apply_lock = Lock()
+_core_config_apply_completed = True
+
+
+def _infrastructure_tags(config) -> set[str]:
+    """Теги, которые не фильтруются по назначенным ноде прокси-inbound'ам."""
+    return {inbound["tag"] for inbound in config.get("inbounds", [])} - set(config.inbounds_by_tag)
+
+
+def _cascade_dependent_node_ids(db: Session, inbound_tags: frozenset[str]) -> set[int]:
+    """Entry-ноды, чей cascade-outbound читает один из изменённых тегов."""
+    if not inbound_tags:
+        return set()
+
+    legacy_rows = db.query(CascadeRoute).filter(CascadeRoute.cascade_inbound_tag.in_(inbound_tags)).all()
+    managed_rows = db.query(ManagedRoute).filter(ManagedRoute.xray_exit_node_id.is_not(None)).all()
+    managed_bindings = {(row.entry_node_id, row.entry_inbound_tag) for row in managed_rows}
+    managed_dependents = {row.entry_node_id for row in managed_rows if row.xray_exit_tag in inbound_tags}
+    entry_ids = {row.entry_node_id for row in legacy_rows}
+    roles = dict(db.query(Node.id, Node.role).filter(Node.id.in_(entry_ids)).all())
+    legacy_dependents = {
+        row.entry_node_id
+        for row in legacy_rows
+        if roles.get(row.entry_node_id) == NodeRole.entry
+        and (row.entry_node_id, row.entry_inbound_tag) not in managed_bindings
+    }
+    return legacy_dependents | managed_dependents
 
 
 @router.websocket("/core/logs")
@@ -85,8 +118,7 @@ def get_core_stats(admin: Admin = Depends(Admin.get_current)):
 @router.post("/core/restart", responses={403: responses._403})
 def restart_core(admin: Admin = Depends(Admin.check_sudo_admin)):
     """Restart the core and all connected nodes."""
-    startup_config = xray.config.include_db_users()
-    xray.core.restart(startup_config)
+    startup_config = xray.core.restart()
 
     for node_id, node in list(xray.nodes.items()):
         if node.connected:
@@ -119,17 +151,39 @@ def modify_core_config(
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
-    xray.config = config
-    with open(XRAY_JSON, "w") as f:
-        f.write(json.dumps(payload, indent=4))
+    global _core_config_apply_completed
+    with _core_config_apply_lock:
+        previous_config = xray.config
+        change = classify_config_change(previous_config, config)
+        if _core_config_apply_completed and not change.common_changed and not change.changed_inbound_tags:
+            return payload
 
-    startup_config = xray.config.include_db_users()
-    xray.core.restart(startup_config)
-    for node_id, node in list(xray.nodes.items()):
-        if node.connected:
-            xray.operations.restart_node(node_id, startup_config)
+        infrastructure_tags = (
+            _infrastructure_tags(previous_config) | _infrastructure_tags(config)
+        ) & change.changed_inbound_tags
+        restart_all_nodes = not _core_config_apply_completed or change.common_changed or bool(infrastructure_tags)
+        cascade_node_ids = set() if restart_all_nodes else _cascade_dependent_node_ids(db, change.changed_inbound_tags)
+        _core_config_apply_completed = False
+        # Очередь нод строит снимок при исполнении, поэтому публикуем кандидат до
+        # постановки рестартов. Флаг выше не даёт сбою превратить повтор в no-op.
+        xray.config = config
+        with open(XRAY_JSON, "w") as f:
+            f.write(json.dumps(payload, indent=4))
 
-    xray.hosts.update()
+        startup_config = xray.core.restart()
+        for node_id, node in list(xray.nodes.items()):
+            needs_restart = (
+                restart_all_nodes
+                or node_id in cascade_node_ids
+                or any(node_uses_inbound(node, inbound_tag) for inbound_tag in change.changed_inbound_tags)
+            )
+            if needs_restart and node_has_local_connection(node):
+                restart = xray.operations.restart_node(node_id, startup_config)
+                if restart.done():
+                    restart.result()
+
+        xray.hosts.update()
+        _core_config_apply_completed = True
 
     return payload
 
@@ -156,5 +210,5 @@ def modify_master_inbounds(
 
     crud.set_master_inbounds(db, tags)
     xray.operations.refresh_master_inbounds(db)
-    xray.core.restart(xray.config.include_db_users())
+    xray.core.restart()
     return MasterInbounds(inbounds=tags)
