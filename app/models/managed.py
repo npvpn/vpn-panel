@@ -9,6 +9,7 @@ class ManagedPushRequest(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
     source: str = ""
+    access_token: str | None = None
 
 
 class ManagedBotSettingsPayload(BaseModel):

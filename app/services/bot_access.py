@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime
+from typing import Literal, cast
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.orm import Session
+
+from app.db import crud, get_db
+from app.db.models import Bot, ProxyHost, User, UserDevice
+from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
+from app.xray.host_addresses import host_allowed_for_bot
+
+_bearer = HTTPBearer(auto_error=False)
+_VISION_FLOW = "xtls-rprx-vision"
+
+
+class BotAccessUserCreate(BaseModel):
+    username: str
+    proxies: dict
+    expire: int = Field(ge=0)
+    device_limit: int = Field(ge=0)
+
+    @field_validator("username")
+    @classmethod
+    def valid_username(cls, value: str) -> str:
+        if not USERNAME_REGEXP.match(value):
+            raise ValueError("invalid username")
+        return value
+
+    @field_validator("proxies")
+    @classmethod
+    def only_vision_vless(cls, value: dict) -> dict:
+        if value != {"vless": {"flow": _VISION_FLOW}}:
+            raise ValueError("proxies must contain only vless with xtls-rprx-vision flow")
+        return value
+
+
+class BotAccessUserModify(BaseModel):
+    expire: int | None = Field(default=None, ge=0)
+    device_limit: int | None = Field(default=None, ge=0)
+    status: Literal["active", "disabled"] | None = None
+    model_config = ConfigDict(extra="forbid")
+
+
+class BotAccessUserResponse(BaseModel):
+    username: str
+    status: str
+    expire: int | None
+    device_limit: int | None
+    subscription_url: str
+
+
+class BotAccessDeviceResponse(BaseModel):
+    id: int
+    device_model: str | None
+    device_os: str | None
+    ver_os: str | None
+    status: str
+    last_seen: datetime
+    last_ip: str | None
+
+
+class BotAccessHostResponse(BaseModel):
+    remark: str
+
+
+def require_bot_access(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    db: Session = Depends(get_db),
+) -> Bot:
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise _unauthorized()
+
+    token_hash = hashlib.sha256(credentials.credentials.encode("utf-8")).hexdigest()
+    bot = db.query(Bot).filter(Bot.api_token_hash == token_hash).first()
+    if bot is None:
+        raise _unauthorized()
+    return bot
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _response(dbuser: User) -> BotAccessUserResponse:
+    return BotAccessUserResponse(
+        username=cast(str, dbuser.username),
+        status=dbuser.status.value if hasattr(dbuser.status, "value") else str(dbuser.status),
+        expire=cast(int | None, dbuser.expire),
+        device_limit=cast(int | None, dbuser.device_limit),
+        subscription_url=dbuser.subscription_url,
+    )
+
+
+def get_owned_user(db: Session, bot: Bot, username: str) -> User:
+    dbuser = db.query(User).filter(User.username == username, User.bot_id == bot.id).first()
+    if dbuser is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return dbuser
+
+
+def create_user(db: Session, bot: Bot, payload: BotAccessUserCreate) -> User:
+    user = UserCreate.model_validate(
+        {
+            "username": payload.username,
+            "proxies": payload.proxies,
+            "inbounds": {},
+            "expire": payload.expire,
+            "device_limit": payload.device_limit,
+            "bot_username": bot.username,
+        }
+    )
+    return crud.create_user(db, user, admin=None)
+
+
+def list_users(db: Session, bot: Bot) -> list[User]:
+    return db.query(User).filter(User.bot_id == bot.id).order_by(User.username.asc()).all()
+
+
+def update_user(db: Session, dbuser: User, payload: BotAccessUserModify) -> User:
+    modify = UserModify.model_validate(payload.model_dump(exclude_unset=True))
+    return crud.update_user(db, dbuser, modify)
+
+
+def revoke_user_sub(db: Session, dbuser: User) -> User:
+    dbuser = crud.revoke_user_sub(db, dbuser)
+    return crud.ensure_subscription_token(db, dbuser)
+
+
+def user_response(dbuser: User) -> BotAccessUserResponse:
+    return _response(dbuser)
+
+
+def list_devices(db: Session, dbuser: User) -> list[UserDevice]:
+    return crud.get_user_devices(db, dbuser)
+
+
+def get_owned_device(db: Session, dbuser: User, device_id: int) -> UserDevice:
+    dbdevice = crud.get_user_device(db, dbuser, device_id)
+    if dbdevice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+    return dbdevice
+
+
+def delete_device(db: Session, dbdevice: UserDevice) -> None:
+    crud.delete_user_device(db, dbdevice)
+
+
+def device_response(dbdevice: UserDevice) -> BotAccessDeviceResponse:
+    return BotAccessDeviceResponse(
+        id=cast(int, dbdevice.id),
+        device_model=cast(str | None, dbdevice.device_model),
+        device_os=cast(str | None, dbdevice.device_os),
+        ver_os=cast(str | None, dbdevice.ver_os),
+        status=cast(str, dbdevice.status),
+        last_seen=cast(datetime, dbdevice.last_seen),
+        last_ip=cast(str | None, dbdevice.last_ip),
+    )
+
+
+def list_host_remarks(db: Session, bot: Bot) -> list[BotAccessHostResponse]:
+    panel_bot_count = crud.count_bots(db)
+    hosts = db.query(ProxyHost).order_by(ProxyHost.order.asc(), ProxyHost.id.asc()).all()
+    remarks: list[BotAccessHostResponse] = []
+    for host in hosts:
+        if host.is_disabled or host.is_hidden or host.is_placeholder:
+            continue
+        if not host_allowed_for_bot(host.bot_usernames, bot.username, panel_bot_count=panel_bot_count):
+            continue
+        remarks.append(BotAccessHostResponse(remark=host.remark))
+    return remarks

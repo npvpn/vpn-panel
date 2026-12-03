@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -121,6 +122,7 @@ def apply_managed_bot_push(
     data: dict[str, Any],
     version: str,
     source: str,
+    access_token: str | None = None,
 ) -> dict[str, Any]:
     section = MANAGED_BOT_SECTIONS[key]
     normalized = section.validate(data)
@@ -146,6 +148,7 @@ def apply_managed_bot_push(
             version=version,
             source=source,
             section=section,
+            access_token=access_token,
         )
 
 
@@ -158,6 +161,7 @@ def _apply_locked_managed_bot_push(
     version: str,
     source: str,
     section: Any,
+    access_token: str | None = None,
 ) -> dict[str, Any]:
     from app.db import crud
     from app.db.models import Bot, BotSettings, ManagedSetting, User
@@ -193,6 +197,17 @@ def _apply_locked_managed_bot_push(
         )
         raise ManagedBotConflictError("bot_username_conflict")
 
+    access_token_hash = None
+    if access_token:
+        access_token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        token_match = db.query(Bot).filter(Bot.api_token_hash == access_token_hash).first()
+        if token_match is not None and (bot is None or token_match.id != bot.id):
+            logger.warning(
+                "managed bot push conflict: access token already belongs to panel_bot_id=%s",
+                token_match.id,
+            )
+            raise ManagedBotConflictError("bot_access_token_conflict")
+
     if bot is None:
         is_first_bot = crud.count_bots(db) == 0
         crud.bind_all_hosts_to_only_bot(db)
@@ -225,6 +240,8 @@ def _apply_locked_managed_bot_push(
     bot_row.source_bot_id = source_bot_id
     bot_row.username = normalized["username"]
     bot_row.title = normalized["title"]
+    if access_token_hash:
+        bot_row.api_token_hash = access_token_hash
 
     settings = db.query(BotSettings).filter(BotSettings.bot_id == bot.id).first()
     if settings is None:

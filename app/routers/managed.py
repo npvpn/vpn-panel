@@ -30,6 +30,7 @@ def push_managed_bot(
             data=payload.data,
             version=payload.version,
             source=payload.source,
+            access_token=payload.access_token,
         )
         xray.hosts.update()
         return state
