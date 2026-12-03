@@ -2,9 +2,14 @@ import hashlib
 import json
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from threading import Barrier
 
 import pytest
-from sqlalchemy import create_engine
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 # Model imports reach app.subscription.share through app.models.user. This test
@@ -16,6 +21,7 @@ sys.modules.setdefault("app.subscription.share", _share_stub)
 from app.db.base import Base
 from app.db.models import Bot, BotSettings, ManagedSetting, User
 from app.services import managed_settings as svc
+from app.services.bot_access import require_bot_access
 
 MANAGED_DATA = {
     "username": "external_bot",
@@ -41,7 +47,7 @@ def db():
         session.close()
 
 
-def push(db, *, access_token: str | None = None):
+def push(db, *, access_token: str | None = None, rotation_id: str | None = None):
     return svc.apply_managed_bot_push(
         db,
         svc.BOT_SETTINGS_KEY,
@@ -50,6 +56,7 @@ def push(db, *, access_token: str | None = None):
         version="v1",
         source="telegram",
         access_token=access_token,
+        rotation_id=rotation_id,
     )
 
 
@@ -70,17 +77,96 @@ def test_managed_push_hashes_access_token_without_storing_plaintext(db):
     db.refresh(bot)
     assert bot.api_token_hash == hashlib.sha256(b"secret-token").hexdigest()
 
-    push(db, access_token="replacement-token")
+
+def authenticate(db, token):
+    return require_bot_access(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+
+
+def test_rotation_preserves_active_until_pending_bearer_promotes_it(db):
+    push(db, access_token="active-token")
+    bot = db.query(Bot).one()
+    active_hash = bot.api_token_hash
+    push(db, access_token="pending-token", rotation_id="rotation-1")
     db.refresh(bot)
-    assert bot.api_token_hash == hashlib.sha256(b"replacement-token").hexdigest()
+
+    assert bot.api_token_hash == active_hash
+    assert bot.api_token_pending_hash == hashlib.sha256(b"pending-token").hexdigest()
+    assert bot.api_token_rotation_id == "rotation-1"
+    assert datetime.utcnow() + timedelta(minutes=14) < bot.api_token_pending_expires_at
+    assert bot.api_token_pending_expires_at <= datetime.utcnow() + timedelta(minutes=15)
+    assert authenticate(db, "active-token").id == bot.id
+    assert bot.api_token_pending_hash is not None
+
+    assert authenticate(db, "pending-token").id == bot.id
+    db.refresh(bot)
+    assert bot.api_token_hash == hashlib.sha256(b"pending-token").hexdigest()
+    assert bot.api_token_pending_hash is None
+    assert bot.api_token_rotation_id is None
+    assert bot.api_token_pending_expires_at is None
+    assert authenticate(db, "pending-token").id == bot.id
+    with pytest.raises(HTTPException) as exc:
+        authenticate(db, "active-token")
+    assert exc.value.status_code == 401
+
+
+def test_pending_retry_and_ordinary_push_preserve_candidate_and_expiration(db):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    bot = db.query(Bot).one()
+    original = (bot.api_token_hash, bot.api_token_pending_hash, bot.api_token_pending_expires_at)
+
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    push(db)
+    push(db, access_token="")
+    db.refresh(bot)
+
+    assert (bot.api_token_hash, bot.api_token_pending_hash, bot.api_token_pending_expires_at) == original
+    assert bot.api_token_rotation_id == "rotation-1"
+
+
+@pytest.mark.parametrize("token, rotation_id", [("other-token", "rotation-2"), ("other-token", "rotation-1")])
+def test_unexpired_pending_rejects_another_rotation_or_candidate(db, token, rotation_id):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+
+    with pytest.raises(svc.ManagedBotConflictError, match="bot_access_rotation_pending"):
+        push(db, access_token=token, rotation_id=rotation_id)
+    db.rollback()
+    bot = db.query(Bot).one()
+    assert bot.api_token_hash == hashlib.sha256(b"active-token").hexdigest()
+    assert bot.api_token_pending_hash == hashlib.sha256(b"pending-token").hexdigest()
+
+
+def test_rotation_requires_id_but_initial_issuance_does_not(db):
+    push(db, access_token="active-token")
+    with pytest.raises(svc.ManagedBotConflictError, match="bot_access_rotation_id_required"):
+        push(db, access_token="pending-token")
+
+
+def test_expired_pending_cannot_authenticate_and_can_be_replaced(db):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    bot = db.query(Bot).one()
+    bot.api_token_pending_expires_at = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        authenticate(db, "pending-token")
+    assert exc.value.status_code == 401
+    assert authenticate(db, "active-token").id == bot.id
+    push(db, access_token="replacement-token", rotation_id="rotation-2")
+    db.refresh(bot)
+    assert bot.api_token_hash == hashlib.sha256(b"active-token").hexdigest()
+    assert bot.api_token_pending_hash == hashlib.sha256(b"replacement-token").hexdigest()
+    assert bot.api_token_rotation_id == "rotation-2"
 
 
 def test_managed_push_rejects_access_token_owned_by_another_bot(db):
-    push(db, access_token="shared-token")
+    push(db, access_token="shared-token", rotation_id="same-token-retry")
     first_bot = db.query(Bot).filter(Bot.source_bot_id == 2484).one()
     original_hash = first_bot.api_token_hash
 
-    push(db, access_token="shared-token")
+    push(db, access_token="shared-token", rotation_id="same-token-retry")
 
     second_bot_data = {
         **MANAGED_DATA,
@@ -100,3 +186,61 @@ def test_managed_push_rejects_access_token_owned_by_another_bot(db):
 
     db.refresh(first_bot)
     assert first_bot.api_token_hash == original_hash
+
+
+def test_pending_token_cannot_be_issued_to_another_bot(db):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+
+    with pytest.raises(svc.ManagedBotConflictError, match="bot_access_token_conflict"):
+        svc.apply_managed_bot_push(
+            db,
+            svc.BOT_SETTINGS_KEY,
+            2485,
+            data={**MANAGED_DATA, "username": "second_bot"},
+            version="v1",
+            source="telegram",
+            access_token="pending-token",
+        )
+
+
+def test_concurrent_pending_bearers_both_authenticate_and_promote_once(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'rotation.sqlite3'}")
+    Base.metadata.create_all(
+        engine,
+        tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
+    )
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        push(session, access_token="active-token")
+        push(session, access_token="pending-token", rotation_id="rotation-1")
+
+    ready = Barrier(2)
+
+    def synchronize_promotions(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE bots SET"):
+            ready.wait(timeout=10)
+
+    event.listen(engine, "before_cursor_execute", synchronize_promotions)
+
+    def request():
+        with sessions() as session:
+            return authenticate(session, "pending-token").id
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(request) for _ in range(2)]
+            bot_ids = [request.result(timeout=15) for request in requests]
+        assert bot_ids[0] == bot_ids[1]
+        event.remove(engine, "before_cursor_execute", synchronize_promotions)
+        with sessions() as session:
+            bot = session.query(Bot).one()
+            assert bot.api_token_hash == hashlib.sha256(b"pending-token").hexdigest()
+            assert bot.api_token_pending_hash is None
+            with pytest.raises(HTTPException) as exc:
+                authenticate(session, "active-token")
+            assert exc.value.status_code == 401
+    finally:
+        if event.contains(engine, "before_cursor_execute", synchronize_promotions):
+            event.remove(engine, "before_cursor_execute", synchronize_promotions)
+        engine.dispose()

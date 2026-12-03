@@ -77,6 +77,32 @@ def require_bot_access(
 
     token_hash = hashlib.sha256(credentials.credentials.encode("utf-8")).hexdigest()
     bot = db.query(Bot).filter(Bot.api_token_hash == token_hash).first()
+    if bot is not None:
+        return bot
+
+    # The predicate is rechecked by the database after any concurrent writer.
+    # Only an unexpired candidate can replace the active token, and clearing
+    # pending in this same statement makes repeated bearer requests harmless.
+    (
+        db.query(Bot)
+        .filter(
+            Bot.api_token_pending_hash == token_hash,
+            Bot.api_token_pending_expires_at > datetime.utcnow(),
+        )
+        .update(
+            {
+                Bot.api_token_hash: token_hash,
+                Bot.api_token_pending_hash: None,
+                Bot.api_token_rotation_id: None,
+                Bot.api_token_pending_expires_at: None,
+            },
+            synchronize_session=False,
+        )
+    )
+    # End the transaction even when another request won the promotion so that
+    # MySQL's repeatable-read snapshot cannot hide its new active hash.
+    db.commit()
+    bot = db.query(Bot).filter(Bot.api_token_hash == token_hash).populate_existing().first()
     if bot is None:
         raise _unauthorized()
     return bot

@@ -10,6 +10,7 @@ class ManagedPushRequest(BaseModel):
     version: str = ""
     source: str = ""
     access_token: str | None = None
+    rotation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ManagedBotSettingsPayload(BaseModel):
