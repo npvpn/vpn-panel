@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app import xray
+from app import logger, xray
 from app.db import crud, get_db
 from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
@@ -44,6 +44,23 @@ def _local_mutation_guard(key: tuple[int, str]):
                 _mutation_locks[key] = (lock, references - 1)
 
 
+def _cleanup_failed_mutation(db: Session, bot_id: int, user: str) -> None:
+    for step in ("rollback", "close"):
+        try:
+            getattr(db, step)()
+            return
+        except Exception as exc:
+            # A lost commit acknowledgement can leave the session committed or
+            # disconnected. Cleanup must not mask the 503 or expose driver data.
+            logger.error(
+                "[bot_access.transaction] cleanup_failed bot=%s user=%s step=%s error_type=%s",
+                bot_id,
+                user,
+                step,
+                type(exc).__name__,
+            )
+
+
 @contextmanager
 def _user_mutation_guard(db: Session, bot_id: int, username: str):
     # Queued requests must not retain auth/read connections while waiting for
@@ -56,7 +73,7 @@ def _user_mutation_guard(db: Session, bot_id: int, username: str):
         try:
             yield
         except Exception:
-            db.rollback()
+            _cleanup_failed_mutation(db, bot_id, username)
             raise
 
 
@@ -257,17 +274,34 @@ def _project_and_commit(db: Session, dbuser: User, previous) -> User:
     projection = xray.operations.StrictUserProjection(dbuser, previous)
     try:
         projection.apply()
-        db.commit()
     except Exception:
         try:
             # Keep the mutation session's user-row lock until all best-effort
             # compensation finishes; another worker must not project in between.
             projection.compensate()
         finally:
-            db.rollback()
+            _cleanup_failed_mutation(db, cast(int, projection.bot_id), projection.current.email)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to synchronize user access",
+        ) from None
+    try:
+        db.commit()
+    except Exception as exc:
+        # The server may have committed and released its row lock before the
+        # acknowledgement was lost. Restoring our old projection could overwrite
+        # a later mutation already confirmed by another web worker.
+        logger.error(
+            "[bot_access.projection] commit_uncertain bot=%s user=%s email=%s error_type=%s",
+            projection.bot_id,
+            projection.user_id,
+            projection.current.email,
+            type(exc).__name__,
+        )
+        _cleanup_failed_mutation(db, cast(int, projection.bot_id), projection.current.email)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to confirm user access",
         ) from None
     # Expired attributes reload when the response is built after the guard exits.
     # Reacquiring a pool connection here could block while holding the local lock.

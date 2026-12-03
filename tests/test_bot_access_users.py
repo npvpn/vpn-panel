@@ -878,3 +878,127 @@ def test_local_lock_waiters_release_read_connections_before_waiting(client, proj
             gate.set()
         resume_active.set()
         engine.dispose()
+
+
+@pytest.mark.parametrize("outcome", ["not_committed", "committed"])
+@pytest.mark.parametrize("mutation", ["create", "update", "revoke"])
+def test_commit_failure_is_uncertain_without_network_compensation(
+    client, db, projection_cluster, mutation, outcome, caplog
+):
+    master, ready, _, _, events = projection_cluster
+    if mutation != "create":
+        assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    events.clear()
+    secret = "commit-secret-must-not-be-logged"
+
+    def commit_error():
+        from sqlalchemy.exc import OperationalError
+
+        return OperationalError("COMMIT", {}, RuntimeError(secret), connection_invalidated=True)
+
+    def mark_commit_start(_session):
+        events.append(("db", "commit-attempt", None))
+        if outcome == "not_committed":
+            raise commit_error()
+
+    def lose_commit_acknowledgement(_session):
+        if outcome == "committed":
+            raise commit_error()
+
+    event.listen(db, "before_commit", mark_commit_start)
+    event.listen(db, "after_commit", lose_commit_acknowledgement)
+    try:
+        with TestClient(client.app, raise_server_exceptions=False) as failing_client:
+            if mutation == "create":
+                response = failing_client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+            elif mutation == "update":
+                response = failing_client.put(
+                    "/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 3}
+                )
+            else:
+                response = failing_client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+    finally:
+        event.remove(db, "before_commit", mark_commit_start)
+        event.remove(db, "after_commit", lose_commit_acknowledgement)
+    assert response.status_code == 503
+    commit_started = events.index(("db", "commit-attempt", None))
+    assert all(step[0] == "db" for step in events[commit_started + 1 :]), "uncertain commit must never compensate XRay"
+    assert master.users == ready.users
+    assert len(master.users) == 1
+    assert "commit_uncertain" in caplog.text
+    assert "OperationalError" in caplog.text and "bot=" in caplog.text and "user=" in caplog.text
+    assert secret not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records if "[bot_access." in record.message)
+    assert db.is_active
+    assert not db.in_transaction()
+    # The same session remains usable whether the database committed or rolled back.
+    persisted = db.query(User).filter_by(username="own_user").first()
+    if mutation == "create" and outcome == "not_committed":
+        assert persisted is None
+    else:
+        assert persisted is not None
+        if mutation == "update":
+            assert persisted.device_limit == (3 if outcome == "committed" else None)
+        updated = client.put("/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 5})
+        assert updated.status_code == 200
+        assert updated.json()["device_limit"] == 5
+        assert (
+            str(next(iter(master.users.values())).id)
+            == db.query(User).filter_by(username="own_user").one().proxies[0].settings["id"]
+        )
+
+
+def test_uncertain_commit_does_not_overwrite_newer_confirmed_worker_state(
+    client, projection_cluster, tmp_path, monkeypatch, caplog
+):
+    from sqlalchemy.exc import OperationalError
+
+    master, ready, _, _, events = projection_cluster
+    engine = create_engine(f"sqlite:///{tmp_path / 'lost-commit-ack.sqlite3'}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    secret = "lost-ack-secret-must-not-be-logged"
+    try:
+        with sessions() as seed:
+            bot = Bot(username="lost_ack_bot")
+            seed.add(bot)
+            seed.commit()
+            bot_access.create_user(seed, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+        with sessions() as first:
+            own = first.query(User).filter_by(username="own_user").one()
+            original_commit = first.commit
+            latest_id = None
+
+            def commit_loses_ack_after_another_worker_confirms():
+                nonlocal latest_id
+                original_commit()  # The server committed and released its row lock.
+                # A different web worker has its own local guard namespace. Run
+                # its actual locked CRUD/projection transaction in another session.
+                with sessions() as peer:
+                    peer_user = (
+                        peer.query(User).filter_by(username="own_user").populate_existing().with_for_update().one()
+                    )
+                    previous = operations.user_projection(peer_user)
+                    peer_user = crud.revoke_user_sub(peer, peer_user, commit=False)
+                    peer_user = crud.ensure_subscription_token(peer, peer_user, commit=False)
+                    operations.StrictUserProjection(peer_user, previous).apply()
+                    latest_id = peer_user.proxies[0].settings["id"]
+                    peer.commit()
+                events.append(("peer", "confirmed", None))
+                raise OperationalError("COMMIT", {}, RuntimeError(secret), connection_invalidated=True)
+
+            monkeypatch.setattr(first, "commit", commit_loses_ack_after_another_worker_confirms)
+            with pytest.raises(HTTPException) as failed:
+                bot_access.revoke_user_sub(first, own)
+            assert failed.value.status_code == 503
+        confirmed = events.index(("peer", "confirmed", None))
+        assert not any(step[0] in ("master", "ready") for step in events[confirmed + 1 :])
+        with sessions() as check:
+            assert check.query(User).filter_by(username="own_user").one().proxies[0].settings["id"] == latest_id
+        assert str(next(iter(master.users.values())).id) == latest_id
+        assert str(next(iter(ready.users.values())).id) == latest_id
+        assert secret not in caplog.text and "Traceback" not in caplog.text
+        assert "commit_uncertain" in caplog.text
+    finally:
+        engine.dispose()
