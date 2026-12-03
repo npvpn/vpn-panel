@@ -5,6 +5,7 @@ import pathlib
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from threading import Barrier, Event
 
@@ -98,6 +99,7 @@ def client(db):
     app = FastAPI()
     app.include_router(module.router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: lambda: nullcontext(db)
     return TestClient(app, raise_server_exceptions=False)
 
 

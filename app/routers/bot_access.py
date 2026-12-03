@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.exc import IntegrityError
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
-from app import xray
 from app.db import get_db
 from app.db.models import Bot
 from app.services import bot_access
@@ -13,24 +11,12 @@ router = APIRouter(prefix="/api/bot-access", tags=["Bot access"])
 
 
 @router.post("/users", response_model=bot_access.BotAccessUserResponse)
-def create_user(
+async def create_user(
     payload: bot_access.BotAccessUserCreate,
-    db: Session = Depends(get_db),
-    bot: Bot = Depends(bot_access.require_bot_access),
+    bot_id: int = Depends(bot_access.authorize_mutation),
+    session_factory=Depends(bot_access.mutation_session_factory),
 ):
-    if not xray.config.inbounds_by_protocol.get("vless"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Protocol vless is disabled on your server",
-        )
-
-    try:
-        dbuser = bot_access.create_user(db, bot, payload)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User already exists")
-
-    return bot_access.user_response(dbuser)
+    return await bot_access.run_mutation(bot_id, "create", session_factory=session_factory, payload=payload)
 
 
 @router.get("/users", response_model=list[bot_access.BotAccessUserResponse])
@@ -51,26 +37,24 @@ def get_user(
 
 
 @router.put("/users/{username}", response_model=bot_access.BotAccessUserResponse)
-def update_user(
+async def update_user(
     username: str,
     payload: bot_access.BotAccessUserModify,
-    db: Session = Depends(get_db),
-    bot: Bot = Depends(bot_access.require_bot_access),
+    bot_id: int = Depends(bot_access.authorize_mutation),
+    session_factory=Depends(bot_access.mutation_session_factory),
 ):
-    dbuser = bot_access.get_owned_user(db, bot, username)
-    dbuser = bot_access.update_user(db, dbuser, payload)
-    return bot_access.user_response(dbuser)
+    return await bot_access.run_mutation(
+        bot_id, "update", session_factory=session_factory, username=username, payload=payload
+    )
 
 
 @router.post("/users/{username}/revoke_sub", response_model=bot_access.BotAccessUserResponse)
-def revoke_user_sub(
+async def revoke_user_sub(
     username: str,
-    db: Session = Depends(get_db),
-    bot: Bot = Depends(bot_access.require_bot_access),
+    bot_id: int = Depends(bot_access.authorize_mutation),
+    session_factory=Depends(bot_access.mutation_session_factory),
 ):
-    dbuser = bot_access.get_owned_user(db, bot, username)
-    dbuser = bot_access.revoke_user_sub(db, dbuser)
-    return bot_access.user_response(dbuser)
+    return await bot_access.run_mutation(bot_id, "revoke", session_factory=session_factory, username=username)
 
 
 @router.get("/users/{username}/devices", response_model=list[bot_access.BotAccessDeviceResponse])

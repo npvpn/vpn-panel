@@ -140,11 +140,12 @@ def apply_managed_bot_push(
 
     # Тот же лок, что у ручного создания: два первых сервиса не должны оба
     # увидеть пустую панель и пропустить перенос привязок хостов.
-    with crud._lock_bot_creation(db):
+    with crud._lock_bot_creation(db) as existing_bots:
         return _apply_locked_managed_bot_push(
             db,
             source_bot_id,
             normalized=normalized,
+            existing_bots=existing_bots,
             data=data,
             version=version,
             source=source,
@@ -159,6 +160,7 @@ def _apply_locked_managed_bot_push(
     source_bot_id: int,
     *,
     normalized: dict[str, Any],
+    existing_bots: list,
     data: dict[str, Any],
     version: str,
     source: str,
@@ -236,8 +238,8 @@ def _apply_locked_managed_bot_push(
                 raise ManagedBotConflictError("bot_access_rotation_pending")
 
     if bot is None:
-        is_first_bot = crud.count_bots(db) == 0
-        crud.bind_all_hosts_to_only_bot(db)
+        is_first_bot = not existing_bots
+        crud.bind_all_hosts_to_only_bot(db, existing_bots=existing_bots)
         bot = Bot(
             username=normalized["username"],
             title=normalized["title"],

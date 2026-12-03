@@ -7,6 +7,7 @@ import importlib.util
 import pathlib
 import sys
 import types
+from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
@@ -24,6 +25,7 @@ from app.db import get_db  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.models import Bot, ProxyHost, ProxyInbound, User, UserDevice  # noqa: E402
 from app.models.user import UserStatus  # noqa: E402
+from app.services import bot_access
 
 _ROOT = pathlib.Path(__file__).parent.parent
 _ROUTER_SPEC = importlib.util.spec_from_file_location(
@@ -126,6 +128,7 @@ def client(db):
     app = FastAPI()
     app.include_router(bot_access_router.router)
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: lambda: nullcontext(db)
     return TestClient(app)
 
 

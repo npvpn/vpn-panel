@@ -1,25 +1,92 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import re
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Literal, cast
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import logger, xray
-from app.db import crud, get_db
+from app.db import GetDB, crud, get_db
 from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
+from app.utils.concurrency import get_xray_executor
 from app.xray.host_addresses import host_allowed_for_bot
+from config import XRAY_THREAD_POOL_SIZE
 
 _bearer = HTTPBearer(auto_error=False)
 _VISION_FLOW = "xtls-rprx-vision"
+_strict_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
+
+
+async def mutation_session_factory():
+    """Return the session context factory; opening it belongs to the worker."""
+    return GetDB
+
+
+async def _run_strict_worker(work):
+    if not _strict_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="User access synchronization is busy")
+    try:
+        future = asyncio.get_running_loop().run_in_executor(get_xray_executor(), work)
+    except BaseException:
+        _strict_slots.release()
+        raise
+    future.add_done_callback(lambda _: _strict_slots.release())
+    return await asyncio.shield(future)
+
+
+async def authorize_mutation(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    session_factory=Depends(mutation_session_factory),
+) -> int:
+    # Authentication precedes request-model validation, preserving pending-token
+    # promotion even when the endpoint later answers 422. Its worker owns and
+    # closes this short session; only the scalar identity crosses the boundary.
+
+    def authenticate():
+        with session_factory() as db:
+            return int(require_bot_access(credentials, db).id)
+
+    return await _run_strict_worker(authenticate)
+
+
+async def run_mutation(bot_id: int, operation: str, *, session_factory=GetDB, username=None, payload=None):
+    """Await RPC on XRay's bounded executor; its worker owns the DB lifecycle.
+
+    Admission fails fast instead of accumulating an unbounded queue of sessions.
+    Cancellation of the HTTP waiter does not cancel a running DB transaction.
+    """
+
+    def execute():
+        with session_factory() as db:
+            bot = db.get(Bot, bot_id)
+            if bot is None:
+                raise _unauthorized()
+            if operation == "create":
+                if not xray.config.inbounds_by_protocol.get("vless"):
+                    raise HTTPException(status_code=400, detail="Protocol vless is disabled on your server")
+                try:
+                    user = create_user(db, bot, payload)
+                except IntegrityError:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail="User already exists") from None
+            else:
+                user = get_owned_user(db, bot, username)
+                user = update_user(db, user, payload) if operation == "update" else revoke_user_sub(db, user)
+            return user_response(user)
+
+    return await _run_strict_worker(execute)
+
 
 _mutation_locks_guard = Lock()
 _mutation_locks: dict[tuple[int, str], tuple[LockType, int]] = {}
@@ -99,6 +166,8 @@ class BotAccessUserCreate(BaseModel):
     @field_validator("username")
     @classmethod
     def valid_username(cls, value: str) -> str:
+        if re.fullmatch(r"w?[0-9]+_[0-9]+", value):
+            raise ValueError("username is reserved for native users")
         if not USERNAME_REGEXP.match(value):
             raise ValueError("invalid username")
         return value
@@ -271,7 +340,9 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
 
 
 def _project_and_commit(db: Session, dbuser: User, previous) -> User:
-    projection = xray.operations.StrictUserProjection(dbuser, previous)
+    projection = xray.operations.StrictUserProjection(
+        dbuser, previous, configured_nodes=crud.get_nodes(db, enabled=True, include_pending=True)
+    )
     try:
         projection.apply()
     except Exception:

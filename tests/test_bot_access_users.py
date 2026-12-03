@@ -8,6 +8,7 @@ import pathlib
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from threading import Event, current_thread
 from types import SimpleNamespace
 
@@ -93,6 +94,7 @@ def client(db, monkeypatch: pytest.MonkeyPatch):
         return {"username": admin.username}
 
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: lambda: nullcontext(db)
     monkeypatch.setattr(xray, "operations", operations, raising=False)
     monkeypatch.setattr(xray, "api", ProjectionClient("master"), raising=False)
     monkeypatch.setattr(xray, "nodes", {}, raising=False)
@@ -358,7 +360,7 @@ def projection_cluster(client, db, monkeypatch):
         "nodes",
         {
             7: SimpleNamespace(api=ready, _started=True, _session_id="ready-session", inbound_tags=[]),
-            8: SimpleNamespace(api=offline, _started=False, _session_id=None, inbound_tags=[]),
+            8: SimpleNamespace(api=offline, _started=False, _session_id=None, inbound_tags=["other"]),
             9: SimpleNamespace(api=excluded, _started=True, _session_id="excluded-session", inbound_tags=["other"]),
         },
     )
@@ -1002,3 +1004,147 @@ def test_uncertain_commit_does_not_overwrite_newer_confirmed_worker_state(
         assert "commit_uncertain" in caplog.text
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("username", ["123_456", "w123_456"])
+def test_external_create_rejects_native_namespace_before_effects(client, db, monkeypatch, username):
+    calls = []
+    monkeypatch.setattr(operations.StrictUserProjection, "apply", lambda self: calls.append(self))
+    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload(username=username))
+    assert response.status_code == 422
+    assert db.query(User).filter(User.username == username).first() is None
+    assert calls == []
+
+
+@pytest.mark.parametrize("mutation", ["update", "revoke"])
+def test_unready_running_node_rejects_before_projection_then_recovers(client, db, monkeypatch, mutation):
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    events = []
+    master = ProjectionClient("master", events)
+    node_api = ProjectionClient("node", events)
+    node = SimpleNamespace(api=node_api, _started=True, _session_id=None, inbound_tags=[])
+    monkeypatch.setattr(xray, "api", master)
+    monkeypatch.setattr(xray, "master_inbound_tags", [])
+    monkeypatch.setattr(xray, "nodes", {7: node})
+    old = db.query(User).filter(User.username == "own_user").one()
+    old_limit, old_token = old.device_limit, old.subscription_token
+
+    def mutate():
+        if mutation == "update":
+            return client.put("/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 3})
+        return client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+
+    assert mutate().status_code == 503
+    assert events == []
+    db.expire_all()
+    current = db.query(User).filter(User.username == "own_user").one()
+    assert (current.device_limit, current.subscription_token) == (old_limit, old_token)
+    node._session_id = "recovered"
+    assert mutate().status_code == 200
+    assert any(step[0] == "node" for step in events)
+
+
+def test_slow_strict_rpc_leaves_http_worker_available_and_owns_session(tmp_path, monkeypatch):
+    import asyncio
+    from threading import BoundedSemaphore
+
+    import anyio
+    import httpx
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'http-isolation.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as seed:
+        seed.add(Bot(username="bot_a", api_token_hash=_token_hash(TOKEN_A)))
+        seed.commit()
+    monkeypatch.setattr(bot_access, "_strict_slots", BoundedSemaphore(1))
+    started, release = Event(), Event()
+    threads = []
+
+    def owned_session():
+        threads.append(("open", current_thread().name))
+        with sessions() as session:
+            yield session
+        threads.append(("close", current_thread().name))
+
+    def slow_projection(self):
+        threads.append(("rpc", current_thread().name))
+        started.set()
+        assert release.wait(5)
+
+    app = FastAPI()
+    app.include_router(bot_access_router.router)
+    app.dependency_overrides[get_db] = owned_session
+    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: contextmanager(owned_session)
+
+    @app.get("/unrelated")
+    def unrelated():
+        return {"ok": True}
+
+    monkeypatch.setattr(crud, "create_subscription_token", lambda username: "isolated-token")
+    monkeypatch.setattr(operations.StrictUserProjection, "apply", slow_projection)
+    monkeypatch.setattr(xray, "operations", operations, raising=False)
+    monkeypatch.setattr(
+        xray,
+        "config",
+        SimpleNamespace(
+            inbounds_by_protocol={"vless": [{"tag": "default-vless"}]},
+            inbounds_by_tag={"default-vless": {"tag": "default-vless"}},
+        ),
+        raising=False,
+    )
+
+    async def scenario():
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous = limiter.total_tokens
+        limiter.total_tokens = 1
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                pending = asyncio.create_task(
+                    client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+                )
+                try:
+                    for _ in range(100):
+                        if started.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert started.is_set()
+                    rejected = await asyncio.wait_for(
+                        client.post(
+                            "/api/bot-access/users", headers=_auth(), json=_create_payload(username="overflow_user")
+                        ),
+                        timeout=0.5,
+                    )
+                    assert rejected.status_code == 503
+                    response = await asyncio.wait_for(client.get("/unrelated"), timeout=0.5)
+                    assert response.status_code == 200
+                finally:
+                    release.set()
+                    response = await pending
+                    assert response.status_code == 200
+        finally:
+            limiter.total_tokens = previous
+
+    try:
+        asyncio.run(scenario())
+        assert [step for step, _ in threads] == ["open", "close", "open", "rpc", "close"]
+        assert threads[0][1] == threads[1][1]
+        assert len({name for _, name in threads[2:]}) == 1
+        assert all(name.startswith("xray-pool") for _, name in threads)
+    finally:
+        engine.dispose()
+
+
+def test_configured_relevant_node_without_runtime_transport_returns_503(client, db, monkeypatch):
+    from app.db.models import Node
+    from app.models.node import NodeStatus
+
+    node = Node(name="recovering", address="127.0.0.1", port=62050, api_port=62051, status=NodeStatus.connecting)
+    db.add(node)
+    db.commit()
+    calls = []
+    monkeypatch.setattr(operations, "_project_inbound_strict", lambda *_args: calls.append(True))
+    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+    assert response.status_code == 503
+    assert calls == []
+    assert db.query(User).filter(User.username == "own_user").first() is None

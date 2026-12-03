@@ -119,21 +119,32 @@ def _project_inbound_strict(api, tag: str, email: str, account: Account | None):
 class StrictUserProjection:
     """Synchronous external-API projection with explicit best-effort undo."""
 
-    def __init__(self, dbuser: "DBUser", previous: UserProjection | None):
+    def __init__(self, dbuser: "DBUser", previous: UserProjection | None, configured_nodes=()):
         self.current = user_projection(dbuser)
         self.previous = previous
         self.bot_id = dbuser.bot_id
         self.user_id = dbuser.id
+        self.configured_nodes = [(node.id, [inbound.tag for inbound in node.inbounds]) for node in configured_nodes]
         self.attempted: list[tuple[int | str, XRayNode | ReSTXRayNode | None, str]] = []
 
     def apply(self):
-        ready = {id(node) for node in _get_ready_nodes()}
-        targets = [("master", None)] + [
-            (node_id, node) for node_id, node in list(xray.nodes.items()) if id(node) in ready
-        ]
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
         if self.previous is not None:
             tags.update(self.previous.accounts)
+        ready = {id(node) for node in _get_ready_nodes()}
+        targets = [("master", None)]
+        transports = dict(xray.nodes)
+        for node_id, inbound_tags in self.configured_nodes:
+            if any(node_has_inbound(inbound_tags, tag) for tag in tags) and node_id not in transports:
+                raise RuntimeError("Configured XRay node has no control transport")
+        # Validate all relevant nodes before the first RPC: a running XRay
+        # without its control session can still retain the previous access.
+        for node_id, node in transports.items():
+            if not any(_node_has_inbound(node, tag) for tag in tags):
+                continue
+            if id(node) not in ready:
+                raise RuntimeError("Relevant XRay node is not ready")
+            targets.append((node_id, node))
         for node_id, node in targets:
             for tag in sorted(tags):
                 if node is None:

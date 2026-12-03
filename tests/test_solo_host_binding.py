@@ -189,58 +189,44 @@ def test_repeat_managed_push_does_not_bind_again(db):
     assert db.query(Bot).one().hosts == []
 
 
-class _LockResult:
-    def scalar(self):
-        return 1
+@pytest.mark.parametrize("fail", [False, True])
+def test_mysql_creation_lock_uses_request_transaction_and_releases_on_end(tmp_path, fail):
+    from sqlalchemy.orm import sessionmaker
 
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'transaction-lock.db'}", pool_size=1, max_overflow=0, pool_timeout=0.2
+    )
+    Base.metadata.create_all(engine)
+    engine.dialect.name = "mysql"
+    statements = []
 
-class _MySQLLockConnection:
-    def __init__(self, events: list[str]):
-        self.events = events
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def mysql_upsert(_connection, _cursor, statement, parameters, _context, _many):
+        statements.append(statement)
+        if "ON DUPLICATE KEY UPDATE" in statement:
+            statement = statement.replace("ON DUPLICATE KEY UPDATE `key` = `key`", "ON CONFLICT (`key`) DO NOTHING")
+        return statement, parameters
 
-    def execute(self, statement):
-        query = str(statement)
-        self.events.append("release" if "RELEASE_LOCK" in query else "acquire")
-        return _LockResult()
-
-    def close(self):
-        self.events.append("close")
-
-
-class _MySQLLockDB:
-    bind = types.SimpleNamespace(dialect=types.SimpleNamespace(name="mysql"))
-
-    def __init__(self, events: list[str]):
-        self.events = events
-        self.connection = _MySQLLockConnection(events)
-        self.engine = self
-
-    def get_bind(self):
-        return self
-
-    def connect(self):
-        self.events.append("connect")
-        return self.connection
-
-
-def test_mysql_creation_lock_stays_open_until_work_is_complete():
-    events: list[str] = []
-    db = _MySQLLockDB(events)
-
-    with crud._lock_bot_creation(db):
-        events.append("commit")
-        assert events == ["connect", "acquire", "commit"]
-
-    assert events == ["connect", "acquire", "commit", "release", "close"]
-
-
-def test_mysql_creation_lock_is_released_when_work_fails():
-    events: list[str] = []
-    db = _MySQLLockDB(events)
-
-    with pytest.raises(RuntimeError, match="commit failed"):
-        with crud._lock_bot_creation(db):
-            events.append("commit")
-            raise RuntimeError("commit failed")
-
-    assert events == ["connect", "acquire", "commit", "release", "close"]
+    sessions = sessionmaker(bind=engine)
+    try:
+        with sessions() as session:
+            try:
+                with crud._lock_bot_creation(session) as identities:
+                    assert identities == []
+                    session.add(Bot(username="first_bot"))
+                    session.flush()
+                    if fail:
+                        raise RuntimeError("write failed")
+                    session.commit()
+            except RuntimeError:
+                session.rollback()
+        # A new transaction can progress using the same single-connection pool.
+        with sessions() as session:
+            with crud._lock_bot_creation(session) as identities:
+                assert [bot.username for bot in identities] == ([] if fail else ["first_bot"])
+                session.add(Bot(username="next_bot"))
+                session.commit()
+        assert engine.pool.checkedout() == 0
+        assert not any("GET_LOCK" in sql or "RELEASE_LOCK" in sql for sql in statements)
+    finally:
+        engine.dispose()

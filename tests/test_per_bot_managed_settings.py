@@ -271,3 +271,63 @@ def test_manual_identity_payload_allows_unchanged_managed_fields_only(db):
             title=bot.title,
             web_url="panel.example.com",
         )
+
+
+def test_parallel_managed_pushes_with_one_connection_do_not_require_second_checkout(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import event, text
+    from sqlalchemy.pool import QueuePool
+
+    # SQLite replaces only the advisory server functions; the real SQLAlchemy
+    # connection/commit lifecycle and bounded pool remain in use.
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'managed-pool.db'}",
+        connect_args={"check_same_thread": False},
+        poolclass=QueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.2,
+    )
+    statements = []
+
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def mysql_lock_sql(_connection, _cursor, statement, parameters, _context, _many):
+        statements.append(statement)
+        # Translate just the MySQL singleton upsert at the database boundary.
+        if "ON DUPLICATE KEY UPDATE" in statement:
+            statement = statement.replace("ON DUPLICATE KEY UPDATE `key` = `key`", "ON CONFLICT (`key`) DO NOTHING")
+        return statement, parameters
+
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    engine.dialect.name = "mysql"
+    barrier = Barrier(2)
+
+    def push(index):
+        barrier.wait(timeout=2)
+        with sessions() as session:
+            # Authentication/read already owns the only pool connection.
+            session.execute(text("SELECT 1"))
+            state = svc.apply_managed_bot_push(
+                session,
+                svc.BOT_SETTINGS_KEY,
+                40 + index,
+                data={**MANAGED_DATA, "username": f"external_{index}", "external_bot": True},
+                version="v1",
+                source="admin",
+            )
+            return state["key"]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(push, index) for index in range(2)]
+            assert {future.result(timeout=5) for future in futures} == {"bot_settings:40", "bot_settings:41"}
+        with sessions() as session:
+            assert session.query(Bot).count() == 2
+        assert sum("ON DUPLICATE KEY UPDATE" in sql for sql in statements) == 2
+        assert not any("GET_LOCK" in sql for sql in statements)
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
