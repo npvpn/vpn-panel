@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+from _thread import LockType
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
+from threading import Lock
 from typing import Literal, cast
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import xray
@@ -17,6 +21,63 @@ from app.xray.host_addresses import host_allowed_for_bot
 
 _bearer = HTTPBearer(auto_error=False)
 _VISION_FLOW = "xtls-rprx-vision"
+
+_mutation_locks_guard = Lock()
+_mutation_locks: dict[tuple[int, str], tuple[LockType, int]] = {}
+
+
+@contextmanager
+def _local_mutation_guard(key: tuple[int, str]):
+    with _mutation_locks_guard:
+        lock, references = _mutation_locks.get(key, (Lock(), 0))
+        # Count holders and waiters before waiting, so a released holder cannot
+        # drop the shared lock while another request is still about to acquire it.
+        _mutation_locks[key] = (lock, references + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _mutation_locks_guard:
+            _, references = _mutation_locks[key]
+            if references == 1:
+                del _mutation_locks[key]
+            else:
+                _mutation_locks[key] = (lock, references - 1)
+
+
+@contextmanager
+def _user_mutation_guard(db: Session, bot_id: int, username: str):
+    # Auth/ownership reads may have opened a repeatable-read snapshot before
+    # waiting for the guard. Drop that read transaction and reload under the lock.
+    db.rollback()
+    engine = db.get_bind().engine
+    with ExitStack() as stack:
+        if engine.dialect.name == "mysql":
+            # This dedicated connection owns the advisory lock independently of
+            # the mutation session's commit/rollback, including compensation.
+            connection = stack.enter_context(engine.connect())
+            digest = hashlib.sha256(f"{bot_id}:{username}".encode()).hexdigest()
+            name = f"bot-access-{digest[:48]}"
+            if connection.scalar(text("SELECT GET_LOCK(:name, 30)"), {"name": name}) != 1:
+                raise HTTPException(status_code=503, detail="User access mutation is busy")
+
+            def release():
+                try:
+                    connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": name})
+                except Exception:
+                    # Do not return a connection still owning a named lock to
+                    # the pool if an explicit release cannot be confirmed.
+                    connection.invalidate()
+                    raise
+
+            stack.callback(release)
+        else:
+            stack.enter_context(_local_mutation_guard((bot_id, username)))
+        try:
+            yield
+        except Exception:
+            db.rollback()
+            raise
 
 
 class BotAccessUserCreate(BaseModel):
@@ -160,18 +221,19 @@ def get_owned_user(db: Session, bot: Bot, username: str) -> User:
 
 
 def create_user(db: Session, bot: Bot, payload: BotAccessUserCreate) -> User:
-    user = UserCreate.model_validate(
-        {
-            "username": payload.username,
-            "proxies": payload.proxies,
-            "inbounds": {},
-            "expire": payload.expire,
-            "device_limit": payload.device_limit,
-            "bot_username": bot.username,
-        }
-    )
-    dbuser = crud.create_user(db, user, admin=None, commit=False)
-    return _project_and_commit(db, dbuser, previous=None)
+    with _user_mutation_guard(db, cast(int, bot.id), payload.username):
+        user = UserCreate.model_validate(
+            {
+                "username": payload.username,
+                "proxies": payload.proxies,
+                "inbounds": {},
+                "expire": payload.expire,
+                "device_limit": payload.device_limit,
+                "bot_username": bot.username,
+            }
+        )
+        dbuser = crud.create_user(db, user, admin=None, commit=False)
+        return _project_and_commit(db, dbuser, previous=None)
 
 
 def list_users(db: Session, bot: Bot) -> list[User]:
@@ -180,16 +242,20 @@ def list_users(db: Session, bot: Bot) -> list[User]:
 
 def update_user(db: Session, dbuser: User, payload: BotAccessUserModify) -> User:
     modify = UserModify.model_validate(payload.model_dump(exclude_unset=True))
-    previous = xray.operations.user_projection(dbuser)
-    dbuser = crud.update_user(db, dbuser, modify, commit=False)
-    return _project_and_commit(db, dbuser, previous)
+    with _user_mutation_guard(db, cast(int, dbuser.bot_id), cast(str, dbuser.username)):
+        db.refresh(dbuser)
+        previous = xray.operations.user_projection(dbuser)
+        dbuser = crud.update_user(db, dbuser, modify, commit=False)
+        return _project_and_commit(db, dbuser, previous)
 
 
 def revoke_user_sub(db: Session, dbuser: User) -> User:
-    previous = xray.operations.user_projection(dbuser)
-    dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
-    dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
-    return _project_and_commit(db, dbuser, previous)
+    with _user_mutation_guard(db, cast(int, dbuser.bot_id), cast(str, dbuser.username)):
+        db.refresh(dbuser)
+        previous = xray.operations.user_projection(dbuser)
+        dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
+        dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
+        return _project_and_commit(db, dbuser, previous)
 
 
 def _project_and_commit(db: Session, dbuser: User, previous) -> User:

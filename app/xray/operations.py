@@ -147,14 +147,15 @@ class StrictUserProjection:
                 try:
                     api = xray.api if node is None else node.api
                     _project_inbound_strict(api, tag, self.current.email, self.current.accounts.get(tag))
-                except Exception:
-                    logger.exception(
-                        "[bot_access.projection] failed bot=%s user=%s email=%s node=%s inbound=%s; compensation required",
+                except Exception as exc:
+                    logger.error(
+                        "[bot_access.projection] failed bot=%s user=%s email=%s node=%s inbound=%s error_type=%s; compensation required",
                         self.bot_id,
                         self.user_id,
                         self.current.email,
                         node_id,
                         tag,
+                        type(exc).__name__,
                     )
                     raise
 
@@ -164,14 +165,15 @@ class StrictUserProjection:
                 api = xray.api if node is None else node.api
                 old_account = self.previous.accounts.get(tag) if self.previous is not None else None
                 _project_inbound_strict(api, tag, self.current.email, old_account)
-            except Exception:
-                logger.exception(
-                    "[bot_access.projection] divergence bot=%s user=%s email=%s node=%s inbound=%s: compensation failed",
+            except Exception as exc:
+                logger.error(
+                    "[bot_access.projection] divergence bot=%s user=%s email=%s node=%s inbound=%s error_type=%s: compensation failed",
                     self.bot_id,
                     self.user_id,
                     self.current.email,
                     node_id,
                     tag,
+                    type(exc).__name__,
                 )
 
 

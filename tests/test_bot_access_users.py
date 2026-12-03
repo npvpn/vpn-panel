@@ -7,10 +7,12 @@ import importlib.util
 import pathlib
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
@@ -27,6 +29,7 @@ from app.db.models import Bot, NotificationReminder, User, UserDevice
 from app.models import admin as admin_models
 from app.models.admin import Admin
 from app.models.user import ReminderType, UserStatus
+from app.services import bot_access
 from app.xray import operations
 from config import NOTIFY_DAYS_LEFT
 from xray_api import exceptions as xray_exc
@@ -487,3 +490,240 @@ def test_master_respects_its_enabled_inbound_tags(client, projection_cluster, mo
     assert master.users == {}
     assert len(ready.users) == 1
     assert events[-1] == ("db", "commit", None)
+
+
+@pytest.mark.parametrize("first_mutation", ["disable", "revoke"])
+def test_second_mutation_waits_until_failed_first_compensation_finishes(
+    client, projection_cluster, monkeypatch, tmp_path, first_mutation
+):
+    master, ready, _, _, _ = projection_cluster
+    engine = create_engine(f"sqlite:///{tmp_path / 'serialized.sqlite3'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        bot = Bot(username="concurrent_bot")
+        session.add(bot)
+        session.commit()
+        bot_access.create_user(session, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    compensating, release_compensation = Event(), Event()
+    second_loaded, start_second, second_called, second_snapshot = Event(), Event(), Event(), Event()
+    original_compensate = operations.StrictUserProjection.compensate
+    original_snapshot = operations.user_projection
+
+    def pause_compensation(projection):
+        compensating.set()
+        assert release_compensation.wait(5), "test did not release first compensation"
+        original_compensate(projection)
+
+    def record_snapshot(dbuser):
+        if current_thread().name.endswith("_1"):
+            second_snapshot.set()
+        return original_snapshot(dbuser)
+
+    monkeypatch.setattr(operations.StrictUserProjection, "compensate", pause_compensation)
+    monkeypatch.setattr(operations, "user_projection", record_snapshot)
+
+    def second_request():
+        with sessions() as session:
+            dbuser = session.query(User).filter_by(username="own_user").one()
+            second_loaded.set()
+            assert start_second.wait(5)
+            second_called.set()
+            bot_access.revoke_user_sub(session, dbuser)
+
+    def first_request():
+        with sessions() as session:
+            dbuser = session.query(User).filter_by(username="own_user").one()
+            try:
+                if first_mutation == "disable":
+                    bot_access.update_user(session, dbuser, bot_access.BotAccessUserModify(status="disabled"))
+                else:
+                    bot_access.revoke_user_sub(session, dbuser)
+            except HTTPException as exc:
+                return exc.status_code
+            return 200
+
+    try:
+        # Reserve worker 0 so the stale preloaded second session uses worker 1.
+        first_started, start_first = Event(), Event()
+
+        def first_worker():
+            first_started.set()
+            assert start_first.wait(5)
+            return first_request()
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="strict-race") as executor:
+            first = executor.submit(first_worker)
+            assert first_started.wait(5)
+            second = executor.submit(second_request)
+            assert second_loaded.wait(5)
+            if first_mutation == "disable":
+                ready.fail_remove = True
+            else:
+                ready.fail_add = True
+            start_first.set()
+            assert compensating.wait(5)
+            start_second.set()
+            assert second_called.wait(5)
+            try:
+                overtook_compensation = second_snapshot.wait(0.2)
+            finally:
+                release_compensation.set()
+            assert first.result(timeout=5) == 503
+            second.result(timeout=5)
+        assert not overtook_compensation, "second request took a snapshot during first compensation"
+        with sessions() as session:
+            final = session.query(User).filter_by(username="own_user").one()
+            final_id = final.proxies[0].settings["id"]
+        assert len(master.users) == len(ready.users) == 1
+        assert str(next(iter(master.users.values())).id) == final_id
+        assert str(next(iter(ready.users.values())).id) == final_id
+    finally:
+        start_first.set()
+        start_second.set()
+        release_compensation.set()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("path", ["apply", "compensate"])
+def test_strict_projection_logs_only_error_type_and_identity(client, db, projection_cluster, monkeypatch, caplog, path):
+    master, ready, _, _, _ = projection_cluster
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    secret = "credential-canary-do-not-log"
+    remote_error = "raw remote message " + secret
+    failures = iter([True])
+    original_add = ready.add_inbound_user
+
+    def secret_error(**kwargs):
+        if next(failures, False):
+            try:
+                raise ValueError("chained secret " + secret)
+            except ValueError as cause:
+                raise RuntimeError(remote_error) from cause
+        return original_add(**kwargs)
+
+    monkeypatch.setattr(ready, "add_inbound_user", secret_error)
+    if path == "compensate":
+        # Trigger initial failure safely; the subsequent old-state add raises the secret.
+        ready.fail_remove = True
+    response = client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+    assert response.status_code == 503
+    records = [record for record in caplog.records if "[bot_access.projection]" in record.message]
+    assert records
+    if path == "compensate":
+        assert any("divergence" in record.message for record in records)
+    assert secret not in caplog.text
+    assert remote_error not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert all(record.exc_info is None for record in records)
+    assert any("RuntimeError" in record.message for record in records)
+    assert all(
+        "bot=" in record.message and "user=" in record.message and "node=7" in record.message for record in records
+    )
+
+
+def test_failed_mutation_refreshes_a_user_loaded_before_previous_success(client, projection_cluster, tmp_path):
+    master, ready, _, _, _ = projection_cluster
+    engine = create_engine(f"sqlite:///{tmp_path / 'stale.sqlite3'}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    try:
+        with sessions() as seed:
+            bot = Bot(username="stale_bot")
+            seed.add(bot)
+            seed.commit()
+            bot_access.create_user(seed, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+        with sessions() as stale_session, sessions() as latest_session:
+            stale = stale_session.query(User).filter_by(username="own_user").one()
+            stale_id = stale.proxies[0].settings["id"]
+            latest = latest_session.query(User).filter_by(username="own_user").one()
+            latest = bot_access.revoke_user_sub(latest_session, latest)
+            latest_id = latest.proxies[0].settings["id"]
+            assert latest_id != stale_id
+            ready.fail_add = True
+            with pytest.raises(HTTPException) as failed:
+                bot_access.revoke_user_sub(stale_session, stale)
+            assert failed.value.status_code == 503
+        with sessions() as check:
+            assert check.query(User).filter_by(username="own_user").one().proxies[0].settings["id"] == latest_id
+        assert str(next(iter(master.users.values())).id) == latest_id
+        assert str(next(iter(ready.users.values())).id) == latest_id
+    finally:
+        engine.dispose()
+
+
+def test_mysql_advisory_guard_uses_dedicated_connection_across_rollback():
+    events = []
+
+    class Connection:
+        held = False
+
+        def __enter__(self):
+            events.append("dedicated-connected")
+            return self
+
+        def __exit__(self, *_args):
+            events.append("dedicated-closed")
+
+        def scalar(self, query, params):
+            assert "GET_LOCK" in str(query)
+            assert 0 < len(params["name"].encode()) <= 64
+            self.name = params["name"]
+            self.held = True
+            events.append("acquired")
+            return 1
+
+        def execute(self, query, params):
+            assert "RELEASE_LOCK" in str(query)
+            assert params["name"] == self.name
+            self.held = False
+            events.append("released")
+
+    connection = Connection()
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=lambda: connection)
+    engine.engine = engine
+
+    def rolled_back():
+        events.append("session-rollback")
+
+    db = SimpleNamespace(get_bind=lambda: engine, rollback=rolled_back)
+    with pytest.raises(ValueError):
+        with bot_access._user_mutation_guard(db, 1, "own_user"):
+            assert connection.held
+            db.rollback()
+            assert connection.held
+            events.append("compensated")
+            raise ValueError("mutation failed")
+    assert events.index("acquired") < events.index("compensated") < events.index("released")
+    assert events[-1] == "dedicated-closed"
+    assert not connection.held
+
+
+def test_mysql_advisory_guard_rejects_unacquired_lock():
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def scalar(self, query, params):
+            return 0
+
+        def execute(self, *_args):
+            pytest.fail("must not release a lock owned by another connection")
+
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=Connection)
+    engine.engine = engine
+    db = SimpleNamespace(get_bind=lambda: engine, rollback=lambda: None)
+    with pytest.raises(HTTPException) as failed:
+        with bot_access._user_mutation_guard(db, 1, "own_user"):
+            pytest.fail("must not start the mutation without its lock")
+    assert failed.value.status_code == 503
+
+
+def test_fallback_mutation_locks_are_released_without_retaining_user_keys(db):
+    for index in range(50):
+        with bot_access._user_mutation_guard(db, 1, f"user_{index}"):
+            assert len(bot_access._mutation_locks) == 1
+        assert not bot_access._mutation_locks
