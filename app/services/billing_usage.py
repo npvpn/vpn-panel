@@ -51,6 +51,11 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
     было» и даёт счёт на меньшую сумму.
 
     Хосты и устройства — срез на сейчас, трафик — накопление за [from, to).
+
+    Выключенный на вкладке «Хосты» хост в число арендованных не входит: его
+    чинят и пользователям не отдают. Отметку аренды и привязки сбор не снимает,
+    чтобы включение после ремонта не заставляло проставлять их заново. NULL в
+    is_disabled — старые строки, хост включён.
     """
     rented_rows: Sequence[Row[str, ProxyHost]] = (
         db.execute(
@@ -58,7 +63,11 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
             .select_from(host_bot_association)
             .join(Bot, Bot.id == host_bot_association.c.bot_id)
             .join(ProxyHost, ProxyHost.id == host_bot_association.c.host_id)
-            .where(host_bot_association.c.rented_at.isnot(None), ProxyHost.is_placeholder.is_(False))
+            .where(
+                host_bot_association.c.rented_at.isnot(None),
+                ProxyHost.is_placeholder.is_(False),
+                ProxyHost.is_disabled.is_not(True),
+            )
             .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes))
         )
         .unique()

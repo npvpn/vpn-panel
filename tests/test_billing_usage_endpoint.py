@@ -16,7 +16,7 @@ _share_stub.generate_v2ray_links = lambda *args, **kwargs: []
 sys.modules.setdefault("app.subscription.share", _share_stub)
 
 import pytest  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, update  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
@@ -166,6 +166,39 @@ def test_placeholder_is_not_billed_even_with_stale_rental_mark(db, seeded):
 
     assert rows[0]["rented_hosts"] == 0
     assert rows[0]["rented_host_remarks"] == []
+
+
+def test_disabled_host_is_not_billed_while_rental_mark_stays(db, seeded):
+    """Хост, выключенный на вкладке «Хосты», пользователям не отдаётся и в счёт не идёт.
+
+    Отметку аренды сбор не снимает: после ремонта включение не должно заставлять
+    заново проставлять, кому хост доступен и кто его арендует.
+    """
+    host = db.query(ProxyHost).filter(ProxyHost.remark == "🇪🇺 [Белый список] #1").one()
+    host.is_disabled = True
+    db.commit()
+
+    rows = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
+
+    assert rows[0]["rented_hosts"] == 0
+    assert rows[0]["regular_rented_hosts"] == 0
+    assert rows[0]["bs_rented_hosts"] == 0
+    assert rows[0]["rented_host_remarks"] == []
+    assert rows[0]["devices_active"] == 2
+    assert rows[0]["bs_bytes"] == 140
+
+
+def test_host_with_unset_disabled_flag_is_still_billed(db, seeded):
+    """NULL в is_disabled — старые строки, хост включён."""
+    host = db.query(ProxyHost).filter(ProxyHost.remark == "🇪🇺 [Белый список] #1").one()
+    # Явный is_disabled=None ORM заменяет дефолтом колонки (False).
+    db.execute(update(ProxyHost).where(ProxyHost.id == host.id).values(is_disabled=None))
+    db.commit()
+
+    rows = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
+
+    assert rows[0]["rented_hosts"] == 1
+    assert rows[0]["rented_host_remarks"] == ["🇪🇺 [Белый список] #1"]
 
 
 def test_bot_without_anything_is_absent_from_response(db, seeded):
