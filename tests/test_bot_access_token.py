@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from threading import Barrier, Event
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -85,13 +85,7 @@ def test_managed_push_hashes_access_token_without_storing_plaintext(db):
 
 
 def authenticate(db, token):
-    request = Request({"type": "http"})
-    bot = require_bot_access(request, HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
-    confirm = getattr(request.state, "confirm_bot_access", None)
-    if confirm is not None:
-        confirm()
-        db.refresh(bot)
-    return bot
+    return require_bot_access(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
 
 
 @pytest.fixture
@@ -108,7 +102,7 @@ def client(db):
 
 
 @pytest.mark.parametrize("failure", ["not_found", "validation", "server_error"])
-def test_failed_pending_bearer_request_preserves_active_token(client, db, monkeypatch, failure):
+def test_authenticated_pending_bearer_promotes_even_when_endpoint_fails(client, db, monkeypatch, failure):
     push(db, access_token="active-token")
     push(db, access_token="pending-token", rotation_id="rotation-1")
     headers = {"Authorization": "Bearer pending-token"}
@@ -131,9 +125,11 @@ def test_failed_pending_bearer_request_preserves_active_token(client, db, monkey
 
     bot = db.query(Bot).one()
     db.refresh(bot)
-    assert bot.api_token_hash == hashlib.sha256(b"active-token").hexdigest()
-    assert bot.api_token_pending_hash == hashlib.sha256(b"pending-token").hexdigest()
-    assert client.get("/api/bot-access/users", headers={"Authorization": "Bearer active-token"}).status_code == 200
+    assert bot.api_token_hash == hashlib.sha256(b"pending-token").hexdigest()
+    assert bot.api_token_pending_hash is None
+    assert bot.api_token_rotation_id is None
+    assert bot.api_token_pending_expires_at is None
+    assert client.get("/api/bot-access/users", headers={"Authorization": "Bearer active-token"}).status_code == 401
     assert client.get("/api/bot-access/users", headers=headers).status_code == 200
     assert client.get("/api/bot-access/users", headers={"Authorization": "Bearer active-token"}).status_code == 401
 
