@@ -166,7 +166,7 @@ class BotAccessUserCreate(BaseModel):
     @field_validator("username")
     @classmethod
     def valid_username(cls, value: str) -> str:
-        if re.fullmatch(r"w?[0-9]+_[0-9]+", value):
+        if re.fullmatch(r"w?[0-9]+_[0-9]+", value, flags=re.IGNORECASE):
             raise ValueError("username is reserved for native users")
         if not USERNAME_REGEXP.match(value):
             raise ValueError("invalid username")

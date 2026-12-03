@@ -1006,7 +1006,7 @@ def test_uncertain_commit_does_not_overwrite_newer_confirmed_worker_state(
         engine.dispose()
 
 
-@pytest.mark.parametrize("username", ["123_456", "w123_456"])
+@pytest.mark.parametrize("username", ["123_456", "w123_456", "W123_45"])
 def test_external_create_rejects_native_namespace_before_effects(client, db, monkeypatch, username):
     calls = []
     monkeypatch.setattr(operations.StrictUserProjection, "apply", lambda self: calls.append(self))
