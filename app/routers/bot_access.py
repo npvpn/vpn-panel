@@ -1,29 +1,20 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import xray
 from app.db import get_db
 from app.db.models import Bot
-from app.models.user import UserStatus
 from app.services import bot_access
 
 router = APIRouter(prefix="/api/bot-access", tags=["Bot access"])
 
 
-def _sync_updated_user(bg: BackgroundTasks, dbuser) -> None:
-    if dbuser.status in (UserStatus.active, UserStatus.on_hold):
-        bg.add_task(xray.operations.update_user, dbuser=dbuser)
-    else:
-        bg.add_task(xray.operations.remove_user, dbuser=dbuser)
-
-
 @router.post("/users", response_model=bot_access.BotAccessUserResponse)
 def create_user(
     payload: bot_access.BotAccessUserCreate,
-    bg: BackgroundTasks,
     db: Session = Depends(get_db),
     bot: Bot = Depends(bot_access.require_bot_access),
 ):
@@ -39,7 +30,6 @@ def create_user(
         db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User already exists")
 
-    bg.add_task(xray.operations.add_user, dbuser=dbuser)
     return bot_access.user_response(dbuser)
 
 
@@ -64,27 +54,22 @@ def get_user(
 def update_user(
     username: str,
     payload: bot_access.BotAccessUserModify,
-    bg: BackgroundTasks,
     db: Session = Depends(get_db),
     bot: Bot = Depends(bot_access.require_bot_access),
 ):
     dbuser = bot_access.get_owned_user(db, bot, username)
     dbuser = bot_access.update_user(db, dbuser, payload)
-    _sync_updated_user(bg, dbuser)
     return bot_access.user_response(dbuser)
 
 
 @router.post("/users/{username}/revoke_sub", response_model=bot_access.BotAccessUserResponse)
 def revoke_user_sub(
     username: str,
-    bg: BackgroundTasks,
     db: Session = Depends(get_db),
     bot: Bot = Depends(bot_access.require_bot_access),
 ):
     dbuser = bot_access.get_owned_user(db, bot, username)
     dbuser = bot_access.revoke_user_sub(db, dbuser)
-    if dbuser.status in (UserStatus.active, UserStatus.on_hold):
-        bg.add_task(xray.operations.update_user, dbuser=dbuser)
     return bot_access.user_response(dbuser)
 
 

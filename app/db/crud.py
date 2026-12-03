@@ -959,7 +959,7 @@ def _registration_created_at(value: datetime) -> datetime:
     return value
 
 
-def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
+def create_user(db: Session, user: UserCreate, admin: Admin = None, *, commit: bool = True) -> User:
     """
     Creates a new user with provided details.
 
@@ -974,7 +974,9 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     excluded_inbounds_tags = user.excluded_inbounds
     proxies = []
     for proxy_type, settings in user.proxies.items():
-        excluded_inbounds = [get_or_create_inbound(db, tag) for tag in excluded_inbounds_tags[proxy_type]]
+        excluded_inbounds = [
+            get_or_create_inbound(db, tag, commit=commit) for tag in excluded_inbounds_tags[proxy_type]
+        ]
         proxies.append(
             Proxy(type=proxy_type.value, settings=settings.dict(no_obj=True), excluded_inbounds=excluded_inbounds)
         )
@@ -1013,7 +1015,10 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     # Ensure stable subscription token exists from day one
     dbuser.subscription_token = create_subscription_token(user.username)
     db.add(dbuser)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1048,7 +1053,7 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
-def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
+def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool = True) -> User:
     """
     Updates a user with new details.
 
@@ -1082,7 +1087,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                 Proxy.user == dbuser, Proxy.type == proxy_type
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
-                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag) for tag in tags]
+                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=commit) for tag in tags]
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1100,7 +1105,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                     ):
                         reminder = get_notification_reminder(db, dbuser.id, ReminderType.data_usage, threshold=percent)
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=commit)
 
             else:
                 dbuser.status = UserStatus.limited
@@ -1119,7 +1124,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                             db, dbuser.id, ReminderType.expiration_date, threshold=days_left
                         )
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=commit)
             else:
                 dbuser.status = UserStatus.expired
 
@@ -1164,7 +1169,10 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
 
     dbuser.edit_at = datetime.utcnow()
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1474,7 +1482,7 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     return dbuser
 
 
-def revoke_user_sub(db: Session, dbuser: User) -> User:
+def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Revokes the subscription of a user and updates proxies settings.
 
@@ -1504,9 +1512,12 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
     modify = UserModify.model_validate(
         {"proxies": {proxy_type: settings.dict(no_obj=True) for proxy_type, settings in user.proxies.items()}}
     )
-    dbuser = update_user(db, dbuser, modify)
+    dbuser = update_user(db, dbuser, modify, commit=commit)
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1534,14 +1545,17 @@ def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:
     return dbuser
 
 
-def ensure_subscription_token(db: Session, dbuser: User) -> User:
+def ensure_subscription_token(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Ensures the user has a persistent subscription token stored.
     If missing, generates one and persists it.
     """
     if dbuser.subscription_token is None:
         dbuser.subscription_token = create_subscription_token(dbuser.username)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(dbuser)
     return dbuser
 
@@ -3117,7 +3131,7 @@ def delete_notification_reminder_by_type(
     db.commit()
 
 
-def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) -> None:
+def delete_notification_reminder(db: Session, dbreminder: NotificationReminder, *, commit: bool = True) -> None:
     """
     Deletes a specific notification reminder.
 
@@ -3126,7 +3140,10 @@ def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) 
         dbreminder (NotificationReminder): The NotificationReminder object to delete.
     """
     db.delete(dbreminder)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return
 
 

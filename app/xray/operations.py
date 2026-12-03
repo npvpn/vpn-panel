@@ -13,7 +13,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app import logger, xray
 from app.db import GetDB, crud
 from app.models.node import NodeProtocol, NodeStatus
-from app.models.user import UserResponse
+from app.models.proxy import ProxySettings, ProxyTypes
+from app.models.user import UserResponse, UserStatus
 from app.utils.concurrency import get_node_executor, threaded_function
 from app.utils.usage_runtime import usage_state
 from app.xray.node import ReSTXRayNode, XRayNode
@@ -25,6 +26,7 @@ from config import (
     XRAY_NODE_CONNECT_RETRY_DELAY,
 )
 from xray_api import XRay as XRayAPI
+from xray_api import exceptions as xray_exc
 from xray_api.types.account import Account, XTLSFlows
 
 if TYPE_CHECKING:
@@ -74,6 +76,103 @@ def _get_ready_nodes():
         if is_started and has_session:
             ready.append(node)
     return ready
+
+
+@dataclass(frozen=True)
+class UserProjection:
+    """Detached XRay state: safe to use after a database rollback."""
+
+    email: str
+    accounts: dict[str, Account]
+
+
+def user_projection(dbuser: "DBUser") -> UserProjection:
+    accounts = {}
+    if dbuser.status in (UserStatus.active, UserStatus.on_hold):
+        for proxy in dbuser.proxies:
+            proxy_type = ProxyTypes(proxy.type)
+            settings = ProxySettings.from_dict(proxy_type, proxy.settings).dict(no_obj=True)
+            for tag in dbuser.inbounds.get(proxy.type, []):
+                inbound = xray.config.inbounds_by_tag[tag]
+                account = proxy_type.account_model(email=f"{dbuser.id}.{dbuser.username}", **settings)
+                if getattr(account, "flow", None) and (
+                    inbound.get("network", "tcp") not in ("tcp", "kcp")
+                    or inbound.get("tls") not in ("tls", "reality")
+                    or inbound.get("header_type") == "http"
+                ):
+                    account.flow = XTLSFlows.NONE
+                accounts[tag] = account
+    return UserProjection(email=f"{dbuser.id}.{dbuser.username}", accounts=accounts)
+
+
+def _project_inbound_strict(api, tag: str, email: str, account: Account | None):
+    # Absence is the only safe, idempotent removal outcome. All other failures
+    # must reach the transaction owner, unlike the legacy threaded helpers.
+    try:
+        api.remove_inbound_user(tag=tag, email=email, timeout=10)
+    except xray_exc.EmailNotFoundError:
+        pass
+    if account is not None:
+        api.add_inbound_user(tag=tag, user=account, timeout=10)
+
+
+class StrictUserProjection:
+    """Synchronous external-API projection with explicit best-effort undo."""
+
+    def __init__(self, dbuser: "DBUser", previous: UserProjection | None):
+        self.current = user_projection(dbuser)
+        self.previous = previous
+        self.bot_id = dbuser.bot_id
+        self.user_id = dbuser.id
+        self.attempted: list[tuple[int | str, XRayNode | ReSTXRayNode | None, str]] = []
+
+    def apply(self):
+        ready = {id(node) for node in _get_ready_nodes()}
+        targets = [("master", None)] + [
+            (node_id, node) for node_id, node in list(xray.nodes.items()) if id(node) in ready
+        ]
+        tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
+        if self.previous is not None:
+            tags.update(self.previous.accounts)
+        for node_id, node in targets:
+            for tag in sorted(tags):
+                if node is None:
+                    if not node_has_inbound(xray.master_inbound_tags, tag):
+                        continue
+                elif not _node_has_inbound(node, tag):
+                    continue
+                # Record before the network call: a timeout can follow a remote
+                # mutation and an update can fail after its remove succeeded.
+                self.attempted.append((node_id, node, tag))
+                try:
+                    api = xray.api if node is None else node.api
+                    _project_inbound_strict(api, tag, self.current.email, self.current.accounts.get(tag))
+                except Exception:
+                    logger.exception(
+                        "[bot_access.projection] failed bot=%s user=%s email=%s node=%s inbound=%s; compensation required",
+                        self.bot_id,
+                        self.user_id,
+                        self.current.email,
+                        node_id,
+                        tag,
+                    )
+                    raise
+
+    def compensate(self):
+        for node_id, node, tag in reversed(self.attempted):
+            try:
+                api = xray.api if node is None else node.api
+                old_account = self.previous.accounts.get(tag) if self.previous is not None else None
+                _project_inbound_strict(api, tag, self.current.email, old_account)
+            except Exception:
+                logger.exception(
+                    "[bot_access.projection] divergence bot=%s user=%s email=%s node=%s inbound=%s: compensation failed",
+                    self.bot_id,
+                    self.user_id,
+                    self.current.email,
+                    node_id,
+                    tag,
+                )
 
 
 @cache

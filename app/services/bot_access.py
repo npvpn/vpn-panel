@@ -9,6 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
+from app import xray
 from app.db import crud, get_db
 from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
@@ -169,7 +170,8 @@ def create_user(db: Session, bot: Bot, payload: BotAccessUserCreate) -> User:
             "bot_username": bot.username,
         }
     )
-    return crud.create_user(db, user, admin=None)
+    dbuser = crud.create_user(db, user, admin=None, commit=False)
+    return _project_and_commit(db, dbuser, previous=None)
 
 
 def list_users(db: Session, bot: Bot) -> list[User]:
@@ -178,12 +180,32 @@ def list_users(db: Session, bot: Bot) -> list[User]:
 
 def update_user(db: Session, dbuser: User, payload: BotAccessUserModify) -> User:
     modify = UserModify.model_validate(payload.model_dump(exclude_unset=True))
-    return crud.update_user(db, dbuser, modify)
+    previous = xray.operations.user_projection(dbuser)
+    dbuser = crud.update_user(db, dbuser, modify, commit=False)
+    return _project_and_commit(db, dbuser, previous)
 
 
 def revoke_user_sub(db: Session, dbuser: User) -> User:
-    dbuser = crud.revoke_user_sub(db, dbuser)
-    return crud.ensure_subscription_token(db, dbuser)
+    previous = xray.operations.user_projection(dbuser)
+    dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
+    dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
+    return _project_and_commit(db, dbuser, previous)
+
+
+def _project_and_commit(db: Session, dbuser: User, previous) -> User:
+    projection = xray.operations.StrictUserProjection(dbuser, previous)
+    try:
+        projection.apply()
+        db.commit()
+    except Exception:
+        db.rollback()
+        projection.compensate()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to synchronize user access",
+        ) from None
+    db.refresh(dbuser)
+    return dbuser
 
 
 def user_response(dbuser: User) -> BotAccessUserResponse:
