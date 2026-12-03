@@ -15,6 +15,7 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -428,8 +429,9 @@ def test_projection_failure_rolls_back_and_restores_changed_endpoints(
     assert offline.users == excluded.users == {}
     node_id = "master" if failed_endpoint == "master" else "7"
     assert "bot=" in caplog.text and "user=" in caplog.text and f"node={node_id}" in caplog.text
-    rollback_at = events.index(("db", "rollback", None))
-    assert any(step[0] == failed_endpoint and step[1] == "remove" for step in events[rollback_at + 1 :])
+    rollback_at = max(index for index, step in enumerate(events) if step == ("db", "rollback", None))
+    assert any(step[0] == failed_endpoint and step[1] == "remove" for step in events[:rollback_at])
+    assert all(step[0] == "db" for step in events[rollback_at + 1 :])
 
 
 @pytest.mark.parametrize("mutation", ["create", "update", "revoke"])
@@ -652,74 +654,86 @@ def test_failed_mutation_refreshes_a_user_loaded_before_previous_success(client,
         engine.dispose()
 
 
-def test_mysql_advisory_guard_uses_dedicated_connection_across_rollback():
+def test_mutation_guard_does_not_use_another_connection_or_advisory_sql():
     events = []
 
-    class Connection:
-        held = False
+    def extra_connection():
+        pytest.fail("mutation guard must not check out another pooled connection")
 
-        def __enter__(self):
-            events.append("dedicated-connected")
-            return self
-
-        def __exit__(self, *_args):
-            events.append("dedicated-closed")
-
-        def scalar(self, query, params):
-            assert "GET_LOCK" in str(query)
-            assert 0 < len(params["name"].encode()) <= 64
-            self.name = params["name"]
-            self.held = True
-            events.append("acquired")
-            return 1
-
-        def execute(self, query, params):
-            assert "RELEASE_LOCK" in str(query)
-            assert params["name"] == self.name
-            self.held = False
-            events.append("released")
-
-    connection = Connection()
-    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=lambda: connection)
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=extra_connection)
     engine.engine = engine
-
-    def rolled_back():
-        events.append("session-rollback")
-
-    db = SimpleNamespace(get_bind=lambda: engine, rollback=rolled_back)
-    with pytest.raises(ValueError):
-        with bot_access._user_mutation_guard(db, 1, "own_user"):
-            assert connection.held
-            db.rollback()
-            assert connection.held
-            events.append("compensated")
-            raise ValueError("mutation failed")
-    assert events.index("acquired") < events.index("compensated") < events.index("released")
-    assert events[-1] == "dedicated-closed"
-    assert not connection.held
+    db = SimpleNamespace(get_bind=lambda: engine, rollback=lambda: events.append("rollback"))
+    with bot_access._user_mutation_guard(db, 1, "own_user"):
+        events.append("mutation")
+        assert len(bot_access._mutation_locks) == 1
+    assert events[-1] == "mutation"
+    assert all(step == "rollback" for step in events[:-1])
+    assert not bot_access._mutation_locks
 
 
-def test_mysql_advisory_guard_rejects_unacquired_lock():
-    class Connection:
-        def __enter__(self):
-            return self
+@pytest.mark.parametrize("mutation", ["update", "revoke"])
+def test_existing_user_is_reloaded_with_row_lock_before_snapshot(client, db, projection_cluster, monkeypatch, mutation):
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    order = []
+    original_snapshot = operations.user_projection
 
-        def __exit__(self, *_args):
-            pass
+    def observed_query(state):
+        statement = str(state.statement.compile(dialect=mysql.dialect()))
+        if "FOR UPDATE" in statement:
+            order.append("row-lock")
+            assert state.session is db
+            assert "users.bot_id =" in statement
+            assert "users.username =" in statement
 
-        def scalar(self, query, params):
-            return 0
+    def observed_snapshot(dbuser):
+        order.append("snapshot")
+        return original_snapshot(dbuser)
 
-        def execute(self, *_args):
-            pytest.fail("must not release a lock owned by another connection")
+    event.listen(db, "do_orm_execute", observed_query)
+    monkeypatch.setattr(operations, "user_projection", observed_snapshot)
+    try:
+        if mutation == "update":
+            response = client.put("/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 3})
+        else:
+            response = client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+    finally:
+        event.remove(db, "do_orm_execute", observed_query)
+    assert response.status_code == 200
+    assert order[0] == "row-lock", "snapshot must follow a SELECT FOR UPDATE in the mutation session"
+    assert order.count("row-lock") == 1
 
-    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=Connection)
-    engine.engine = engine
-    db = SimpleNamespace(get_bind=lambda: engine, rollback=lambda: None)
-    with pytest.raises(HTTPException) as failed:
-        with bot_access._user_mutation_guard(db, 1, "own_user"):
-            pytest.fail("must not start the mutation without its lock")
-    assert failed.value.status_code == 503
+
+@pytest.mark.parametrize("mutation", ["create", "update", "revoke"])
+def test_compensation_completes_before_mutation_transaction_is_rolled_back(
+    client, db, projection_cluster, monkeypatch, mutation
+):
+    master, ready, _, _, events = projection_cluster
+    if mutation != "create":
+        assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    events.clear()
+    transaction_during_compensation = []
+    original_compensate = operations.StrictUserProjection.compensate
+
+    def observed_compensation(projection):
+        transaction_during_compensation.append(db.in_transaction())
+        events.append(("projection", "compensate-start", None))
+        original_compensate(projection)
+        events.append(("projection", "compensate-end", None))
+
+    monkeypatch.setattr(operations.StrictUserProjection, "compensate", observed_compensation)
+    ready.fail_add = True
+    if mutation == "create":
+        response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+    elif mutation == "update":
+        response = client.put("/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 3})
+    else:
+        response = client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+    assert response.status_code == 503
+    assert transaction_during_compensation == [True]
+    compensated = events.index(("projection", "compensate-end", None))
+    assert events[compensated + 1 :] == [("db", "rollback", None)]
+    assert not db.in_transaction()
+    assert db.is_active
 
 
 def test_fallback_mutation_locks_are_released_without_retaining_user_keys(db):
@@ -727,3 +741,140 @@ def test_fallback_mutation_locks_are_released_without_retaining_user_keys(db):
         with bot_access._user_mutation_guard(db, 1, f"user_{index}"):
             assert len(bot_access._mutation_locks) == 1
         assert not bot_access._mutation_locks
+
+
+def test_mutations_succeed_with_one_connection_pool_without_advisory_sql(
+    client, projection_cluster, tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'single-connection.sqlite3'}",
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.1,
+    )
+
+    # Exercise the former MySQL-only branch with a real one-connection pool.
+    # SQLite functions replace only the external advisory-lock server boundary.
+    @event.listens_for(engine, "connect")
+    def advisory_functions(connection, _record):
+        connection.create_function("GET_LOCK", 2, lambda *_args: 1)
+        connection.create_function("RELEASE_LOCK", 1, lambda *_args: 1)
+
+    statements = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def observed_sql(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(engine.dialect, "name", "mysql")
+    try:
+        with sessionmaker(bind=engine)() as session:
+            bot = Bot(username="single_pool_bot")
+            session.add(bot)
+            session.commit()
+            created = bot_access.create_user(
+                session, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload())
+            )
+            updated = bot_access.update_user(session, created, bot_access.BotAccessUserModify(device_limit=3))
+            revoked = bot_access.revoke_user_sub(session, updated)
+            assert revoked.device_limit == 3
+        assert not any("GET_LOCK" in sql or "RELEASE_LOCK" in sql for sql in statements)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mutation", ["create", "update", "revoke"])
+def test_post_commit_reload_does_not_hold_local_guard_while_waiting_for_pool(client, db, projection_cluster, mutation):
+    if mutation != "create":
+        assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    committed = False
+    guards_during_reload = []
+
+    def mark_committed(_session):
+        nonlocal committed
+        committed = True
+
+    def observe_reload(state):
+        if committed:
+            guards_during_reload.append(bool(bot_access._mutation_locks))
+
+    event.listen(db, "after_commit", mark_committed)
+    event.listen(db, "do_orm_execute", observe_reload)
+    try:
+        if mutation == "create":
+            response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+        elif mutation == "update":
+            response = client.put("/api/bot-access/users/own_user", headers=_auth(), json={"device_limit": 3})
+        else:
+            response = client.post("/api/bot-access/users/own_user/revoke_sub", headers=_auth())
+    finally:
+        event.remove(db, "after_commit", mark_committed)
+        event.remove(db, "do_orm_execute", observe_reload)
+    assert response.status_code == 200
+    assert guards_during_reload
+    assert not any(guards_during_reload), "post-commit connection acquisition must happen after releasing the guard"
+
+
+def test_local_lock_waiters_release_read_connections_before_waiting(client, projection_cluster, tmp_path, monkeypatch):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'waiter-pool.sqlite3'}",
+        connect_args={"check_same_thread": False},
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=0.1,
+    )
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as seed:
+        bot = Bot(username="waiter_pool_bot")
+        seed.add(bot)
+        seed.commit()
+        bot_access.create_user(seed, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    loaded = [Event(), Event(), Event()]
+    start = [Event(), Event(), Event()]
+    active_reset, resume_active = Event(), Event()
+
+    def request(index):
+        with sessions() as session:
+            dbuser = session.query(User).filter_by(username="own_user").one()
+            if index == 0:
+                original_rollback = session.rollback
+                paused = False
+
+                def pause_after_read_connection_release():
+                    nonlocal paused
+                    original_rollback()
+                    if not paused:
+                        paused = True
+                        active_reset.set()
+                        assert resume_active.wait(5)
+
+                monkeypatch.setattr(session, "rollback", pause_after_read_connection_release)
+            loaded[index].set()
+            assert start[index].wait(5)
+            bot_access.update_user(session, dbuser, bot_access.BotAccessUserModify(device_limit=3))
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            active = executor.submit(request, 0)
+            waiter = executor.submit(request, 1)
+            assert loaded[0].wait(5) and loaded[1].wait(5)
+            start[0].set()
+            assert active_reset.wait(5)
+            start[1].set()
+            late_waiter = executor.submit(request, 2)
+            assert loaded[2].wait(5)
+            start[2].set()
+            resume_active.set()
+            active.result(timeout=5)
+            waiter.result(timeout=5)
+            late_waiter.result(timeout=5)
+        with sessions() as check:
+            assert check.query(User).filter_by(username="own_user").one().device_limit == 3
+        assert not bot_access._mutation_locks
+    finally:
+        for gate in start:
+            gate.set()
+        resume_active.set()
+        engine.dispose()

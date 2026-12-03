@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from _thread import LockType
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime
 from threading import Lock
 from typing import Literal, cast
@@ -10,7 +10,6 @@ from typing import Literal, cast
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import xray
@@ -47,37 +46,31 @@ def _local_mutation_guard(key: tuple[int, str]):
 
 @contextmanager
 def _user_mutation_guard(db: Session, bot_id: int, username: str):
-    # Auth/ownership reads may have opened a repeatable-read snapshot before
-    # waiting for the guard. Drop that read transaction and reload under the lock.
+    # Queued requests must not retain auth/read connections while waiting for
+    # a local guard: they could otherwise starve its active mutation of the pool.
     db.rollback()
-    engine = db.get_bind().engine
-    with ExitStack() as stack:
-        if engine.dialect.name == "mysql":
-            # This dedicated connection owns the advisory lock independently of
-            # the mutation session's commit/rollback, including compensation.
-            connection = stack.enter_context(engine.connect())
-            digest = hashlib.sha256(f"{bot_id}:{username}".encode()).hexdigest()
-            name = f"bot-access-{digest[:48]}"
-            if connection.scalar(text("SELECT GET_LOCK(:name, 30)"), {"name": name}) != 1:
-                raise HTTPException(status_code=503, detail="User access mutation is busy")
-
-            def release():
-                try:
-                    connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": name})
-                except Exception:
-                    # Do not return a connection still owning a named lock to
-                    # the pool if an explicit release cannot be confirmed.
-                    connection.invalidate()
-                    raise
-
-            stack.callback(release)
-        else:
-            stack.enter_context(_local_mutation_guard((bot_id, username)))
+    with _local_mutation_guard((bot_id, username)):
+        # Auth/ownership reads can predate the local lock. Reset their read
+        # transaction before loading the current user with SELECT FOR UPDATE.
+        db.rollback()
         try:
             yield
         except Exception:
             db.rollback()
             raise
+
+
+def _lock_owned_user(db: Session, bot_id: int, username: str) -> User:
+    dbuser = (
+        db.query(User)
+        .filter(User.username == username, User.bot_id == bot_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if dbuser is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return dbuser
 
 
 class BotAccessUserCreate(BaseModel):
@@ -242,16 +235,18 @@ def list_users(db: Session, bot: Bot) -> list[User]:
 
 def update_user(db: Session, dbuser: User, payload: BotAccessUserModify) -> User:
     modify = UserModify.model_validate(payload.model_dump(exclude_unset=True))
-    with _user_mutation_guard(db, cast(int, dbuser.bot_id), cast(str, dbuser.username)):
-        db.refresh(dbuser)
+    bot_id, username = cast(int, dbuser.bot_id), cast(str, dbuser.username)
+    with _user_mutation_guard(db, bot_id, username):
+        dbuser = _lock_owned_user(db, bot_id, username)
         previous = xray.operations.user_projection(dbuser)
         dbuser = crud.update_user(db, dbuser, modify, commit=False)
         return _project_and_commit(db, dbuser, previous)
 
 
 def revoke_user_sub(db: Session, dbuser: User) -> User:
-    with _user_mutation_guard(db, cast(int, dbuser.bot_id), cast(str, dbuser.username)):
-        db.refresh(dbuser)
+    bot_id, username = cast(int, dbuser.bot_id), cast(str, dbuser.username)
+    with _user_mutation_guard(db, bot_id, username):
+        dbuser = _lock_owned_user(db, bot_id, username)
         previous = xray.operations.user_projection(dbuser)
         dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
         dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
@@ -264,13 +259,18 @@ def _project_and_commit(db: Session, dbuser: User, previous) -> User:
         projection.apply()
         db.commit()
     except Exception:
-        db.rollback()
-        projection.compensate()
+        try:
+            # Keep the mutation session's user-row lock until all best-effort
+            # compensation finishes; another worker must not project in between.
+            projection.compensate()
+        finally:
+            db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to synchronize user access",
         ) from None
-    db.refresh(dbuser)
+    # Expired attributes reload when the response is built after the guard exits.
+    # Reacquiring a pool connection here could block while holding the local lock.
     return dbuser
 
 
