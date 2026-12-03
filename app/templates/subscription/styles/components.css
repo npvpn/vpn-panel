@@ -666,6 +666,321 @@
     border-radius: 4px;
 }
 
+.apple-setup {
+    gap: 16px;
+}
+
+.apple-setup .app-chips,
+.apple-setup .app-chip {
+    max-width: 100%;
+}
+
+.apple-setup .app-chip {
+    height: auto;
+    min-height: 44px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.apple-setup__notice.setup-notice {
+    display: block;
+}
+
+.apple-setup__notice-heading {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+}
+
+.apple-setup__toggle {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
+}
+
+#ios-region-guide {
+    margin-top: 12px;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.apple-setup__steps {
+    margin: 12px 0 0;
+    padding-inline-start: 20px;
+    list-style: decimal;
+}
+
+.apple-setup__steps > li + li {
+    margin-top: 12px;
+}
+
+.apple-setup__billing {
+    margin-top: 8px;
+    padding: 12px;
+    border-radius: 16px;
+    background: var(--surface-2);
+}
+
+.apple-setup__fields,
+.apple-setup__field dd {
+    margin: 0;
+}
+
+.apple-setup__billing h4 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.apple-setup__fields {
+    margin-top: 8px;
+}
+
+.apple-setup__field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 4px 0;
+    overflow-wrap: anywhere;
+}
+
+.apple-setup__field + .apple-setup__field,
+.apple-setup__menu li + li {
+    border-top: 1px solid var(--border);
+}
+
+.apple-setup__field dt,
+#ios-region-guide .apple-setup__separator p,
+.apple-setup__menu-description,
+.apple-setup__menu-caption,
+.apple-setup__processor p {
+    color: var(--text-secondary);
+}
+
+.apple-setup__field dd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+}
+
+.apple-setup__copy {
+    display: grid;
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    place-items: center;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.apple-setup__copy:hover {
+    background: var(--surface);
+    color: var(--text-primary);
+}
+
+.apple-setup__separator {
+    box-sizing: border-box;
+    border-top: 1px solid var(--border);
+    padding-top: 16px;
+}
+
+#ios-region-guide .apple-setup__separator {
+    margin-top: 12px;
+    padding-top: 12px;
+}
+
+#ios-region-guide .apple-setup__separator p,
+#ios-region-guide .apple-setup__separator a {
+    margin: 8px 0 0;
+}
+
+#ios-region-guide .apple-setup__separator p,
+.apple-setup__processor p {
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1.43;
+}
+
+.apple-setup__chevron {
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin-inline-end: 4px;
+    border-right: 1px solid currentColor;
+    border-bottom: 1px solid currentColor;
+    transform: translateY(-2px) rotate(45deg);
+}
+
+.apple-setup__chevron--open {
+    transform: translateY(2px) rotate(-135deg);
+}
+
+.apple-setup__mac-app {
+    width: 100%;
+}
+
+.apple-setup__app-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+}
+
+.apple-setup__app-name .app-chip__icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+}
+
+.apple-setup__mac-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-top: 8px;
+}
+
+.apple-setup__download,
+.apple-setup__store-link,
+.apple-setup__inline-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+}
+
+.apple-setup__download,
+.apple-setup__store-link,
+.apple-setup__menu-link {
+    min-height: 40px;
+    font: 500 14px/1.43 var(--font-family);
+}
+
+.apple-setup__download {
+    box-sizing: border-box;
+    width: fit-content;
+    padding: 8px 16px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: background-color .15s;
+}
+
+.apple-setup__download:hover {
+    background: var(--download-button-hover-bg);
+}
+
+.apple-setup__store-link,
+.apple-setup__inline-link,
+.apple-setup__menu-link {
+    color: var(--blue);
+}
+
+.apple-setup__menu,
+.apple-setup__menu ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.apple-setup__menu {
+    box-sizing: border-box;
+    width: 100%;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--surface);
+}
+
+.apple-setup__download-menu {
+    margin-top: 8px;
+}
+
+.apple-setup__menu-link {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 16px;
+    text-decoration: none;
+    transition: background-color .15s;
+}
+
+.apple-setup__menu-link:hover {
+    background-color: var(--mac-menu-hover-bg);
+}
+
+.apple-setup__menu-link:focus-visible {
+    outline-offset: -2px;
+}
+
+.apple-setup__menu-link svg,
+.apple-setup__processor svg,
+.apple-setup__store-link svg {
+    flex-shrink: 0;
+}
+
+.apple-setup__menu-caption {
+    margin: 0;
+    padding: 12px 16px 4px;
+    font-size: 14px;
+    font-weight: 400;
+}
+
+.apple-setup__menu-description {
+    display: block;
+    margin-top: 2px;
+    font-weight: 400;
+}
+
+.apple-setup__processor {
+    display: flex;
+    gap: 8px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    font-size: 14px;
+    line-height: 1.43;
+}
+
+.apple-setup__processor p {
+    margin: 4px 0 0;
+}
+
+@media (min-width: 640px) {
+    .apple-setup__mac-actions--store-menu {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        justify-items: start;
+    }
+
+    .apple-setup__store-menu {
+        width: fit-content;
+        max-width: 100%;
+        grid-row: 2;
+        grid-column: 1;
+    }
+
+    .apple-setup__mac-actions--has-download .apple-setup__store-menu {
+        grid-column: 2;
+    }
+
+    .apple-setup__download-menu {
+        max-width: 448px;
+    }
+}
+
 .terminal-code {
     box-sizing: border-box;
     width: 100%;

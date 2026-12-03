@@ -22,6 +22,7 @@
     --bg: var(--white);
     --surface: #ffffff;
     --surface-2: #f6f6f6;
+    --mac-menu-hover-bg: #e5e5e5;
 
     /* BORDERS */
     --border: #ebebeb;
@@ -33,6 +34,7 @@
     --control-primary-content: #ffffff;
     --control-secondary-bg: #f6f6f6;
     --control-secondary-hover-bg: #ebebeb;
+    --download-button-hover-bg: var(--control-secondary-hover-bg);
     --control-secondary-pressed-bg: #dbdbdb;
     --control-secondary-content: #141413;
     /* затемнение под шторкой (Overlay / scrim): в тёмной теме плотнее — 20% там не видно */
@@ -60,6 +62,7 @@
     --bg: #232323;
     --surface: #2b2b2b;
     --surface-2: #343434;
+    --mac-menu-hover-bg: #454545;
 
     --border: #3a3a3a;
 
@@ -69,6 +72,7 @@
     --control-primary-content: #141413;
     --control-secondary-bg: #343434;
     --control-secondary-hover-bg: #7b7b7b;
+    --download-button-hover-bg: #444444;
     --control-secondary-pressed-bg: #252525;
     --control-secondary-content: #ffffff;
     --overlay-scrim: rgba(0, 0, 0, 0.5);

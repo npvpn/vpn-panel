@@ -181,14 +181,37 @@ def test_subscription_copy_and_toast_behavior(subscription_url, expected_url):
     assert result.returncode == 0, result.stderr
 
 
-def test_apple_region_notice_only_on_apple_tabs():
-    """NPVPN-2362: на iOS и Mac до кнопок скачивания — ссылка на инструкцию смены региона App Store."""
+def test_apple_install_instructions_differ_for_ios_and_macos():
+    """NPVPN-2355/2467: инструкция iOS и меню загрузок Mac на странице подписки."""
     html = _render("index.html")
-    notice = re.search(r'<template x-if="([^"]*)">\s*<div class="setup-notice">(.*?)</template>', html, re.S)
-    assert notice, "нет подсказки о смене региона"
-    assert notice.group(1) == "currentPlatform === 'ios' || currentPlatform === 'macos'"
-    assert 'href="https://happ.info/ru/apple-region/"' in notice.group(2)
-    assert html.index('class="setup-notice"') < html.index('class="app-chips"')
+    ios_start = html.index("""<template x-if="currentPlatform === 'ios'">""")
+    mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
+    other_start = html.index('<div class="app-chips" x-show="primaryApps.length &&', mac_start)
+    ios, macos = html[ios_start:mac_start], html[mac_start:other_start]
+
+    assert 'id="ios-region-guide" x-show="iosRegionOpen"' in ios
+    assert ios.index('id="ios-region-guide"') < ios.index("Не получается сменить регион?")
+    assert "Нажмите «Контент и покупки»" in ios
+    assert "<li>Откройте «Страна/регион».</li>" in ios
+    assert "«Просмотреть»" not in ios and "«Изменить страну" not in ios
+    assert "Выберите «Казахстан», нажмите «Продолжить» и примите условия Apple." in ios
+    assert "Пример заполнения для Казахстана" in ios
+    assert ios.count('data-value="Нур-Султан"') == 2
+    assert 'data-value="101000"' in ios and 'data-value="999 9999999"' in ios
+    assert "<span>Pavlodar</span>" in ios
+    assert "Имя (First Name)" not in ios
+    assert "copyToClipboard($el.dataset.value, 'Скопировано: ' + $el.dataset.value)" in ios
+    assert 'href="https://support.apple.com/ru-ru/108647"' in ios
+    assert "happ-instrukciya-720x1280-web.mp4" in ios
+    assert "app.install" in ios
+
+    assert "Скачайте приложение напрямую" in macos
+    assert "happ-desktop/releases/latest/download/Happ.macOS.universal.dmg" in html
+    assert "incy-platforms/main/RELEASE.json" in html
+    assert 'href="https://support.apple.com/ru-ru/118283"' in macos
+    assert "Об этом Mac" in macos
+    assert "macPrimaryOptions" in macos and "macAlternativeOptions" in macos
+    assert "option.direct.length" in macos and "option.store.length" in macos
 
 
 def test_expired_fallback_without_pay_leads_to_cabinet():
