@@ -112,8 +112,14 @@ class XRayCore:
         if self.inbound_filter is not None:
             config = self.inbound_filter(config)
 
-        if config.get("log", {}).get("logLevel") in ("none", "error"):
+        log_level = config.get("log", {}).get("logLevel")
+        if log_level in ("none", "error"):
             config["log"]["logLevel"] = "warning"
+        try:
+            config_json = config.to_json()
+        finally:
+            if log_level in ("none", "error"):
+                config["log"]["logLevel"] = log_level
 
         cmd = [self.executable_path, "run", "-config", "stdin:"]
         self.process = subprocess.Popen(
@@ -124,7 +130,7 @@ class XRayCore:
             stdout=subprocess.PIPE,
             universal_newlines=True,
         )
-        self.process.stdin.write(config.to_json())
+        self.process.stdin.write(config_json)
         self.process.stdin.flush()
         self.process.stdin.close()
         logger.warning(f"Xray core {self.version} started")
@@ -147,15 +153,20 @@ class XRayCore:
         for func in self._on_stop_funcs:
             threading.Thread(target=func).start()
 
-    def restart(self, config: XRayConfig):
+    def restart(self, config: XRayConfig | None = None, *, only_if_stopped: bool = False) -> XRayConfig | None:
         with self._restart_lock:
+            if only_if_stopped and self.started:
+                return None
             try:
                 self.restarting = True
                 logger.warning("Restarting Xray core...")
                 if factory := getattr(self, "config_factory", None):
                     config = factory()
+                if config is None:
+                    raise RuntimeError("Xray config factory is not configured")
                 self.stop()
                 self.start(config)
+                return config
             finally:
                 self.restarting = False
 

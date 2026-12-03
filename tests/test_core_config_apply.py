@@ -70,7 +70,10 @@ def route(monkeypatch):
 
 @pytest.fixture
 def configured_route(route, monkeypatch):
-    restart_core = Mock()
+    def restart_core_impl():
+        return route.xray.config.include_db_users()
+
+    restart_core = Mock(side_effect=restart_core_impl)
     restart_node = Mock()
     hosts_update = Mock()
     config = _payload(
@@ -112,6 +115,28 @@ def test_core_config_put_restarts_only_nodes_using_changed_inbound(configured_ro
 
     route.modify_core_config(candidate, admin=None, db=Mock())
 
+    assert _restart_ids(restart_node) == [1, 3]
+
+
+def test_core_config_put_builds_user_config_once_inside_core_restart(configured_route, monkeypatch):
+    """PUT не собирает снимок до входа в сериализированный restart core."""
+    route, config, restart_core, restart_node, _ = configured_route
+    candidate = copy.deepcopy(config)
+    candidate["inbounds"][0]["port"] = 444
+    calls = 0
+
+    def include_db_users(self):
+        nonlocal calls
+        calls += 1
+        return self
+
+    monkeypatch.setattr(Config, "include_db_users", include_db_users)
+    monkeypatch.setattr("builtins.open", mock_open())
+
+    route.modify_core_config(candidate, admin=None, db=Mock())
+
+    restart_core.assert_called_once_with()
+    assert calls == 1
     assert _restart_ids(restart_node) == [1, 3]
 
 
@@ -222,7 +247,7 @@ def test_core_config_put_retries_after_user_config_build_failure(configured_rout
 
     route.modify_core_config(candidate, admin=None, db=Mock())
 
-    restart_core.assert_called_once()
+    assert restart_core.call_count == 2
     assert _restart_ids(restart_node) == [1, 2, 3]
 
 

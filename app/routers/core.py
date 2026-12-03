@@ -118,8 +118,7 @@ def get_core_stats(admin: Admin = Depends(Admin.get_current)):
 @router.post("/core/restart", responses={403: responses._403})
 def restart_core(admin: Admin = Depends(Admin.check_sudo_admin)):
     """Restart the core and all connected nodes."""
-    startup_config = xray.config.include_db_users()
-    xray.core.restart(startup_config)
+    startup_config = xray.core.restart()
 
     for node_id, node in list(xray.nodes.items()):
         if node.connected:
@@ -171,8 +170,7 @@ def modify_core_config(
         with open(XRAY_JSON, "w") as f:
             f.write(json.dumps(payload, indent=4))
 
-        startup_config = xray.config.include_db_users()
-        xray.core.restart(startup_config)
+        startup_config = xray.core.restart()
         for node_id, node in list(xray.nodes.items()):
             needs_restart = (
                 restart_all_nodes
@@ -212,5 +210,5 @@ def modify_master_inbounds(
 
     crud.set_master_inbounds(db, tags)
     xray.operations.refresh_master_inbounds(db)
-    xray.core.restart(xray.config.include_db_users())
+    xray.core.restart()
     return MasterInbounds(inbounds=tags)

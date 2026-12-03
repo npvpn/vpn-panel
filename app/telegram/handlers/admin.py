@@ -1633,8 +1633,7 @@ def confirm_user_command(call: ChatCallback):
             types.Message,
             bot.edit_message_text("🔄 Restarting XRay core...", call.message.chat.id, call.message.message_id),
         )
-        config = xray.config.include_db_users()
-        xray.core.restart(config)
+        config = xray.core.restart()
         for node_id, node in list(xray.nodes.items()):
             if node.connected:
                 xray.operations.restart_node(node_id, config)
