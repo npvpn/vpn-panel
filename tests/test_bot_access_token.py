@@ -1,16 +1,20 @@
 import hashlib
+import importlib.util
 import json
+import pathlib
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 # Model imports reach app.subscription.share through app.models.user. This test
 # only needs the managed bot tables, so avoid subscription rendering machinery.
@@ -18,8 +22,10 @@ _share_stub = types.ModuleType("app.subscription.share")
 _share_stub.generate_v2ray_links = lambda *args, **kwargs: []
 sys.modules.setdefault("app.subscription.share", _share_stub)
 
+from app.db import get_db
 from app.db.base import Base
 from app.db.models import Bot, BotSettings, ManagedSetting, User
+from app.services import bot_access
 from app.services import managed_settings as svc
 from app.services.bot_access import require_bot_access
 
@@ -35,7 +41,7 @@ MANAGED_DATA = {
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(
         engine,
         tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
@@ -79,7 +85,110 @@ def test_managed_push_hashes_access_token_without_storing_plaintext(db):
 
 
 def authenticate(db, token):
-    return require_bot_access(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+    request = Request({"type": "http"})
+    bot = require_bot_access(request, HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+    confirm = getattr(request.state, "confirm_bot_access", None)
+    if confirm is not None:
+        confirm()
+        db.refresh(bot)
+    return bot
+
+
+@pytest.fixture
+def client(db):
+    spec = importlib.util.spec_from_file_location(
+        "rotation_bot_access_router", pathlib.Path(__file__).parents[1] / "app/routers/bot_access.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    app = FastAPI()
+    app.include_router(module.router)
+    app.dependency_overrides[get_db] = lambda: db
+    return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.mark.parametrize("failure", ["not_found", "validation", "server_error"])
+def test_failed_pending_bearer_request_preserves_active_token(client, db, monkeypatch, failure):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    headers = {"Authorization": "Bearer pending-token"}
+
+    with monkeypatch.context() as patch:
+        if failure == "not_found":
+            response = client.get("/api/bot-access/users/missing", headers=headers)
+            assert response.status_code == 404
+        elif failure == "validation":
+            response = client.post("/api/bot-access/users", headers=headers, json={})
+            assert response.status_code == 422
+        else:
+
+            def fail(*args):
+                raise RuntimeError("endpoint failed")
+
+            patch.setattr(bot_access, "list_users", fail)
+            response = client.get("/api/bot-access/users", headers=headers)
+            assert response.status_code == 500
+
+    bot = db.query(Bot).one()
+    db.refresh(bot)
+    assert bot.api_token_hash == hashlib.sha256(b"active-token").hexdigest()
+    assert bot.api_token_pending_hash == hashlib.sha256(b"pending-token").hexdigest()
+    assert client.get("/api/bot-access/users", headers={"Authorization": "Bearer active-token"}).status_code == 200
+    assert client.get("/api/bot-access/users", headers=headers).status_code == 200
+    assert client.get("/api/bot-access/users", headers={"Authorization": "Bearer active-token"}).status_code == 401
+
+
+def test_pending_expires_while_waiting_for_promotion_lock(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'lock-expiration.sqlite3'}")
+    Base.metadata.create_all(
+        engine,
+        tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
+    )
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        push(session, access_token="active-token")
+        push(session, access_token="pending-token", rotation_id="rotation-1")
+        expires_at = session.query(Bot).one().api_token_pending_expires_at
+
+    class Clock(datetime):
+        current = expires_at - timedelta(seconds=1)
+
+        @classmethod
+        def utcnow(cls):
+            return cls.current
+
+    monkeypatch.setattr(bot_access, "datetime", Clock)
+    waiting = Event()
+    release = Event()
+
+    def wait_for_lock(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE bots SET") or ("FROM bots" in statement and "WHERE bots.id =" in statement):
+            waiting.set()
+            assert release.wait(timeout=10)
+
+    event.listen(engine, "before_cursor_execute", wait_for_lock)
+
+    def request():
+        with sessions() as session:
+            return authenticate(session, "pending-token").id
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(request)
+            try:
+                assert waiting.wait(timeout=10)
+                Clock.current = expires_at + timedelta(seconds=1)
+            finally:
+                release.set()
+            with pytest.raises(HTTPException) as exc:
+                result.result(timeout=15)
+            assert exc.value.status_code == 401
+        with sessions() as session:
+            assert session.query(Bot).one().api_token_hash == hashlib.sha256(b"active-token").hexdigest()
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", wait_for_lock)
+        engine.dispose()
 
 
 def test_rotation_preserves_active_until_pending_bearer_promotes_it(db):

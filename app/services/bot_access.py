@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
+from functools import partial
 from typing import Literal, cast
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
@@ -69,6 +70,7 @@ class BotAccessHostResponse(BaseModel):
 
 
 def require_bot_access(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> Bot:
@@ -80,14 +82,42 @@ def require_bot_access(
     if bot is not None:
         return bot
 
-    # The predicate is rechecked by the database after any concurrent writer.
-    # Only an unexpired candidate can replace the active token, and clearing
-    # pending in this same statement makes repeated bearer requests harmless.
+    bot = (
+        db.query(Bot)
+        .filter(Bot.api_token_pending_hash == token_hash, Bot.api_token_pending_expires_at > datetime.utcnow())
+        .first()
+    )
+    if bot is None:
+        raise _unauthorized()
+    # The router confirms only after endpoint execution and response validation
+    # have produced a successful response. Authentication alone changes no key.
+    request.state.confirm_bot_access = partial(_confirm_pending_bot_access, db, cast(int, bot.id), token_hash)
+    return bot
+
+
+def _confirm_pending_bot_access(db: Session, bot_id: int, token_hash: str) -> None:
+    bot = db.query(Bot).filter(Bot.id == bot_id).populate_existing().with_for_update().first()
+    if bot is not None and bot.api_token_hash == token_hash:
+        db.commit()
+        return
+    # Check the wall clock after acquiring the row lock. A timestamp captured
+    # before SELECT/UPDATE waits (including statement-start NOW()) can be stale.
+    now = datetime.utcnow()
+    if (
+        bot is None
+        or bot.api_token_pending_hash != token_hash
+        or bot.api_token_pending_expires_at is None
+        or bot.api_token_pending_expires_at <= now
+    ):
+        db.rollback()
+        raise _unauthorized()
+
     (
         db.query(Bot)
         .filter(
+            Bot.id == bot_id,
             Bot.api_token_pending_hash == token_hash,
-            Bot.api_token_pending_expires_at > datetime.utcnow(),
+            Bot.api_token_pending_expires_at > now,
         )
         .update(
             {
@@ -99,13 +129,10 @@ def require_bot_access(
             synchronize_session=False,
         )
     )
-    # End the transaction even when another request won the promotion so that
-    # MySQL's repeatable-read snapshot cannot hide its new active hash.
     db.commit()
     bot = db.query(Bot).filter(Bot.api_token_hash == token_hash).populate_existing().first()
     if bot is None:
         raise _unauthorized()
-    return bot
 
 
 def _unauthorized() -> HTTPException:

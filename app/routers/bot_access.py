@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi.routing import APIRoute
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app import xray
 from app.db import get_db
@@ -10,7 +12,22 @@ from app.db.models import Bot
 from app.models.user import UserStatus
 from app.services import bot_access
 
-router = APIRouter(prefix="/api/bot-access", tags=["Bot access"])
+
+class BotAccessRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def confirmed_handler(request: Request):
+            response = await handler(request)
+            confirm = getattr(request.state, "confirm_bot_access", None)
+            if confirm is not None and 200 <= response.status_code < 300:
+                await run_in_threadpool(confirm)
+            return response
+
+        return confirmed_handler
+
+
+router = APIRouter(prefix="/api/bot-access", tags=["Bot access"], route_class=BotAccessRoute)
 
 
 def _sync_updated_user(bg: BackgroundTasks, dbuser) -> None:
