@@ -6,6 +6,7 @@ from . import (
     admin,
     billing,
     bot,
+    bot_access,
     core,
     haproxy_pilot,
     home,
@@ -29,6 +30,7 @@ routers: list[APIRouter] = [
     admin.router,
     billing.router,  # type: ignore[has-type]
     bot.router,
+    bot_access.router,  # type: ignore[has-type]
     core.router,
     managed.router,  # type: ignore[has-type]
     node.router,

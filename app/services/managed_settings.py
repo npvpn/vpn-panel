@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from app.models.managed import ManagedBotSettingsPayload
@@ -121,6 +122,8 @@ def apply_managed_bot_push(
     data: dict[str, Any],
     version: str,
     source: str,
+    access_token: str | None = None,
+    rotation_id: str | None = None,
 ) -> dict[str, Any]:
     section = MANAGED_BOT_SECTIONS[key]
     normalized = section.validate(data)
@@ -137,15 +140,18 @@ def apply_managed_bot_push(
 
     # Тот же лок, что у ручного создания: два первых сервиса не должны оба
     # увидеть пустую панель и пропустить перенос привязок хостов.
-    with crud._lock_bot_creation(db):
+    with crud._lock_bot_creation(db) as existing_bots:
         return _apply_locked_managed_bot_push(
             db,
             source_bot_id,
             normalized=normalized,
+            existing_bots=existing_bots,
             data=data,
             version=version,
             source=source,
             section=section,
+            access_token=access_token,
+            rotation_id=rotation_id,
         )
 
 
@@ -154,16 +160,23 @@ def _apply_locked_managed_bot_push(
     source_bot_id: int,
     *,
     normalized: dict[str, Any],
+    existing_bots: list,
     data: dict[str, Any],
     version: str,
     source: str,
     section: Any,
+    access_token: str | None = None,
+    rotation_id: str | None = None,
 ) -> dict[str, Any]:
     from app.db import crud
     from app.db.models import Bot, BotSettings, ManagedSetting, User
 
-    bot = db.query(Bot).filter(Bot.source_bot_id == source_bot_id).first()
-    username_match = db.query(Bot).filter(Bot.username == normalized["username"]).first()
+    # Serialize token state with promotion in require_bot_access as well as
+    # managed pushes. Refresh an identity already present in this session.
+    bot = db.query(Bot).filter(Bot.source_bot_id == source_bot_id).populate_existing().with_for_update().first()
+    username_match = (
+        db.query(Bot).filter(Bot.username == normalized["username"]).populate_existing().with_for_update().first()
+    )
     if bot is None:
         bot = username_match
         if bot is not None:
@@ -193,9 +206,40 @@ def _apply_locked_managed_bot_push(
         )
         raise ManagedBotConflictError("bot_username_conflict")
 
+    access_token_hash = None
+    if access_token:
+        access_token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        token_match = (
+            db.query(Bot)
+            .filter(
+                (Bot.api_token_hash == access_token_hash)
+                | (
+                    (Bot.api_token_pending_hash == access_token_hash)
+                    & (Bot.api_token_pending_expires_at > datetime.utcnow())
+                )
+            )
+            .first()
+        )
+        if token_match is not None and (bot is None or token_match.id != bot.id):
+            logger.warning(
+                "managed bot push conflict: access token already belongs to panel_bot_id=%s",
+                token_match.id,
+            )
+            raise ManagedBotConflictError("bot_access_token_conflict")
+        if bot is not None and bot.api_token_hash:
+            if not rotation_id:
+                raise ManagedBotConflictError("bot_access_rotation_id_required")
+            if (
+                bot.api_token_pending_hash
+                and bot.api_token_pending_expires_at
+                and bot.api_token_pending_expires_at > datetime.utcnow()
+                and (bot.api_token_rotation_id != rotation_id or bot.api_token_pending_hash != access_token_hash)
+            ):
+                raise ManagedBotConflictError("bot_access_rotation_pending")
+
     if bot is None:
-        is_first_bot = crud.count_bots(db) == 0
-        crud.bind_all_hosts_to_only_bot(db)
+        is_first_bot = not existing_bots
+        crud.bind_all_hosts_to_only_bot(db, existing_bots=existing_bots)
         bot = Bot(
             username=normalized["username"],
             title=normalized["title"],
@@ -204,7 +248,7 @@ def _apply_locked_managed_bot_push(
         )
         db.add(bot)
         db.flush()
-        if is_first_bot:
+        if is_first_bot and not normalized["external_bot"]:
             db.query(User).update({User.bot_id: bot.id}, synchronize_session=False)
         logger.info(
             "managed bot push: created panel bot id=%s username=%s source_bot_id=%s",
@@ -225,6 +269,18 @@ def _apply_locked_managed_bot_push(
     bot_row.source_bot_id = source_bot_id
     bot_row.username = normalized["username"]
     bot_row.title = normalized["title"]
+    if access_token_hash:
+        if not bot_row.api_token_hash:
+            bot_row.api_token_hash = access_token_hash
+        elif access_token_hash != bot_row.api_token_hash and not (
+            bot_row.api_token_pending_hash == access_token_hash
+            and bot_row.api_token_rotation_id == rotation_id
+            and bot_row.api_token_pending_expires_at
+            and bot_row.api_token_pending_expires_at > datetime.utcnow()
+        ):
+            bot_row.api_token_pending_hash = access_token_hash
+            bot_row.api_token_rotation_id = rotation_id
+            bot_row.api_token_pending_expires_at = datetime.utcnow() + timedelta(minutes=15)
 
     settings = db.query(BotSettings).filter(BotSettings.bot_id == bot.id).first()
     if settings is None:

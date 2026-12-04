@@ -9,10 +9,14 @@ class ManagedPushRequest(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
     source: str = ""
+    access_token: str | None = None
+    rotation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ManagedBotSettingsPayload(BaseModel):
     username: str = Field(min_length=1, max_length=64)
+    # Non-secret identity metadata is part of every push, including queue retries.
+    external_bot: bool = False
     title: str | None = Field(None, max_length=128)
     bot_url: str
     web_url: str
