@@ -20,6 +20,7 @@ from app.subscription.address_context import collect_rotation_periods
 from app.subscription.address_context_builder import build_address_context
 from app.subscription.bot_settings import resolve_bot_settings
 from app.subscription.bs_context_builder import build_bs_context, load_bs_usage_suffix
+from app.subscription.custom_headers import noindex_headers
 from app.subscription.headers import build_content_disposition, get_routing_header
 from app.subscription.not_found import render_not_found
 from app.subscription.page import build_subscription_page_context
@@ -68,6 +69,11 @@ client_config: dict[str, SubscriptionClientConfigEntry] = {
 }
 
 router = APIRouter(tags=["Subscription"], prefix=f"/{XRAY_SUBSCRIPTION_PATH}")
+
+
+def _subscription_html(content: str) -> HTMLResponse:
+    """Страница подписки: браузеру её нельзя класть в поисковую выдачу."""
+    return HTMLResponse(content, headers=noindex_headers())
 
 
 def subscription_path_taken(routes: Iterable[BaseRoute], subscription_path: str | None = None) -> bool:
@@ -318,12 +324,12 @@ def user_subscription(
         # HTML-ветка (страница подписки) обрабатывается отдельно от генерации конфигов.
         html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked)
         if is_revoked:
-            return HTMLResponse(render_template("revoked.html", html_context))
+            return _subscription_html(render_template("revoked.html", html_context))
         if is_expired:
-            return HTMLResponse(render_template("expired.html", html_context))
+            return _subscription_html(render_template("expired.html", html_context))
         if is_limited:
-            return HTMLResponse(render_template("limited.html", html_context))
-        return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
+            return _subscription_html(render_template("limited.html", html_context))
+        return _subscription_html(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
 
     # 2) Общий контекст рендера (лимиты устройств, БС-контекст, заголовки).
     ctx = build_render_context(

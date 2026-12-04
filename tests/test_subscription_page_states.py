@@ -208,6 +208,19 @@ def test_revoked_card_on_tariff():
     assert ">Ключ доступа устарел<" in html
 
 
+def test_revoked_page_does_not_reveal_current_subscription_url():
+    # NPVPN-2499: после отзыва в HTML и скрипте нет нового ключа — только старый адрес в запросе
+    secret = "https://vpn.example/sub/NEW-WORKING-TOKEN"
+    html = _render("revoked.html", subscription_url=secret)
+    assert "NEW-WORKING-TOKEN" not in html
+
+
+@pytest.mark.parametrize("template", ["index.html", "expired.html", "limited.html"])
+def test_open_pages_still_contain_subscription_url(template):
+    secret = "https://vpn.example/sub/NEW-WORKING-TOKEN"
+    assert secret in _render(template, subscription_url=secret)
+
+
 def test_expired_card_on_tariff_with_pay_and_cabinet():
     html = _render("expired.html", pay_url="https://pay.example")
     assert html.count('class="state-card"') == 1

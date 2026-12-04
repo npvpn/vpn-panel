@@ -145,6 +145,32 @@ def test_known_client_type_with_user_renders_subscription(sub, monkeypatch, clie
     assert sub.not_found_calls == []
 
 
+@pytest.mark.parametrize(
+    ("revoked", "expire", "limited", "template"),
+    [
+        (False, None, False, None),
+        (True, None, False, "revoked.html"),
+        (False, 1, False, "expired.html"),
+        (False, None, True, "limited.html"),
+    ],
+)
+def test_subscription_html_pages_are_noindex(sub, monkeypatch, revoked, expire, limited, template):
+    dbuser = MagicMock(expire=expire)
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (dbuser, revoked, None))
+    monkeypatch.setattr(sub, "crud", MagicMock(**{"is_device_limit_reached.return_value": limited}))
+    monkeypatch.setattr(sub, "UserResponse", MagicMock())
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda user: {})
+    monkeypatch.setattr(sub, "get_panel_settings", lambda db: {})
+    monkeypatch.setattr(sub, "build_subscription_page_context", lambda *args, **kwargs: {})
+    monkeypatch.setattr(sub, "render_template", lambda name, context: name)
+
+    status, headers, body = _request(_app(sub), f"/sub/{_TOKEN}/")
+
+    assert status == 200
+    assert body == (template or sub.SUBSCRIPTION_PAGE_FILENAME).encode()
+    assert headers[b"x-robots-tag"] == b"noindex"
+
+
 def test_extra_path_tail_gets_not_found_page(sub):
     status, body = _get(_app(sub), f"/sub/{_TOKEN}/a/b/c")
 
