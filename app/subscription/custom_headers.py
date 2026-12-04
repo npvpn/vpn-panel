@@ -1,5 +1,11 @@
 import re
 
+
+def noindex_headers() -> dict[str, str]:
+    """Запрет индексации ответов /sub/ (NPVPN-2499). Имя в нижнем регистре, как у остальных заголовков подписки."""
+    return {"x-robots-tag": "noindex"}
+
+
 # RFC 7230 token: допустимые символы имени заголовка.
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
 

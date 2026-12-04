@@ -109,7 +109,9 @@ def test_defaults_have_empty_chat_fields():
         assert getattr(BotSettingsPayload(), key) == ""
 
 
-def _response_headers(bot_settings: dict, *, revoked: bool = False, interval: int = 12) -> dict:
+def _response_headers(
+    bot_settings: dict, *, revoked: bool = False, interval: int = 12, custom_headers: str = ""
+) -> dict:
     from types import SimpleNamespace
 
     from app.subscription.subscription_service import build_subscription_response_headers
@@ -124,7 +126,7 @@ def _response_headers(bot_settings: dict, *, revoked: bool = False, interval: in
             "sub_support_url": "",
             **bot_settings,
         },
-        panel_settings={"sub_update_interval": interval},
+        panel_settings={"sub_update_interval": interval, "sub_custom_headers": custom_headers},
         announce_text="",
         subscription_userinfo="",
         user_agent="",
@@ -151,6 +153,12 @@ def test_announce_url_prefers_web_url():
 
 def test_response_headers_take_profile_update_interval_from_panel():
     assert _response_headers({}, interval=7)["profile-update-interval"] == "7"
+
+
+def test_subscription_responses_are_noindex():
+    # NPVPN-2499: поисковик не должен индексировать ответ /sub/, даже если в настройках свой X-Robots-Tag
+    assert _response_headers({})["x-robots-tag"] == "noindex"
+    assert _response_headers({}, custom_headers="X-Robots-Tag: all")["x-robots-tag"] == "noindex"
 
 
 @pytest.mark.parametrize(("revoked", "mode", "has_chat"), [(False, "menu", True), (True, "telegram", False)])

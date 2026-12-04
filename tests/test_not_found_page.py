@@ -227,6 +227,7 @@ def test_browser_gets_html_404(not_found, monkeypatch):
 
     assert response.status_code == 404
     assert b"https://cab.example" in response.body
+    assert response.headers["x-robots-tag"] == "noindex"
 
 
 def test_not_found_context_includes_sub_statics(not_found, monkeypatch):
