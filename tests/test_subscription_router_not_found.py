@@ -20,6 +20,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import APIRouter, FastAPI, Response
 
+from app.utils.subscription_noindex import SubscriptionNoindexApp
+
 _ROOT = pathlib.Path(__file__).parent.parent
 _TOKEN = "tok"
 
@@ -49,7 +51,7 @@ def sub(monkeypatch):
 def _app(sub) -> FastAPI:
     from app.db import get_db
 
-    app = FastAPI()
+    app = SubscriptionNoindexApp()
     app.include_router(sub.router)
     app.dependency_overrides[get_db] = lambda: None
     return app
@@ -250,3 +252,43 @@ def test_checker_format_depends_on_subscription_owner(sub, monkeypatch, suffix, 
     assert generate.call_args.kwargs["config_format"] == expected
     assert generate.call_args.kwargs["as_base64"] == (mode == "standard")
     assert headers[b"content-type"].startswith(b"application/json" if mode == "per_tunnel" else b"text/plain")
+
+
+@pytest.mark.parametrize("config_format", ["clash", "clash-meta", "sing-box", "outline"])
+def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_format):
+    ctx = MagicMock(is_revoked=True, bot_settings={}, panel_settings={}, response_headers={})
+    generator = MagicMock(return_value="test config")
+    monkeypatch.setattr(sub, "generate_subscription", generator)
+    plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
+
+    response = sub.render_subscription(None, ctx, plan)
+
+    assert response.status_code == 403
+    assert response.body == b""
+    generator.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("config_format", "revoked", "bot_settings", "expected_format"),
+    [
+        ("v2ray", True, {}, "v2ray"),
+        ("v2ray-json", True, {}, "v2ray-json"),
+        ("incy", True, {}, "incy"),
+        ("clash", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("clash", False, {}, "clash"),
+    ],
+)
+def test_config_generator_keeps_supported_subscription_behaviour(
+    sub, monkeypatch, config_format, revoked, bot_settings, expected_format
+):
+    ctx = MagicMock(is_revoked=revoked, bot_settings=bot_settings, panel_settings={}, response_headers={})
+    generator = MagicMock(return_value="test config")
+    monkeypatch.setattr(sub, "generate_subscription", generator)
+    plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
+
+    response = sub.render_subscription(None, ctx, plan)
+
+    assert response.status_code == 200
+    assert response.body == b"test config"
+    assert generator.call_args.kwargs["revoked"] is revoked
+    assert generator.call_args.kwargs["config_format"] == expected_format
