@@ -9,7 +9,7 @@ from fastapi import Request
 from app.models.settings import DEFAULT_PANEL_SETTINGS
 from app.subscription.address_context import AddressContext
 from app.subscription.bs_context import BsContext
-from app.subscription.custom_headers import noindex_headers, parse_custom_headers
+from app.subscription.custom_headers import parse_custom_headers
 from app.subscription.support import resolve_support_url_header
 from app.subscription.torrent_context import TorrentContext
 
@@ -137,8 +137,6 @@ def build_subscription_response_headers(
     }
     headers.update(get_routing_header(user_agent, panel_settings))
     headers.update(parse_custom_headers(panel_settings.get("sub_custom_headers") or ""))
-    # После своих заголовков: настройка X-Robots-Tag не должна снова открыть ссылку поиску.
-    headers.update(noindex_headers())
     return headers
 
 

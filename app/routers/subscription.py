@@ -20,7 +20,6 @@ from app.subscription.address_context import collect_rotation_periods
 from app.subscription.address_context_builder import build_address_context
 from app.subscription.bot_settings import resolve_bot_settings
 from app.subscription.bs_context_builder import build_bs_context, load_bs_usage_suffix
-from app.subscription.custom_headers import noindex_headers
 from app.subscription.headers import build_content_disposition, get_routing_header
 from app.subscription.not_found import render_not_found
 from app.subscription.page import build_subscription_page_context
@@ -69,11 +68,6 @@ client_config: dict[str, SubscriptionClientConfigEntry] = {
 }
 
 router = APIRouter(tags=["Subscription"], prefix=f"/{XRAY_SUBSCRIPTION_PATH}")
-
-
-def _subscription_html(content: str) -> HTMLResponse:
-    """Страница подписки: браузеру её нельзя класть в поисковую выдачу."""
-    return HTMLResponse(content, headers=noindex_headers())
 
 
 def subscription_path_taken(routes: Iterable[BaseRoute], subscription_path: str | None = None) -> bool:
@@ -259,6 +253,8 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
     """
     if ctx.bot_settings.get("subscription_delivery_mode") == "per_tunnel":
         plan = SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
+    if ctx.is_revoked and plan.config_format not in ("v2ray", "v2ray-json", "incy"):
+        return Response(status_code=403, headers=ctx.response_headers)
     monthly_limit = int(ctx.panel_settings.get("bs_monthly_limit") or 0)
     # Загрузчик не создаём без лимита: тогда рендер не пойдёт в таблицы БС-расхода.
     bs_usage_suffix = (lambda: load_bs_usage_suffix(db, ctx.user_id, monthly_limit)) if monthly_limit else None
@@ -313,10 +309,6 @@ def user_subscription(
         return render_not_found(request, db, token)
     crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
-    user: UserResponse = UserResponse.model_validate(dbuser)
-    bot_settings = resolve_bot_settings(dbuser)
-    panel_settings = get_panel_settings(db)
-
     is_limited = not is_revoked and not is_expired and crud.is_device_limit_reached(db, dbuser)
 
     accept_header = request.headers.get("Accept", "")
@@ -324,14 +316,17 @@ def user_subscription(
         # HTML-ветка (страница подписки) обрабатывается отдельно от генерации конфигов.
         html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked)
         if is_revoked:
-            return _subscription_html(render_template("revoked.html", html_context))
+            return HTMLResponse(render_template("revoked.html", html_context))
         if is_expired:
-            return _subscription_html(render_template("expired.html", html_context))
+            return HTMLResponse(render_template("expired.html", html_context))
         if is_limited:
-            return _subscription_html(render_template("limited.html", html_context))
-        return _subscription_html(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
+            return HTMLResponse(render_template("limited.html", html_context))
+        return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
 
     # 2) Общий контекст рендера (лимиты устройств, БС-контекст, заголовки).
+    user: UserResponse = UserResponse.model_validate(dbuser)
+    bot_settings = resolve_bot_settings(dbuser)
+    panel_settings = get_panel_settings(db)
     ctx = build_render_context(
         request,
         db,
