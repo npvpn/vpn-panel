@@ -345,7 +345,15 @@ def _project_and_commit(db: Session, dbuser: User, previous) -> User:
     )
     try:
         projection.apply()
-    except Exception:
+    except Exception as exc:
+        if not projection.attempted:
+            logger.error(
+                "[bot_access.projection] failed bot=%s user=%s email=%s error_type=%s",
+                projection.bot_id,
+                projection.user_id,
+                projection.current.email,
+                type(exc).__name__,
+            )
         try:
             # Keep the mutation session's user-row lock until all best-effort
             # compensation finishes; another worker must not project in between.

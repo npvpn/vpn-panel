@@ -35,6 +35,7 @@ from app.services import bot_access
 from app.xray import operations
 from config import NOTIFY_DAYS_LEFT
 from xray_api import exceptions as xray_exc
+from xray_api.types.account import XTLSFlows
 
 _ROOT = pathlib.Path(__file__).parent.parent
 _ROUTER_SPEC = importlib.util.spec_from_file_location(
@@ -154,6 +155,25 @@ def test_token_creates_user_for_own_bot_and_ignores_owner_and_inbounds(client, d
     assert created.admin is None
     assert created.data_limit is None
     assert created.inbounds.get("vless", []) != ["foreign-inbound"]
+
+
+@pytest.mark.parametrize(
+    ("inbound", "expected"),
+    [
+        ({"network": "tcp", "tls": "reality"}, XTLSFlows.VISION),
+        ({"network": "tcp", "tls": "tls"}, XTLSFlows.VISION),
+        ({"network": "kcp", "tls": "reality"}, XTLSFlows.VISION),
+        ({"network": "ws", "tls": "reality"}, XTLSFlows.NONE),
+        ({"network": "tcp"}, XTLSFlows.NONE),
+        ({"network": "tcp", "tls": "reality", "header_type": "http"}, XTLSFlows.NONE),
+    ],
+)
+def test_strict_projection_keeps_vision_only_for_compatible_transport(client, db, inbound, expected):
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    xray.config.inbounds_by_tag["default-vless"] = {"tag": "default-vless", **inbound}
+    user = db.query(User).filter_by(username="own_user").one()
+    account = operations.user_projection(user).accounts["default-vless"]
+    assert account.flow == expected
 
 
 def test_list_and_card_only_expose_users_of_token_bot(client, db):
@@ -1135,7 +1155,7 @@ def test_slow_strict_rpc_leaves_http_worker_available_and_owns_session(tmp_path,
         engine.dispose()
 
 
-def test_configured_relevant_node_without_runtime_transport_returns_503(client, db, monkeypatch):
+def test_configured_relevant_node_without_runtime_transport_returns_503(client, db, monkeypatch, caplog):
     from app.db.models import Node
     from app.models.node import NodeStatus
 
@@ -1144,7 +1164,9 @@ def test_configured_relevant_node_without_runtime_transport_returns_503(client, 
     db.commit()
     calls = []
     monkeypatch.setattr(operations, "_project_inbound_strict", lambda *_args: calls.append(True))
-    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+    with caplog.at_level("ERROR"):
+        response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
     assert response.status_code == 503
     assert calls == []
     assert db.query(User).filter(User.username == "own_user").first() is None
+    assert any("error_type=RuntimeError" in record.message and "bot=" in record.message for record in caplog.records)
