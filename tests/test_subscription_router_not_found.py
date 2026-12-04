@@ -20,6 +20,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import APIRouter, FastAPI, Response
 
+from app.utils.subscription_noindex import SubscriptionNoindexApp
+
 _ROOT = pathlib.Path(__file__).parent.parent
 _TOKEN = "tok"
 
@@ -49,7 +51,7 @@ def sub(monkeypatch):
 def _app(sub) -> FastAPI:
     from app.db import get_db
 
-    app = FastAPI()
+    app = SubscriptionNoindexApp()
     app.include_router(sub.router)
     app.dependency_overrides[get_db] = lambda: None
     return app
@@ -145,6 +147,32 @@ def test_known_client_type_with_user_renders_subscription(sub, monkeypatch, clie
     assert sub.not_found_calls == []
 
 
+@pytest.mark.parametrize(
+    ("revoked", "expire", "limited", "template"),
+    [
+        (False, None, False, None),
+        (True, None, False, "revoked.html"),
+        (False, 1, False, "expired.html"),
+        (False, None, True, "limited.html"),
+    ],
+)
+def test_subscription_html_pages_are_noindex(sub, monkeypatch, revoked, expire, limited, template):
+    dbuser = MagicMock(expire=expire)
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (dbuser, revoked, None))
+    monkeypatch.setattr(sub, "crud", MagicMock(**{"is_device_limit_reached.return_value": limited}))
+    monkeypatch.setattr(sub, "UserResponse", MagicMock())
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda user: {})
+    monkeypatch.setattr(sub, "get_panel_settings", lambda db: {})
+    monkeypatch.setattr(sub, "build_subscription_page_context", lambda *args, **kwargs: {})
+    monkeypatch.setattr(sub, "render_template", lambda name, context: name)
+
+    status, headers, body = _request(_app(sub), f"/sub/{_TOKEN}/")
+
+    assert status == 200
+    assert body == (template or sub.SUBSCRIPTION_PAGE_FILENAME).encode()
+    assert headers[b"x-robots-tag"] == b"noindex"
+
+
 def test_extra_path_tail_gets_not_found_page(sub):
     status, body = _get(_app(sub), f"/sub/{_TOKEN}/a/b/c")
 
@@ -224,3 +252,43 @@ def test_checker_format_depends_on_subscription_owner(sub, monkeypatch, suffix, 
     assert generate.call_args.kwargs["config_format"] == expected
     assert generate.call_args.kwargs["as_base64"] == (mode == "standard")
     assert headers[b"content-type"].startswith(b"application/json" if mode == "per_tunnel" else b"text/plain")
+
+
+@pytest.mark.parametrize("config_format", ["clash", "clash-meta", "sing-box", "outline"])
+def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_format):
+    ctx = MagicMock(is_revoked=True, bot_settings={}, panel_settings={}, response_headers={})
+    generator = MagicMock(return_value="test config")
+    monkeypatch.setattr(sub, "generate_subscription", generator)
+    plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
+
+    response = sub.render_subscription(None, ctx, plan)
+
+    assert response.status_code == 403
+    assert response.body == b""
+    generator.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("config_format", "revoked", "bot_settings", "expected_format"),
+    [
+        ("v2ray", True, {}, "v2ray"),
+        ("v2ray-json", True, {}, "v2ray-json"),
+        ("incy", True, {}, "incy"),
+        ("clash", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("clash", False, {}, "clash"),
+    ],
+)
+def test_config_generator_keeps_supported_subscription_behaviour(
+    sub, monkeypatch, config_format, revoked, bot_settings, expected_format
+):
+    ctx = MagicMock(is_revoked=revoked, bot_settings=bot_settings, panel_settings={}, response_headers={})
+    generator = MagicMock(return_value="test config")
+    monkeypatch.setattr(sub, "generate_subscription", generator)
+    plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
+
+    response = sub.render_subscription(None, ctx, plan)
+
+    assert response.status_code == 200
+    assert response.body == b"test config"
+    assert generator.call_args.kwargs["revoked"] is revoked
+    assert generator.call_args.kwargs["config_format"] == expected_format

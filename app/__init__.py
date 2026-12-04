@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Request, status
+from fastapi import Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,11 +19,12 @@ from app.utils.request_context import (
     request_method_var,
     request_path_template_var,
 )
+from app.utils.subscription_noindex import SubscriptionNoindexApp
 from config import ALLOWED_ORIGINS, DOCS, XRAY_SUBSCRIPTION_PATH
 
 __version__ = "0.8.4"
 
-app = FastAPI(
+app = SubscriptionNoindexApp(
     title="MarzbanAPI",
     description="Unified GUI Censorship Resistant Solution Powered by Xray",
     version=__version__,
