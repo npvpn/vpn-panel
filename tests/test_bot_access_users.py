@@ -1061,14 +1061,13 @@ def test_uncertain_commit_does_not_overwrite_newer_confirmed_worker_state(
         engine.dispose()
 
 
-@pytest.mark.parametrize("username", ["123_456", "w123_456", "W123_45"])
-def test_external_create_rejects_native_namespace_before_effects(client, db, monkeypatch, username):
+def test_external_create_accepts_standard_bot_user_namespace(client, db, monkeypatch):
     calls = []
     monkeypatch.setattr(operations.StrictUserProjection, "apply", lambda self: calls.append(self))
-    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload(username=username))
-    assert response.status_code == 422
-    assert db.query(User).filter(User.username == username).first() is None
-    assert calls == []
+    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload(username="12345_1"))
+    assert response.status_code == 200
+    assert db.query(User).filter(User.username == "12345_1").first() is not None
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("mutation", ["update", "revoke"])

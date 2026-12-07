@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime
@@ -166,8 +165,6 @@ class BotAccessUserCreate(BaseModel):
     @field_validator("username")
     @classmethod
     def valid_username(cls, value: str) -> str:
-        if re.fullmatch(r"w?[0-9]+_[0-9]+", value, flags=re.IGNORECASE):
-            raise ValueError("username is reserved for native users")
         if not USERNAME_REGEXP.match(value):
             raise ValueError("invalid username")
         return value
