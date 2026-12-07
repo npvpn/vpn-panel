@@ -692,7 +692,10 @@ def create_bot(
     if not normalized:
         raise ValueError("Bot username is required")
     with _lock_bot_creation(db) as existing_bots:
-        if any(bot.username == normalized for bot in existing_bots):
+        # Let the database apply the column collation here.  A Python string
+        # comparison would miss e.g. a case-insensitive unique index and turn
+        # its IntegrityError at flush into a 500.
+        if db.query(Bot).filter(Bot.username == normalized).first() is not None:
             raise ValueError(f'Bot "{normalized}" already exists')
 
         is_first_bot = not existing_bots

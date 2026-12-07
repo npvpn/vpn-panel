@@ -250,6 +250,17 @@ def test_rotation_requires_id_but_initial_issuance_does_not(db):
         push(db, access_token="pending-token")
 
 
+def test_initial_token_delivery_can_be_retried_without_rotation_id(db):
+    push(db, access_token="active-token")
+    bot = db.query(Bot).one()
+    original = (bot.api_token_hash, bot.api_token_pending_hash, bot.api_token_pending_expires_at)
+
+    push(db, access_token="active-token")
+    db.refresh(bot)
+
+    assert (bot.api_token_hash, bot.api_token_pending_hash, bot.api_token_pending_expires_at) == original
+
+
 def test_expired_pending_cannot_authenticate_and_can_be_replaced(db):
     push(db, access_token="active-token")
     push(db, access_token="pending-token", rotation_id="rotation-1")
@@ -266,6 +277,20 @@ def test_expired_pending_cannot_authenticate_and_can_be_replaced(db):
     assert bot.api_token_hash == hashlib.sha256(b"active-token").hexdigest()
     assert bot.api_token_pending_hash == hashlib.sha256(b"replacement-token").hexdigest()
     assert bot.api_token_rotation_id == "rotation-2"
+
+
+def test_expired_pending_retry_preserves_its_original_expiration(db):
+    push(db, access_token="active-token")
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    bot = db.query(Bot).one()
+    expired_at = datetime.utcnow() - timedelta(seconds=1)
+    bot.api_token_pending_expires_at = expired_at
+    db.commit()
+
+    push(db, access_token="pending-token", rotation_id="rotation-1")
+    db.refresh(bot)
+
+    assert bot.api_token_pending_expires_at == expired_at
 
 
 def test_managed_push_rejects_access_token_owned_by_another_bot(db):

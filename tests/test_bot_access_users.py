@@ -283,6 +283,25 @@ def test_create_rejects_any_proxy_contract_except_vision_vless(client, proxies):
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("path", ["create", "modify"])
+def test_device_limit_rejects_values_outside_mysql_integer_range(client, path):
+    if path == "create":
+        response = client.post(
+            "/api/bot-access/users",
+            headers=_auth(),
+            json=_create_payload(device_limit=2_147_483_648),
+        )
+    else:
+        assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+        response = client.put(
+            "/api/bot-access/users/own_user",
+            headers=_auth(),
+            json={"device_limit": 2_147_483_648},
+        )
+
+    assert response.status_code == 422
+
+
 def test_duplicate_username_returns_conflict(client):
     assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
     assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 409
@@ -297,6 +316,22 @@ def test_revoke_subscription_is_scoped_and_changes_link(client, db):
     assert response.status_code == 200
     assert response.json()["subscription_url"] != old_url
     assert client.post("/api/bot-access/users/foreign_user/revoke_sub", headers=_auth()).status_code == 404
+
+
+def test_projection_preparation_failure_rolls_back_without_compensation(client, db, monkeypatch):
+    compensated = []
+
+    def unavailable_nodes(*args, **kwargs):
+        raise RuntimeError("node query failed")
+
+    monkeypatch.setattr(crud, "get_nodes", unavailable_nodes)
+    monkeypatch.setattr(operations.StrictUserProjection, "compensate", lambda self: compensated.append(self))
+
+    response = client.post("/api/bot-access/users", headers=_auth(), json=_create_payload())
+
+    assert response.status_code == 503
+    assert compensated == []
+    assert db.query(User).filter_by(username="own_user").first() is None
 
 
 def test_revoke_subscription_does_not_update_disabled_user_in_xray(client):

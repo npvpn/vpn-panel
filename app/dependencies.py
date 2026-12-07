@@ -73,6 +73,12 @@ def get_validated_sub(token: str, db: Session = Depends(get_db)) -> UserResponse
     if not dbuser or dbuser.created_at > sub["created_at"]:
         raise HTTPException(status_code=404, detail="Not Found")
 
+    # A revocation issues a fresh, unique stored token.  Checking the current
+    # generation closes the same-second gap that timestamps alone cannot
+    # distinguish, while old signed links remain invalid forever.
+    if dbuser.subscription_token != token:
+        raise HTTPException(status_code=404, detail="Not Found")
+
     if dbuser.sub_revoked_at and dbuser.sub_revoked_at > sub["created_at"]:
         raise HTTPException(status_code=404, detail="Not Found")
 

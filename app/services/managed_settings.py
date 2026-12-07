@@ -209,6 +209,9 @@ def _apply_locked_managed_bot_push(
     access_token_hash = None
     if access_token:
         access_token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        # Do a current, locking read rather than relying on this transaction's
+        # earlier snapshot.  Otherwise a token committed by another bot can be
+        # missed before the unique index rejects it at flush.
         token_match = (
             db.query(Bot)
             .filter(
@@ -218,6 +221,8 @@ def _apply_locked_managed_bot_push(
                     & (Bot.api_token_pending_expires_at > datetime.utcnow())
                 )
             )
+            .populate_existing()
+            .with_for_update()
             .first()
         )
         if token_match is not None and (bot is None or token_match.id != bot.id):
@@ -226,7 +231,7 @@ def _apply_locked_managed_bot_push(
                 token_match.id,
             )
             raise ManagedBotConflictError("bot_access_token_conflict")
-        if bot is not None and bot.api_token_hash:
+        if bot is not None and bot.api_token_hash and access_token_hash != bot.api_token_hash:
             if not rotation_id:
                 raise ManagedBotConflictError("bot_access_rotation_id_required")
             if (
@@ -273,10 +278,7 @@ def _apply_locked_managed_bot_push(
         if not bot_row.api_token_hash:
             bot_row.api_token_hash = access_token_hash
         elif access_token_hash != bot_row.api_token_hash and not (
-            bot_row.api_token_pending_hash == access_token_hash
-            and bot_row.api_token_rotation_id == rotation_id
-            and bot_row.api_token_pending_expires_at
-            and bot_row.api_token_pending_expires_at > datetime.utcnow()
+            bot_row.api_token_pending_hash == access_token_hash and bot_row.api_token_rotation_id == rotation_id
         ):
             bot_row.api_token_pending_hash = access_token_hash
             bot_row.api_token_rotation_id = rotation_id

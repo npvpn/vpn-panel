@@ -161,7 +161,7 @@ class BotAccessUserCreate(BaseModel):
     username: str
     proxies: dict
     expire: int = Field(ge=0)
-    device_limit: int = Field(ge=0)
+    device_limit: int = Field(ge=0, le=2_147_483_647)
 
     @field_validator("username")
     @classmethod
@@ -182,7 +182,7 @@ class BotAccessUserCreate(BaseModel):
 
 class BotAccessUserModify(BaseModel):
     expire: int | None = Field(default=None, ge=0)
-    device_limit: int | None = Field(default=None, ge=0)
+    device_limit: int | None = Field(default=None, ge=0, le=2_147_483_647)
     status: Literal["active", "disabled"] | None = None
     model_config = ConfigDict(extra="forbid")
 
@@ -340,9 +340,24 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
 
 
 def _project_and_commit(db: Session, dbuser: User, previous) -> User:
-    projection = xray.operations.StrictUserProjection(
-        dbuser, previous, configured_nodes=crud.get_nodes(db, enabled=True, include_pending=True)
-    )
+    try:
+        projection = xray.operations.StrictUserProjection(
+            dbuser, previous, configured_nodes=crud.get_nodes(db, enabled=True, include_pending=True)
+        )
+    except Exception as exc:
+        # No RPC has been attempted while assembling the projection, so there
+        # is nothing to compensate.  Roll back the local mutation instead.
+        logger.error(
+            "[bot_access.projection] prepare_failed bot=%s user=%s error_type=%s",
+            dbuser.bot_id,
+            dbuser.username,
+            type(exc).__name__,
+        )
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to synchronize user access",
+        ) from None
     try:
         projection.apply()
     except Exception as exc:
