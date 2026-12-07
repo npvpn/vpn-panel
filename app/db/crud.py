@@ -695,7 +695,7 @@ def create_bot(
         # Let the database apply the column collation here.  A Python string
         # comparison would miss e.g. a case-insensitive unique index and turn
         # its IntegrityError at flush into a 500.
-        if db.query(Bot).filter(Bot.username == normalized).first() is not None:
+        if db.query(Bot).filter(Bot.username == normalized).with_for_update().first() is not None:
             raise ValueError(f'Bot "{normalized}" already exists')
 
         is_first_bot = not existing_bots

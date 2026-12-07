@@ -56,6 +56,15 @@ def test_two_same_second_revocations_invalidate_all_previous_links(monkeypatch: 
             )
             db.commit()
 
+            # A lazy token backfill is not a revoke: previously issued signed
+            # links must stay usable until an explicit subscription reset.
+            backfilled = jwt.create_subscription_token("same_second")
+            user.subscription_token = backfilled
+            db.commit()
+            assert get_validated_sub(first, db).username == "same_second"
+
+            user.subscription_token = first
+            db.commit()
             user = crud.revoke_user_sub(db, user)
             second = crud.ensure_subscription_token(db, user).subscription_token
             user = crud.revoke_user_sub(db, user)
