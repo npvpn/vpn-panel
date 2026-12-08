@@ -375,8 +375,16 @@ def test_invalid_final_tag_graph_omits_only_composite(monkeypatch, kind):
 
 def test_per_tunnel_retains_source_transport_and_fragment(monkeypatch):
     conf, _ = scenario(monkeypatch, per_tunnel=True, source_changes={2: {"fragment_setting": "10-20,1-2,tlshello"}})
-    assert len(conf.config) == 2
-    first, second = conf.config
+    profiles = json.loads(conf.render())
+    assert len(profiles) == 2
+    for profile in profiles:
+        assert [(entry["protocol"], entry["listen"], entry["port"]) for entry in profile["inbounds"]] == [
+            ("socks", "127.0.0.1", 10808),
+            ("http", "127.0.0.1", 10809),
+        ]
+        assert profile["inbounds"][0]["settings"]["udp"] is True
+        assert "routing" not in profile
+    first, second = profiles
     assert first["remarks"] != second["remarks"]
     assert len(first["outbounds"]) == 1
     proxy, helper = second["outbounds"]

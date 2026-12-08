@@ -484,7 +484,26 @@ class V2rayJsonConfig(str):
         builder = copy.copy(self)
         builder._choose = min
         outbounds = builder.build_endpoint_outbounds(endpoint, "proxy", helper_tag="dialer")
-        self.config.append({"remarks": remark, "outbounds": outbounds})
+        # Mobile VPN clients need a local listener to pass application traffic to Xray.
+        inbounds = [
+            {
+                "tag": "socks",
+                "port": 10808,
+                "listen": "127.0.0.1",
+                "protocol": "socks",
+                "settings": {"udp": True, "auth": "noauth", "userLevel": 8},
+                "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+            },
+            {
+                "tag": "http",
+                "port": 10809,
+                "listen": "127.0.0.1",
+                "protocol": "http",
+                "settings": {"userLevel": 8, "allowTransparent": False},
+                "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+            },
+        ]
+        self.config.append({"remarks": remark, "inbounds": inbounds, "outbounds": outbounds})
 
     def add_composed(self, remark, endpoints, client_config_id=None, balancing=None):
         outbounds = []
