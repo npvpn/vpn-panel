@@ -823,22 +823,23 @@ class V2rayJsonConfig(str):
         }
 
     @staticmethod
-    def vless_config(address=None, port=None, id=None, flow="") -> dict:
+    def vless_config(address=None, port=None, id=None, flow="", *, network: str = "") -> dict:
+        user = {
+            "id": id,
+            "security": "auto",
+            "encryption": "none",
+            "email": "https://gozargah.github.io/marzban/",
+            "alterId": 0,
+        }
+        # INCY expects an omitted flow instead of null in XHTTP profiles.
+        if flow is not None or network not in ("xhttp", "splithttp"):
+            user["flow"] = flow
         return {
             "vnext": [
                 {
                     "address": address,
                     "port": port,
-                    "users": [
-                        {
-                            "id": id,
-                            "security": "auto",
-                            "encryption": "none",
-                            "email": "https://gozargah.github.io/marzban/",
-                            "alterId": 0,
-                            "flow": flow,
-                        }
-                    ],
+                    "users": [user],
                 }
             ]
         }
@@ -1006,7 +1007,9 @@ class V2rayJsonConfig(str):
                 flow = settings.get("flow", "")
             else:
                 flow = None
-            outbound["settings"] = self.vless_config(address=address, port=port, id=settings["id"], flow=flow)
+            outbound["settings"] = self.vless_config(
+                address=address, port=port, id=settings["id"], flow=flow, network=net
+            )
         elif protocol == "trojan":
             outbound["settings"] = self.trojan_config(address=address, port=port, password=settings["password"])
         elif protocol == "shadowsocks":

@@ -34,6 +34,7 @@ def scenario(
     template=None,
     conf=None,
     source_changes=None,
+    source_b_network="grpc",
     recipient_changes=None,
     bs=None,
     subset=None,
@@ -68,7 +69,7 @@ def scenario(
         (a if i == 1 else b).update(changes)
     r.update(recipient_changes or {})
     inbound_a = _inbound()
-    inbound_b = {**_inbound(), "network": "grpc", "path": "/service", "pbk": "other-key"}
+    inbound_b = {**_inbound(), "network": source_b_network, "path": "/service", "pbk": "other-key"}
     monkeypatch.setattr(
         share.xray, "config", SimpleNamespace(inbounds_by_tag={"tcp": inbound_a, "grpc": inbound_b}), raising=False
     )
@@ -397,6 +398,26 @@ def test_per_tunnel_respects_bot_access(monkeypatch):
     conf, _ = scenario(monkeypatch, per_tunnel=True, source_changes={2: {"bot_usernames": ["foreign"]}})
     assert len(conf.config) == 1
     assert "au2.example" not in json.dumps(conf.config)
+
+
+@pytest.mark.parametrize("per_tunnel", [False, True])
+@pytest.mark.parametrize("network", ["xhttp", "splithttp", "grpc"])
+def test_vless_flow_in_subscriptions(monkeypatch, per_tunnel, network):
+    user_settings = _ProxySettings().model_dump()
+    monkeypatch.setattr(_ProxySettings, "model_dump", lambda _self: {**user_settings, "flow": "xtls-rprx-vision"})
+    conf, _ = scenario(monkeypatch, per_tunnel=per_tunnel, source_b_network=network)
+    proxy_users = [
+        outbound["settings"]["vnext"][0]["users"][0]
+        for profile in json.loads(conf.render())
+        for outbound in profile["outbounds"]
+        if outbound["protocol"] == "vless"
+    ]
+    tcp_user, other_user = proxy_users
+    assert tcp_user["flow"] == "xtls-rprx-vision"
+    if network == "grpc":
+        assert other_user["flow"] is None
+    else:
+        assert "flow" not in other_user
 
 
 def test_probe_includes_every_own_address_and_only_allowed_injected_sources(monkeypatch):
