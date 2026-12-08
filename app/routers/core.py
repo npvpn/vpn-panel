@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from concurrent.futures import Future
 from threading import Lock
 
 import commentjson
@@ -24,6 +25,7 @@ router = APIRouter(tags=["Core"], prefix="/api", responses={401: responses._401}
 
 _core_config_apply_lock = Lock()
 _core_config_apply_completed = True
+_node_config_restarts: dict[int, Future] = {}
 
 
 def _infrastructure_tags(config) -> set[str]:
@@ -155,7 +157,16 @@ def modify_core_config(
     with _core_config_apply_lock:
         previous_config = xray.config
         change = classify_config_change(previous_config, config)
+        retry_node_ids = set()
+        for node_id, future in list(_node_config_restarts.items()):
+            if future.done() and not future.cancelled() and future.exception() is None and future.result() is not False:
+                del _node_config_restarts[node_id]
+            else:
+                retry_node_ids.add(node_id)
         if _core_config_apply_completed and not change.common_changed and not change.changed_inbound_tags:
+            for node_id in retry_node_ids:
+                if node_id in xray.nodes:
+                    _node_config_restarts[node_id] = xray.operations.restart_node(node_id)
             return payload
 
         infrastructure_tags = (
@@ -173,12 +184,14 @@ def modify_core_config(
         startup_config = xray.core.restart()
         for node_id, node in list(xray.nodes.items()):
             needs_restart = (
-                restart_all_nodes
+                node_id in retry_node_ids
+                or restart_all_nodes
                 or node_id in cascade_node_ids
                 or any(node_uses_inbound(node, inbound_tag) for inbound_tag in change.changed_inbound_tags)
             )
-            if needs_restart and node_has_local_connection(node):
+            if needs_restart and (node_id in retry_node_ids or node_has_local_connection(node)):
                 restart = xray.operations.restart_node(node_id, startup_config)
+                _node_config_restarts[node_id] = restart
                 if restart.done():
                     restart.result()
 

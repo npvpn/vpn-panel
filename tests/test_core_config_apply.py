@@ -338,3 +338,49 @@ def test_cascade_dependents_ignore_shadowed_and_non_entry_legacy_rows(route):
             return Query(next(self.responses))
 
     assert route._cascade_dependent_node_ids(DB(), frozenset({"A"})) == {3}
+
+
+def test_core_config_put_retries_async_failed_node_after_disconnect(configured_route, monkeypatch):
+    route, config, _, restart_node, _ = configured_route
+    candidate = copy.deepcopy(config)
+    candidate["inbounds"][0]["port"] = 444
+    failed = Future()
+    succeeded = Future()
+    succeeded.set_result(None)
+    retried = Future()
+    retried.set_result(None)
+    restart_node.side_effect = [failed, succeeded, retried]
+    monkeypatch.setattr("builtins.open", mock_open())
+
+    route.modify_core_config(candidate, admin=None, db=Mock())
+    failed.set_result(False)
+    route.xray.nodes[1]._session_id = None
+    route.modify_core_config(candidate, admin=None, db=Mock())
+
+    assert _restart_ids(restart_node) == [1, 3, 1]
+
+
+@pytest.mark.parametrize("outcome", ["pending", "exception", "cancelled"])
+def test_core_config_put_retries_unfinished_or_failed_restart(configured_route, monkeypatch, outcome):
+    route, config, restart_core, restart_node, hosts_update = configured_route
+    candidate = copy.deepcopy(config)
+    candidate["inbounds"][0]["port"] = 444
+    first = Future()
+    second = Future()
+    second.set_result(None)
+    retry = Future()
+    retry.set_result(None)
+    restart_node.side_effect = [first, second, retry]
+    monkeypatch.setattr("builtins.open", mock_open())
+    route.modify_core_config(candidate, admin=None, db=Mock())
+    if outcome == "exception":
+        first.set_exception(RuntimeError("restart failed"))
+    elif outcome == "cancelled":
+        first.cancel()
+
+    route.modify_core_config(candidate, admin=None, db=Mock())
+    route.modify_core_config(candidate, admin=None, db=Mock())
+
+    assert _restart_ids(restart_node) == [1, 3, 1]
+    restart_core.assert_called_once()
+    hosts_update.assert_called_once()
