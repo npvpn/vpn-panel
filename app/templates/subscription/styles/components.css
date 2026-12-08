@@ -840,6 +840,16 @@
     border-radius: 6px;
 }
 
+.apple-setup__site-link {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    color: var(--blue);
+}
+
 .apple-setup__mac-actions {
     display: flex;
     flex-wrap: wrap;
@@ -920,6 +930,15 @@
 
 .apple-setup__menu-link:hover {
     background-color: var(--mac-menu-hover-bg);
+}
+
+.apple-setup__toggle:focus-visible,
+.apple-setup__copy:focus-visible,
+.apple-setup__download:focus-visible,
+.apple-setup__site-link:focus-visible,
+.apple-setup__menu-link:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
 }
 
 .apple-setup__menu-link:focus-visible {

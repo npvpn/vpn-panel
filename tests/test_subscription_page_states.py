@@ -190,10 +190,12 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
     ios, macos = html[ios_start:mac_start], html[mac_start:other_start]
 
     assert 'id="ios-region-guide" x-show="iosRegionOpen"' in ios
+    warning = "Если приложение уже установлено, не удаляйте его."
+    assert ios.index(warning) < ios.index('id="ios-region-guide"')
+    assert warning not in macos
     assert ios.index('id="ios-region-guide"') < ios.index("Не получается сменить регион?")
     assert "Нажмите «Контент и покупки»" in ios
-    assert "<li>Откройте «Страна/регион».</li>" in ios
-    assert "«Просмотреть»" not in ios and "«Изменить страну" not in ios
+    assert ios.index("«Контент и покупки»") < ios.index("«Просмотреть»") < ios.index("«Страна/регион»")
     assert "Выберите «Казахстан», нажмите «Продолжить» и примите условия Apple." in ios
     assert "Пример заполнения для Казахстана" in ios
     assert ios.count('data-value="Нур-Султан"') == 2
@@ -201,7 +203,12 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
     assert "<span>Pavlodar</span>" in ios
     assert "Имя (First Name)" not in ios
     assert "copyToClipboard($el.dataset.value, 'Скопировано: ' + $el.dataset.value)" in ios
-    assert 'href="https://support.apple.com/ru-ru/108647"' in ios
+    assert (
+        ios.index('href="https://support.apple.com/ru-ru/108647"')
+        < ios.index("В этом же разделе войдите в дополнительный аккаунт")
+        < ios.index("Откройте App Store и скачайте нужное приложение")
+        < ios.index("снова войдите в основной")
+    )
     assert "happ-instrukciya-720x1280-web.mp4" in ios
     assert "app.install" in ios
 
@@ -212,6 +219,24 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
     assert "Об этом Mac" in macos
     assert "macPrimaryOptions" in macos and "macAlternativeOptions" in macos
     assert "option.direct.length" in macos and "option.store.length" in macos
+    assert 'x-if="option.officialSite"' in macos
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_subscription_mac_download_behavior():
+    html = _render("index.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_mac_downloads_harness.js")],
+        input=controller,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_expired_fallback_without_pay_leads_to_cabinet():

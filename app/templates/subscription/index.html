@@ -355,6 +355,7 @@ get alternativeApps() {
               happ: 'https://apps.apple.com/us/app/happ-proxy-utility/id6504287215',
               incy: 'https://apps.apple.com/us/app/incy/id6756943388',
             };
+            const officialSites = { happ: 'https://happ.info/', incy: 'https://incy.cc/' };
             const architectureLabels = { arm64: 'Apple Silicon', intel: 'Intel' };
             const architectureDescriptions = { arm64: 'Mac с чипом Apple M-серии', intel: 'Mac с процессором Intel' };
             for (const { url, region } of app.install || []) {
@@ -365,7 +366,9 @@ get alternativeApps() {
               if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
               if (parsed.hostname === 'apps.apple.com' || parsed.hostname === 'itunes.apple.com') {
                 store.push({ url, region });
-              } else {
+              } else if (/\.(dmg|pkg|zip)(?:\/)?$/i.test(parsed.pathname) ||
+                         /\/downloads?(?:\/|$)/i.test(parsed.pathname) ||
+                         (parsed.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/releases(?:\/|$)/.test(parsed.pathname))) {
                 const arch = kind === 'incy' ? this.macArchitecture(parsed) : undefined;
                 if (arch) architectures.add(arch);
                 direct.push({ url, arch });
@@ -387,7 +390,8 @@ get alternativeApps() {
               direct.sort((a, b) => order.indexOf(a.arch) - order.indexOf(b.arch));
             }
             return {
-              app, kind, needsManifest: kind === 'incy' && architectures.size < 2,
+              app, kind, officialSite: officialSites[kind],
+              needsManifest: kind === 'incy' && architectures.size < 2,
               direct: direct.map(({ url, arch }) => ({
                 url, label: architectureLabels[arch], description: architectureDescriptions[arch],
               })),

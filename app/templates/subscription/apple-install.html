@@ -55,6 +55,7 @@
             <strong class="setup-notice__title">Приложения могут быть недоступны в российском App Store</strong>
             В этом случае смените регион Apple ID на Казахстан.
           </p>
+          <p class="setup-notice__text">Если приложение уже установлено, не удаляйте его.</p>
           <button type="button" class="setup-notice__link apple-setup__toggle" aria-controls="ios-region-guide" :aria-expanded="iosRegionOpen.toString()" @click="iosRegionOpen = !iosRegionOpen">
             Как сменить регион {{ chevron('iosRegionOpen') }}
           </button>
@@ -67,7 +68,7 @@
         <ol class="apple-setup__steps">
           <li>Откройте «Настройки» и нажмите на своё имя.</li>
           <li>Нажмите «Контент и покупки» (может называться «Медиаматериалы и покупки»).</li>
-          <li>Откройте «Страна/регион».</li>
+          <li>Если появится пункт «Просмотреть», нажмите его. Затем откройте «Страна/регион».</li>
           <li>Выберите «Казахстан», нажмите «Продолжить» и примите условия Apple.</li>
           <li>
             На экране «Добавление способа оплаты» выберите «Нет» (None), если этот вариант доступен.
@@ -99,6 +100,11 @@
           <a class="setup-notice__link" href="https://support.apple.com/ru-ru/108647" target="_blank" rel="noopener noreferrer">
             Как создать дополнительный Apple ID {{ external_icon() }}
           </a>
+          <ol class="apple-setup__steps">
+            <li>После создания аккаунта на iPhone откройте «Настройки» → ваше имя → «Медиаматериалы и покупки» (или «Контент и покупки») → «Выйти». В этом же разделе войдите в дополнительный аккаунт.</li>
+            <li>Откройте App Store и скачайте нужное приложение.</li>
+            <li>Вернитесь в тот же раздел, выйдите из дополнительного аккаунта и снова войдите в основной.</li>
+          </ol>
         </div>
       </div>
     </div>
@@ -116,6 +122,11 @@
       <div class="apple-setup__app-name">
         {{ app_icon('option.app') }}
         <span x-text="option.app.name"></span>
+        <template x-if="option.officialSite">
+          <a class="apple-setup__site-link" :href="option.officialSite" :aria-label="'Официальный сайт ' + option.app.name" target="_blank" rel="noopener noreferrer">
+            {{ external_icon() }}
+          </a>
+        </template>
       </div>
       <div class="apple-setup__mac-actions" :class="{ 'apple-setup__mac-actions--store-menu': option.store.length > 1, 'apple-setup__mac-actions--has-download': option.direct.length }">
         <template x-if="option.direct.length === 1">
