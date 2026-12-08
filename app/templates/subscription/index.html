@@ -56,11 +56,17 @@
       }).then(res => {
         let supportAccount = res.headers.get("X-Custom-SUPPORT_ACCOUNT");
       });
+      {# NPVPN-2499: на отозванном адресе текущий ключ не показываем — ни в HTML, ни в скрипте. #}
+      {% if page_state == "revoked" %}
+      const sub = "";
+      let fullUrl = "";
+      {% else %}
       const sub = "{{ user.subscription_url }}";
       let fullUrl = `{{ user.subscription_url }}`;
       if (sub && sub.startsWith('/')) {
         fullUrl = `${window.location.origin}${sub}`;
       }
+      {% endif %}
       const userData = {
         username: "{{ user.username }}",
         subscription_url: fullUrl,

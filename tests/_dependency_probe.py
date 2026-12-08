@@ -55,6 +55,7 @@ def api_contract():
 
     from app import xray
     from app.utils import report
+    from config import XRAY_SUBSCRIPTION_PATH
 
     # Изолированы только отправка уведомлений и изменение настоящих Xray-нод.
     for name in ("login", "user_created", "user_updated", "status_change"):
@@ -65,6 +66,10 @@ def api_contract():
     client = TestClient(app)
     denied = client.get("/api/user/compatibility_user")
     assert denied.status_code == 401, denied.text
+    assert "x-robots-tag" not in denied.headers
+    missing_subscription = client.get(f"/{XRAY_SUBSCRIPTION_PATH}/invalid")
+    assert missing_subscription.status_code == 404, missing_subscription.text
+    assert missing_subscription.headers["x-robots-tag"] == "noindex"
     failed = client.post("/api/admin/token", data={"username": "dependency_admin", "password": "wrong"})
     assert failed.status_code == 401, failed.text
     login = client.post("/api/admin/token", data={"username": "dependency_admin", "password": FIXTURES["password"]})
