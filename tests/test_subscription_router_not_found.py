@@ -255,8 +255,14 @@ def test_checker_format_depends_on_subscription_owner(sub, monkeypatch, suffix, 
 
 
 @pytest.mark.parametrize("config_format", ["clash", "clash-meta", "sing-box", "outline"])
-def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_format):
-    ctx = MagicMock(is_revoked=True, bot_settings={}, panel_settings={}, response_headers={})
+@pytest.mark.parametrize("delivery_mode", ["standard", "per_tunnel"])
+def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_format, delivery_mode):
+    ctx = MagicMock(
+        is_revoked=True,
+        bot_settings={"subscription_delivery_mode": delivery_mode},
+        panel_settings={},
+        response_headers={},
+    )
     generator = MagicMock(return_value="test config")
     monkeypatch.setattr(sub, "generate_subscription", generator)
     plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
@@ -274,7 +280,10 @@ def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_forma
         ("v2ray", True, {}, "v2ray"),
         ("v2ray-json", True, {}, "v2ray-json"),
         ("incy", True, {}, "incy"),
-        ("clash", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("v2ray", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("v2ray-json", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("incy", True, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
+        ("clash", False, {"subscription_delivery_mode": "per_tunnel"}, "v2ray-json"),
         ("clash", False, {}, "clash"),
     ],
 )
