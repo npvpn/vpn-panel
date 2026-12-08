@@ -1,0 +1,218 @@
+{% macro notice_icon() -%}
+  <svg class="setup-notice__icon" width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="var(--yellow)"/><path d="M16 14.5V22.5" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/><circle cx="16" cy="10" r="1.6" fill="#FFFFFF"/></svg>
+{%- endmacro %}
+
+{% macro external_icon() -%}
+  <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M15 10.8333V15.8333C15 16.7538 14.2538 17.5 13.3333 17.5H4.16667C3.24619 17.5 2.5 16.7538 2.5 15.8333V6.66667C2.5 5.74619 3.24619 5 4.16667 5H9.16667M12.5 2.5H17.5V7.5M8.33325 11.6667L17.4999 2.5" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round"/></svg>
+{%- endmacro %}
+
+{% macro download_icon() -%}
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+{%- endmacro %}
+
+{% macro chevron(open) -%}
+  <span class="apple-setup__chevron" :class="{ 'apple-setup__chevron--open': {{ open }} }" aria-hidden="true"></span>
+{%- endmacro %}
+
+{% macro app_icon(app) -%}
+  <template x-if="getAppIcon({{ app }})">
+    <img class="app-chip__icon" :src="getAppIcon({{ app }})" alt="" width="16" height="16">
+  </template>
+{%- endmacro %}
+
+{% macro ios_downloads(apps) %}
+  <div class="app-chips">
+    <template x-for="app in {{ apps }}" :key="app.id">
+      <div class="app-chips">
+        <template x-for="link in app.install" :key="link.region + link.url">
+          <a class="app-chip" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(app)">
+            {{ app_icon('app') }}
+            <span x-text="downloadLabel(app.name, link.region)"></span>
+          </a>
+        </template>
+      </div>
+    </template>
+  </div>
+{% endmacro %}
+
+{% macro ios_install() %}
+  {% set billing_example = [
+    ('Способ оплаты', 'None', false),
+    ('Адрес (Street)', 'Нур-Султан', true),
+    ('Вторая строка адреса (Street)', '—', false),
+    ('Город (City/Town)', 'Нур-Султан', true),
+    ('Область (Region)', 'Pavlodar', false),
+    ('Индекс (Postcode)', '101000', true),
+    ('Страна/регион (Country/Region)', 'Kazakhstan', false),
+    ('Номер телефона (Phone)', '999 9999999', true),
+  ] %}
+  <div class="setup-card__group apple-setup">
+    <div class="setup-notice apple-setup__notice">
+      <div class="apple-setup__notice-heading">
+        {{ notice_icon() }}
+        <div class="setup-notice__body">
+          <p class="setup-notice__text">
+            <strong class="setup-notice__title">Приложения могут быть недоступны в российском App Store</strong>
+            В этом случае смените регион Apple ID на Казахстан.
+          </p>
+          <p class="setup-notice__text">Если приложение уже установлено, не удаляйте его.</p>
+          <button type="button" class="setup-notice__link apple-setup__toggle" aria-controls="ios-region-guide" :aria-expanded="iosRegionOpen.toString()" @click="iosRegionOpen = !iosRegionOpen">
+            Как сменить регион {{ chevron('iosRegionOpen') }}
+          </button>
+        </div>
+      </div>
+      <div id="ios-region-guide" x-show="iosRegionOpen" x-cloak>
+        <a class="setup-notice__link" href="https://happ.info/media/happ-instrukciya-720x1280-web.mp4" target="_blank" rel="noopener noreferrer">
+          Видеоинструкция {{ external_icon() }}
+        </a>
+        <ol class="apple-setup__steps">
+          <li>Откройте «Настройки» и нажмите на своё имя.</li>
+          <li>Нажмите «Контент и покупки» (может называться «Медиаматериалы и покупки»).</li>
+          <li>Если появится пункт «Просмотреть», нажмите его. Затем откройте «Страна/регион».</li>
+          <li>Выберите «Казахстан», нажмите «Продолжить» и примите условия Apple.</li>
+          <li>
+            На экране «Добавление способа оплаты» выберите «Нет» (None), если этот вариант доступен.
+            <div class="apple-setup__billing">
+              <h4>Пример заполнения для Казахстана</h4>
+              <dl class="apple-setup__fields">
+                {% for label, value, copy in billing_example %}
+                  <div class="apple-setup__field">
+                    <dt>{{ label }}</dt>
+                    <dd>
+                      <span>{{ value }}</span>
+                      {% if copy %}
+                        <button type="button" class="apple-setup__copy" data-value="{{ value }}" aria-label="Скопировать {{ label }}: {{ value }}" @click="copyToClipboard($el.dataset.value, 'Скопировано: ' + $el.dataset.value)">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 3H4V16M8 7H20V19C20 20.1046 19.1046 21 18 21H10C8.89543 21 8 20.1046 8 19V7Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </button>
+                      {% endif %}
+                    </dd>
+                  </div>
+                {% endfor %}
+              </dl>
+            </div>
+          </li>
+          <li>Нажмите галочку в правом верхнем углу или кнопку «Готово». Затем откройте App Store и скачайте приложение.</li>
+        </ol>
+        <div class="apple-setup__separator">
+          <strong>Не получается сменить регион?</strong>
+          <p>Причиной могут быть активные подписки, остаток средств на счёте Apple или семейный доступ.</p>
+          <p>В этом случае можно создать дополнительный Apple ID. Выходить из основного аккаунта iCloud не нужно.</p>
+          <a class="setup-notice__link" href="https://support.apple.com/ru-ru/108647" target="_blank" rel="noopener noreferrer">
+            Как создать дополнительный Apple ID {{ external_icon() }}
+          </a>
+          <ol class="apple-setup__steps">
+            <li>После создания аккаунта на iPhone откройте «Настройки» → ваше имя → «Медиаматериалы и покупки» (или «Контент и покупки») → «Выйти». В этом же разделе войдите в дополнительный аккаунт.</li>
+            <li>Откройте App Store и скачайте нужное приложение.</li>
+            <li>Вернитесь в тот же раздел, выйдите из дополнительного аккаунта и снова войдите в основной.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+    <div x-show="primaryApps.length">{{ ios_downloads('primaryApps') }}</div>
+    <div x-show="alternativeApps.length" class="setup-card__group" :class="{ 'apple-setup__separator': primaryApps.length }">
+      <p class="setup-card__label" x-text="alternativeApps.length === 1 ? 'Также подойдёт' : 'Также подойдут'"></p>
+      {{ ios_downloads('alternativeApps') }}
+    </div>
+  </div>
+{% endmacro %}
+
+{% macro mac_apps(options) %}
+  <template x-for="option in {{ options }}" :key="option.app.id">
+    <div class="apple-setup__mac-app">
+      <div class="apple-setup__app-name">
+        {{ app_icon('option.app') }}
+        <span x-text="option.app.name"></span>
+        <template x-if="option.officialSite">
+          <a class="apple-setup__site-link" :href="option.officialSite" :aria-label="'Официальный сайт ' + option.app.name" target="_blank" rel="noopener noreferrer">
+            {{ external_icon() }}
+          </a>
+        </template>
+      </div>
+      <div class="apple-setup__mac-actions" :class="{ 'apple-setup__mac-actions--store-menu': option.store.length > 1, 'apple-setup__mac-actions--has-download': option.direct.length }">
+        <template x-if="option.direct.length === 1">
+          <a class="apple-setup__download" :href="option.direct[0].url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
+            {{ download_icon() }}
+            <span x-text="option.direct[0].label ? 'Скачать для Mac · ' + option.direct[0].label : 'Скачать для Mac'"></span>
+          </a>
+        </template>
+        <template x-if="option.direct.length > 1">
+          <button type="button" class="apple-setup__download" :aria-controls="'mac-direct-' + option.app.id" :aria-expanded="macMenuOpen(option.app, 'direct').toString()" @click="toggleMacMenu(option.app, 'direct')">
+            {{ download_icon() }}
+            Скачать для Mac
+            {{ chevron("macMenuOpen(option.app, 'direct')") }}
+          </button>
+        </template>
+        <template x-if="option.store.length === 1">
+          <a class="apple-setup__store-link" :href="option.store[0].url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
+            <span x-text="option.store[0].label"></span> {{ external_icon() }}
+          </a>
+        </template>
+        <template x-if="option.store.length > 1">
+          <button type="button" class="apple-setup__download" :aria-controls="'mac-store-' + option.app.id" :aria-expanded="macMenuOpen(option.app, 'store').toString()" @click="toggleMacMenu(option.app, 'store')">
+            App Store {{ chevron("macMenuOpen(option.app, 'store')") }}
+          </button>
+        </template>
+        <template x-if="option.store.length > 1">
+          <ul class="apple-setup__menu apple-setup__store-menu" :id="'mac-store-' + option.app.id" x-show="macMenuOpen(option.app, 'store')" x-cloak>
+            <template x-for="link in option.store" :key="link.url">
+              <li>
+                <a class="apple-setup__menu-link" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
+                  <span x-text="link.label"></span> {{ external_icon() }}
+                </a>
+              </li>
+            </template>
+          </ul>
+        </template>
+      </div>
+      <template x-if="option.direct.length > 1">
+        <div class="apple-setup__menu apple-setup__download-menu" :id="'mac-direct-' + option.app.id" x-show="macMenuOpen(option.app, 'direct')" x-cloak>
+          <p class="apple-setup__menu-caption" x-show="option.kind === 'incy'">Выберите версию для вашего Mac</p>
+          <ul>
+            <template x-for="link in option.direct" :key="link.url">
+              <li>
+                <a class="apple-setup__menu-link" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
+                  <span>
+                    <span x-text="link.label || 'Скачать для Mac'"></span>
+                    <span class="apple-setup__menu-description" x-show="link.description" x-text="link.description"></span>
+                  </span>
+                  {{ download_icon() }}
+                </a>
+              </li>
+            </template>
+          </ul>
+          <div class="apple-setup__processor" x-show="option.kind === 'incy'">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01" stroke-linecap="round"/></svg>
+            <div>
+              <strong>Как узнать процессор моего Mac?</strong>
+              <p>Откройте меню Apple → «Об этом Mac». Если указан чип Apple, выберите Apple Silicon. Если процессор Intel — Intel.</p>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </template>
+{% endmacro %}
+
+{% macro mac_install() %}
+  <div class="setup-card__group apple-setup">
+    <div class="setup-notice">
+      {{ notice_icon() }}
+      <div class="setup-notice__body">
+        <p class="setup-notice__text" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.direct.length)">
+          <strong class="setup-notice__title">Скачайте приложение напрямую, без смены региона Apple ID</strong>
+        </p>
+        <p class="setup-notice__text" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.store.length)">
+          При установке через App Store может потребоваться
+          <a class="apple-setup__inline-link" href="https://support.apple.com/ru-ru/118283" target="_blank" rel="noopener noreferrer">
+            смена региона {{ external_icon() }}
+          </a>.
+        </p>
+      </div>
+    </div>
+    <div class="setup-card__group">{{ mac_apps('macPrimaryOptions') }}</div>
+    <div class="setup-card__group" x-show="alternativeApps.length" :class="{ 'apple-setup__separator': primaryApps.length }">
+      <p class="setup-card__label" x-text="alternativeApps.length === 1 ? 'Также подойдёт' : 'Также подойдут'"></p>
+      {{ mac_apps('macAlternativeOptions') }}
+    </div>
+  </div>
+{% endmacro %}
