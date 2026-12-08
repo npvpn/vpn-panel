@@ -83,6 +83,14 @@ async function verify() {
   const withRelease = createScenario([happRelease], 'happ').state.macPrimaryOptions[0];
   assert.deepEqual(urls(withRelease.direct), [happRelease]);
   assert.equal(withRelease.officialSite, withoutSite.officialSite);
+
+  const extensionlessUrl = 'https://downloads.example.test/get?platform=macos';
+  const customClient = createScenario([extensionlessUrl], 'v2raytun').state.macPrimaryOptions[0];
+  assert.deepEqual(urls(customClient.direct), [extensionlessUrl]);
+  assert.equal(customClient.officialSite, undefined);
+  const happWithCustomDownload = createScenario([extensionlessUrl], 'happ').state.macPrimaryOptions[0];
+  assert.deepEqual(urls(happWithCustomDownload.direct), [extensionlessUrl]);
+  assert.equal(happWithCustomDownload.officialSite, withoutSite.officialSite);
 }
 
 verify().catch((error) => {
