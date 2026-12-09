@@ -1073,10 +1073,10 @@ def _release_connect_slot(node_id: int, generation: int | None = None):
         _connecting_started_at.pop(node_id, None)
 
 
-def _connect_node_impl(node_id, config=None, force: bool = False, *, config_factory=None):
+def _connect_node_impl(node_id, config=None, force: bool = False, *, config_factory=None, restart_on_restore=False):
     slot_gen = _acquire_connect_slot(node_id, force=force)
     if slot_gen is None:
-        return
+        return False
 
     node_connect_lock = _node_operation_lock(node_id)
     node_connect_lock.acquire()
@@ -1188,15 +1188,18 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                     # Do NOT wipe session_id / call /connect on transient network errors.
                     restored = False
                     try:
-                        if hasattr(node, "try_restore"):
+                        if restart_on_restore and hasattr(node, "try_restore"):
+                            node.restart(config_json=prepare_config_json())
+                            restored = True
+                        elif hasattr(node, "try_restore"):
                             restored = node.try_restore()
                         get_node_scheduler().check_current(node_id)
-                        if restored:
+                        if restored and not restart_on_restore:
                             logger.debug(
                                 f'[connect_node] SOFT decision node_id={node_id} ("{dbnode.name}"): '
                                 f"try_restore=OK → reattach only (no /connect, no /start)"
                             )
-                        else:
+                        elif not restored:
                             # No usable session, or session ok but core down → start().
                             # start() calls /connect only when session is missing/invalid.
                             logger.debug(
@@ -1321,7 +1324,7 @@ def _restart_node_impl(node_id, config=None, *, config_factory=None):
         logger.debug(
             f'[restart_node] node_id={node_id} ("{dbnode.name}"): not connected → fallback to SOFT connect_node'
         )
-        return _connect_node_impl(node_id, config, config_factory=config_factory)
+        return _connect_node_impl(node_id, config, config_factory=config_factory, restart_on_restore=True)
 
     try:
         logger.info(f'Restarting Xray core of "{dbnode.name}" node')
