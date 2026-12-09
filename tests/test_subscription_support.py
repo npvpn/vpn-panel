@@ -167,11 +167,33 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     from app.subscription import page
 
     monkeypatch.setattr(page, "resolve_bot_settings", lambda _dbuser: {"bot_url": "", **CHAT, **TG})
-    monkeypatch.setattr(page.crud, "get_user_active_devices", lambda *_a: [])
     monkeypatch.setattr(page.crud, "get_global_setting", lambda *_a: None)
-    monkeypatch.setattr(page, "devices_json", lambda _d: "[]")
     monkeypatch.setattr(page.UserResponse, "model_validate", classmethod(lambda _cls, obj: obj))
-    dbuser = SimpleNamespace(bot=SimpleNamespace(source_bot_id=7))
+    device = SimpleNamespace(
+        id=1,
+        device_model="Test",
+        device_os=None,
+        ver_os=None,
+        user_agent=None,
+    )
+    dbuser = SimpleNamespace(
+        bot=SimpleNamespace(source_bot_id=7),
+        username="test",
+        status="active",
+        used_traffic=42,
+        data_limit=None,
+        expire=None,
+        data_limit_reset_strategy="no_reset",
+        device_limit=None,
+        bs_monthly_used=0,
+        bs_monthly_limit_total=None,
+        subscription_url="https://vpn.example/sub/TEST-SECRET",
+        subscription_token="TEST-SECRET",
+        links=["test link"],
+        proxies={"test": "test"},
+    )
+    device.user = dbuser
+    monkeypatch.setattr(page.crud, "get_user_active_devices", lambda *_a: [device])
 
     ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
 
@@ -180,3 +202,15 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     assert (ctx["support"]["chat"] is not None) == has_chat
     if has_chat:
         assert ctx["support"]["chat"]["bot_id"] == 7
+
+    assert ctx["user"].username == "test"
+    if revoked:
+        assert not hasattr(ctx["user"], "subscription_url")
+        assert not hasattr(ctx["user"], "subscription_token")
+        assert not hasattr(ctx["user"], "links")
+        assert not hasattr(ctx["user"], "proxies")
+        assert ctx["devices"][0]["id"] == 1
+        assert "user" not in ctx["devices"][0]
+    else:
+        assert ctx["user"] is dbuser
+        assert ctx["devices"] == [device]
