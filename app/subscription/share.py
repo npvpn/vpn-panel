@@ -1,6 +1,6 @@
 import base64
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import datetime as dt
 from datetime import timedelta
@@ -11,9 +11,10 @@ from jdatetime import date as jd
 from app import xray
 from app.subscription.address_context import AddressContext
 from app.subscription.bs_context import ZERO_STUB, BsContext, StubEndpoint
-from app.subscription.host_candidates import compose_endpoints, prepare_candidates
+from app.subscription.host_candidates import Endpoint, compose_endpoints, prepare_candidates
 from app.subscription.torrent_context import TorrentContext
 from app.utils.system import get_public_ip, get_public_ipv6, readable_size
+from app.xray.host_balancer import proxy_outbound_tag
 from app.xray.host_injection import InjectionError
 
 from . import *
@@ -526,6 +527,8 @@ def process_inbounds_and_tags(
         return int(order) if order is not None else 0
 
     candidates.sort(key=_candidate_order)
+    probe_names = {item["host"].get("id"): item["remark"] for item in candidates} if per_tunnel else {}
+    probe_profiles: dict[str, list[tuple[dict, str]]] = defaultdict(list)
 
     for item in candidates:
         if item["host"].get("is_hidden"):
@@ -538,28 +541,41 @@ def process_inbounds_and_tags(
                     conf.add_blocked(torrent.stub_text, stub)
                     continue
                 if item["injection"] is None:
-                    members = item["endpoints"]
+                    selected = [
+                        (proxy_outbound_tag(index), endpoint) for index, endpoint in enumerate(item["endpoints"])
+                    ]
                 else:
                     selected, _, _, source_torrent = compose_endpoints(item, candidates)
                     if source_torrent:
                         conf.add_blocked(torrent.stub_text, stub)
                         continue
-                    members = [endpoint for _, endpoint in selected]
             except InjectionError as exc:
                 logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
                 continue
-            if not members:
+            if not selected:
                 logger.warning("Host %s: no available probe endpoints", item["host"].get("id"))
-            seen = set()
-            for endpoint in members:
-                key = (endpoint.host_id, endpoint.address)
-                if key in seen:
+            members: dict[tuple[int | None, str], tuple[str, Endpoint]] = {}
+            for tag, endpoint in selected:
+                members.setdefault((endpoint.host_id, endpoint.address), (tag, endpoint))
+            address_counts = Counter(host_id for host_id, _ in members)
+            participants = {tag for tag, _ in selected}
+            for tag, endpoint in members.values():
+                name = probe_names.get(endpoint.host_id, item["remark"])
+                if address_counts[endpoint.host_id] > 1:
+                    name = (
+                        f"{name} · {endpoint.address}"
+                        if item["injection"] is not None
+                        else f"{name} · {endpoint.host_id} · {endpoint.address}"
+                    )
+                try:
+                    profile = conf.add_probe_endpoint(
+                        name, tag, endpoint, item["host"].get("client_config_id"), participants, item["balancing"]
+                    )
+                except InjectionError as exc:
+                    logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
                     continue
-                seen.add(key)
-                name = item["remark"]
-                if len(members) > 1 or item["injection"] is not None:
-                    name = f"{name} · {endpoint.host_id} · {endpoint.address}"
-                conf.add_probe_endpoint(name, endpoint)
+                context = f"{item['remark']} · {item['host'].get('id')}/{endpoint.host_id}"
+                probe_profiles[name].append((profile, context))
             continue
         if item.get("is_placeholder"):
             from app.subscription.sub_stub import add_information_placeholder
@@ -644,4 +660,8 @@ def process_inbounds_and_tags(
                 **item["add_kwargs"],
             )
 
+    for name, profiles in probe_profiles.items():
+        if len(profiles) > 1:
+            for profile, context in profiles:
+                profile["remarks"] = f"{name} · {context}"
     return conf.render(reverse=reverse)
