@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -1272,6 +1272,7 @@ dependencies = [
     { name = "grpcio" },
     { name = "grpcio-tools" },
     { name = "httptools" },
+    { name = "idna" },
     { name = "jdatetime" },
     { name = "jinja2" },
     { name = "markupsafe" },
@@ -1339,6 +1340,7 @@ requires-dist = [
     { name = "grpcio", specifier = "==1.85.3" },
     { name = "grpcio-tools", specifier = "==1.85.3" },
     { name = "httptools", specifier = "==0.9.0" },
+    { name = "idna", specifier = "==3.18" },
     { name = "jdatetime", specifier = "==6.1.1" },
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "markupsafe", specifier = "==3.0.4" },

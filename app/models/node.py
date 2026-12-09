@@ -1,7 +1,9 @@
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
+from ipaddress import ip_address
 from typing import Literal
 
+import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Как Grafana unit `bytes` / VPN Nodes / панель хостера: 1 ТБ = 2^40 байт (TiB).
@@ -89,7 +91,29 @@ class CascadeRouteModel(BaseModel):
     exit_node_id: int
     entry_inbound_tag: str
     cascade_inbound_tag: str
+    exit_address: str | None = None
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("exit_address")
+    @classmethod
+    def _normalize_exit_address(cls, value: str | None) -> str | None:
+        address = (value or "").strip()
+        if not address:
+            return None
+
+        if "%" not in address:
+            try:
+                return str(ip_address(address))
+            except ValueError:
+                pass
+
+        try:
+            ascii_address = idna.encode(address, uts46=True).decode("ascii")
+        except idna.IDNAError:
+            ascii_address = ""
+        if ascii_address and not ascii_address.replace(".", "").isdigit():
+            return ascii_address
+        raise ValueError("Enter an IPv4 address, IPv6 address or hostname without a port")
 
 
 class Node(BaseModel):

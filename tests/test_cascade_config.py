@@ -133,6 +133,21 @@ def test_entry_outbound_tag_unique_per_exit_and_inbound():
     assert cascade_outbound_tag(7, "VLESS_WS") in out_tags
 
 
+def test_balancer_selects_each_address_of_same_exit_once():
+    routes = [
+        route(),
+        {**route(), "exit_address": "192.0.2.7", "address": "192.0.2.7"},
+        {**route(), "exit_address": "2001:db8::7", "address": "2001:db8::7"},
+    ]
+    result = cascade_config(base(), role="entry", entry_routes=routes)
+    outbound_tags = [out["tag"] for out in result["outbounds"] if out["protocol"] == "vless"]
+    selector = result["routing"]["balancers"][0]["selector"]
+    assert len(outbound_tags) == 3
+    assert selector == outbound_tags
+    for tag in selector:
+        assert [out for out in outbound_tags if out.startswith(tag)] == [tag]
+
+
 def test_entry_dedupes_outbound_for_same_exit_and_inbound():
     routes = [route(exit_id=7, entry="A", cascade="VLESS_TCP"), route(exit_id=7, entry="B", cascade="VLESS_TCP")]
     result = cascade_config(base(), role="entry", entry_routes=routes)

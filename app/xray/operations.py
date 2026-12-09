@@ -18,6 +18,7 @@ from app.models.proxy import ProxySettings, ProxyTypes
 from app.models.user import UserResponse, UserStatus
 from app.utils.concurrency import get_node_executor, threaded_function
 from app.utils.usage_runtime import usage_state
+from app.xray.cascade_config import cascade_xhttp_settings
 from app.xray.node import ReSTXRayNode, XRayNode
 from app.xray.node_config import node_config_json, node_has_inbound
 from app.xray.node_operations import NodeOperationScheduler, NodeOperationSuperseded, OperationKind
@@ -679,6 +680,7 @@ def _cascade_kwargs(db, dbnode) -> dict:
             exit_node_id=row.xray_exit_node_id,
             cascade_inbound_tag=row.xray_exit_tag,
             exit_node=db.get(type(dbnode), row.xray_exit_node_id),
+            exit_address=None,
         )
         for row in managed
         if row.xray_exit_node_id is not None
@@ -700,7 +702,8 @@ def _cascade_kwargs(db, dbnode) -> dict:
             inbound = _find_inbound(xray.config, r.cascade_inbound_tag)
             if not inbound:
                 continue  # cascade-инбаунд отсутствует в каталоге
-            reality = (inbound.get("streamSettings") or {}).get("realitySettings") or {}
+            stream = inbound.get("streamSettings") or {}
+            reality = stream.get("realitySettings") or {}
             private_key = reality.get("privateKey")
             if not private_key:
                 continue  # инбаунд не REALITY — пропускаем
@@ -715,7 +718,6 @@ def _cascade_kwargs(db, dbnode) -> dict:
             server_names = reality.get("serverNames") or []
             short_ids = reality.get("shortIds") or []
             if r.entry_inbound_tag in managed_tags:
-                stream = inbound.get("streamSettings") or {}
                 if (
                     not server_names
                     or not isinstance(inbound.get("port"), int)
@@ -725,12 +727,15 @@ def _cascade_kwargs(db, dbnode) -> dict:
                 ):
                     continue
                 resolved.add(r.entry_inbound_tag)
+            exit_address = r.exit_address or exit_node.address
             routes.append(
                 {
                     "entry_inbound_tag": r.entry_inbound_tag,
                     "exit_node_id": r.exit_node_id,
                     "cascade_inbound_tag": r.cascade_inbound_tag,
-                    "address": exit_node.address,
+                    "address": exit_address,
+                    "exit_address": exit_address if exit_address != exit_node.address else None,
+                    "xhttp_settings": cascade_xhttp_settings(stream),
                     "port": inbound.get("port"),
                     "uuid": uuid,
                     "public_key": keys["public_key"],

@@ -2260,6 +2260,7 @@ def _sync_cascade_routes(db: Session, dbnode: Node, routes, *, commit_inbounds: 
             exit_node_id=r.exit_node_id,
             entry_inbound_tag=get_or_create_inbound(db, r.entry_inbound_tag, commit=commit_inbounds).tag,
             cascade_inbound_tag=get_or_create_inbound(db, r.cascade_inbound_tag, commit=commit_inbounds).tag,
+            exit_address=r.exit_address,
         )
         for r in routes
     ]

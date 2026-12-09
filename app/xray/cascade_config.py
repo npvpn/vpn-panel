@@ -1,6 +1,6 @@
 """Чистая генерация каскадной части конфига под роль ноды (NPVPN-1472 v2).
 
-Связка вход→выход строится поверх обычного VLESS+TCP+REALITY инбаунда из каталога
+Связка вход→выход строится поверх обычного VLESS+REALITY инбаунда из каталога
 xray_config.json (а не служебного сгенерённого инбаунда). На выходной — в выбранный
 инбаунд дописывается служебный cascade-client; на входной — outbound на этот инбаунд
 с параметрами, прочитанными из его определения (резолвинг — в operations.py).
@@ -12,14 +12,52 @@ cascade_config копирует входной конфиг (base_config.copy() 
 
 from __future__ import annotations
 
+from copy import deepcopy
+from hashlib import sha256
+
 from app.xray.route_bindings import binding_conflicts
 
 CASCADE_CLIENT_FLOW = "xtls-rprx-vision"
 CASCADE_FINGERPRINT = "chrome"
+CASCADE_OUTBOUND_PREFIX = "CASCADE_OUT_"
+XHTTP_NETWORKS = ("xhttp", "splithttp")
+_XHTTP_NON_CLIENT_SETTINGS = {
+    "headers",  # On an inbound these are response headers.
+    "downloadSettings",  # Keep both directions on the configured exit.
+    "noSSEHeader",
+    "scMaxBufferedPosts",
+    "scStreamUpServerSecs",
+    "serverMaxHeaderBytes",
+}
 
 
-def cascade_outbound_tag(exit_node_id: int, cascade_inbound_tag: str) -> str:
-    return f"CASCADE_OUT_{exit_node_id}_{cascade_inbound_tag}"
+def cascade_xhttp_settings(stream: dict) -> dict | None:
+    if stream.get("network") not in XHTTP_NETWORKS:
+        return None
+
+    # Xray gives xhttpSettings precedence over the splithttpSettings alias.
+    settings = stream.get("xhttpSettings")
+    if settings is None:
+        settings = stream.get("splithttpSettings") or {}
+    client_settings = deepcopy({key: value for key, value in settings.items() if key not in _XHTTP_NON_CLIENT_SETTINGS})
+    extra = client_settings.get("extra")
+    if isinstance(extra, dict):
+        for key in _XHTTP_NON_CLIENT_SETTINGS:
+            extra.pop(key, None)
+    return client_settings
+
+
+def cascade_outbound_tag(exit_node_id: int, cascade_inbound_tag: str, exit_address: str | None = None) -> str:
+    if exit_address:
+        # Xray selectors match by prefix. Keep address variants out of the
+        # legacy tag's prefix and give all variants tags of the same length.
+        key = f"{exit_node_id}/{exit_address}/{cascade_inbound_tag}"
+        return f"{CASCADE_OUTBOUND_PREFIX}addr_{sha256(key.encode()).hexdigest()}"
+    return f"{CASCADE_OUTBOUND_PREFIX}{exit_node_id}_{cascade_inbound_tag}"
+
+
+def _route_outbound_tag(route: dict) -> str:
+    return cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"], route.get("exit_address"))
 
 
 def _inject_cascade_client(inbound: dict, uuid: str) -> dict:
@@ -28,47 +66,51 @@ def _inject_cascade_client(inbound: dict, uuid: str) -> dict:
     settings = dict(new_inbound.get("settings") or {})
     clients = list(settings.get("clients") or [])
     if not any(c.get("id") == uuid for c in clients):
-        clients = clients + [{"id": uuid, "flow": CASCADE_CLIENT_FLOW}]
+        client = {"id": uuid}
+        if (inbound.get("streamSettings") or {}).get("network") not in XHTTP_NETWORKS:
+            client["flow"] = CASCADE_CLIENT_FLOW
+        clients.append(client)
     settings["clients"] = clients
     new_inbound["settings"] = settings
     return new_inbound
 
 
 def build_cascade_outbound(route: dict) -> dict:
-    """vless+TCP+REALITY outbound с входной ноды на каталожный инбаунд выходной.
+    """VLESS+REALITY outbound с входной ноды на каталожный инбаунд выходной.
 
     Параметры REALITY (publicKey/shortId/serverName/fingerprint) и port уже разрешены в
     operations.py из определения cascade-инбаунда; fingerprint фоллбэчится на CASCADE_FINGERPRINT.
     """
+    user = {"id": route["uuid"], "encryption": "none"}
+    stream = {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+            "show": False,
+            "fingerprint": route.get("fingerprint") or CASCADE_FINGERPRINT,
+            "serverName": route["sni"],
+            "publicKey": route["public_key"],
+            "shortId": route["short_id"],
+        },
+    }
+    if route.get("xhttp_settings") is not None:
+        stream.update(network="xhttp", xhttpSettings=route["xhttp_settings"])
+    else:
+        user["flow"] = CASCADE_CLIENT_FLOW
+
     return {
-        "tag": cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"]),
+        "tag": _route_outbound_tag(route),
         "protocol": "vless",
         "settings": {
             "vnext": [
                 {
                     "address": route["address"],
                     "port": route["port"],
-                    "users": [
-                        {
-                            "id": route["uuid"],
-                            "encryption": "none",
-                            "flow": CASCADE_CLIENT_FLOW,
-                        }
-                    ],
+                    "users": [user],
                 }
             ],
         },
-        "streamSettings": {
-            "network": "tcp",
-            "security": "reality",
-            "realitySettings": {
-                "show": False,
-                "fingerprint": route.get("fingerprint") or CASCADE_FINGERPRINT,
-                "serverName": route["sni"],
-                "publicKey": route["public_key"],
-                "shortId": route["short_id"],
-            },
-        },
+        "streamSettings": stream,
     }
 
 
@@ -77,14 +119,13 @@ def build_routing_rule(route: dict) -> dict:
     return {
         "type": "field",
         "inboundTag": [route["entry_inbound_tag"]],
-        "outboundTag": cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"]),
+        "outboundTag": _route_outbound_tag(route),
     }
 
 
 BALANCER_STRATEGIES = ("random", "roundRobin", "leastPing", "leastLoad")
 OBSERVATORY_PROBE_URL = "https://www.google.com/generate_204"
 OBSERVATORY_INTERVAL = "10s"
-CASCADE_OUTBOUND_PREFIX = "CASCADE_OUT_"
 
 
 def cascade_balancer_tag(entry_inbound_tag: str) -> str:
@@ -144,7 +185,7 @@ def cascade_config(
     """Добавить каскадную часть конфига по роли ноды.
 
     role="exit"  → в указанные каталожные инбаунды дописать служебный cascade-client.
-    role="entry" → на каждую route добавить outbound (dedup по (exit, inbound)) + routing.
+    role="entry" → добавить outbound для каждой пары exit/inbound и адреса + routing.
     role="direct"/нет данных → вернуть base_config без изменений.
     Базовые inbounds/outbounds/routing сохраняются — каскад только добавляется.
     """
@@ -171,10 +212,10 @@ def cascade_config(
     if role == "entry" and entry_routes:
         cfg = base_config.copy()
 
-        # 1) outbounds: по одному на (exit, cascade_inbound), dedup по тегу.
+        # 1) outbounds: по одному на каждую комбинацию ноды, инбаунда и адреса.
         seen_outbounds = set()
         for route in entry_routes:
-            tag = cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"])
+            tag = _route_outbound_tag(route)
             if tag not in seen_outbounds:
                 cfg["outbounds"] = cfg["outbounds"] + [build_cascade_outbound(route)]
                 seen_outbounds.add(tag)
@@ -192,7 +233,7 @@ def cascade_config(
             # уникальные outbound-теги группы, сохраняя порядок.
             selector = []
             for route in group:
-                out_tag = cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"])
+                out_tag = _route_outbound_tag(route)
                 if out_tag not in selector:
                     selector.append(out_tag)
 

@@ -495,6 +495,7 @@ class CascadeRoute(Base):
     exit_node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     entry_inbound_tag = Column(String(256), ForeignKey("inbounds.tag", ondelete="CASCADE"), nullable=False)
     cascade_inbound_tag = Column(String(256), ForeignKey("inbounds.tag", ondelete="CASCADE"), nullable=False)
+    exit_address: Mapped[str | None] = mapped_column(String(254))
 
     exit_node = relationship("Node", foreign_keys=[exit_node_id])
 

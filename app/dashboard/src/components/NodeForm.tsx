@@ -434,79 +434,95 @@ export const NodeForm: NodeFormType = ({
             </Text>
             <VStack align="stretch" spacing={2}>
               {routeFields.map((rf, idx) => (
-                <HStack key={rf.id} spacing={2}>
-                  <Controller
-                    name={`cascade_routes.${idx}.entry_inbound_tag`}
-                    control={form.control}
-                    render={({ field }) => (
-                      <Select
-                        size="sm"
-                        placeholder={t("nodes.inbounds")}
-                        {...field}
-                      >
-                        {inboundTags.map((tag) => (
-                          <option key={tag} value={tag}>
-                            {tag}
-                          </option>
-                        ))}
-                      </Select>
-                    )}
-                  />
-                  <Controller
-                    name={`cascade_routes.${idx}.exit_node_id`}
-                    control={form.control}
-                    render={({ field }) => (
-                      <Select
-                        size="sm"
-                        placeholder={t("nodes.roleExit")}
-                        value={field.value ?? ""}
-                        onChange={(e) => field.onChange(Number(e.target.value))}
-                      >
-                        {exitNodes
-                          .filter((n) => !n.deletion_pending || n.id === field.value)
-                          .map((n) => (
-                            <option
-                              key={n.id}
-                              value={n.id as number}
-                              disabled={n.deletion_pending}
-                            >
-                              {n.name}
-                              {n.deletion_pending ? ` (${t("nodes.deleting")})` : ""}
-                            </option>
-                          ))}
-                      </Select>
-                    )}
-                  />
-                  <Controller
-                    name={`cascade_routes.${idx}.cascade_inbound_tag`}
-                    control={form.control}
-                    render={({ field }) => {
-                      const selectedExitId = form.watch(
-                        `cascade_routes.${idx}.exit_node_id`
-                      );
-                      const exitNode = exitNodes.find(
-                        (n) => n.id === Number(selectedExitId)
-                      );
-                      const exitInbounds = exitNode?.inbounds ?? inboundTags;
-                      return (
+                <VStack key={rf.id} align="stretch" spacing={2}>
+                  <HStack spacing={2}>
+                    <Controller
+                      name={`cascade_routes.${idx}.entry_inbound_tag`}
+                      control={form.control}
+                      render={({ field }) => (
                         <Select
                           size="sm"
-                          placeholder={t("nodes.cascadeInbound")}
+                          placeholder={t("nodes.inbounds")}
                           {...field}
                         >
-                          {exitInbounds.map((tag) => (
+                          {inboundTags.map((tag) => (
                             <option key={tag} value={tag}>
                               {tag}
                             </option>
                           ))}
                         </Select>
-                      );
-                    }}
+                      )}
+                    />
+                    <Controller
+                      name={`cascade_routes.${idx}.exit_node_id`}
+                      control={form.control}
+                      render={({ field }) => (
+                        <Select
+                          size="sm"
+                          placeholder={t("nodes.roleExit")}
+                          value={field.value ?? ""}
+                          onChange={(e) => field.onChange(Number(e.target.value))}
+                        >
+                          {exitNodes
+                            .filter((n) => !n.deletion_pending || n.id === field.value)
+                            .map((n) => (
+                              <option
+                                key={n.id}
+                                value={n.id as number}
+                                disabled={n.deletion_pending}
+                              >
+                                {n.name}
+                                {n.deletion_pending ? ` (${t("nodes.deleting")})` : ""}
+                              </option>
+                            ))}
+                        </Select>
+                      )}
+                    />
+                    <Controller
+                      name={`cascade_routes.${idx}.cascade_inbound_tag`}
+                      control={form.control}
+                      render={({ field }) => {
+                        const selectedExitId = form.watch(
+                          `cascade_routes.${idx}.exit_node_id`
+                        );
+                        const exitNode = exitNodes.find(
+                          (n) => n.id === Number(selectedExitId)
+                        );
+                        const exitInbounds = exitNode?.inbounds ?? inboundTags;
+                        return (
+                          <Select
+                            size="sm"
+                            placeholder={t("nodes.cascadeInbound")}
+                            {...field}
+                          >
+                            {exitInbounds.map((tag) => (
+                              <option key={tag} value={tag}>
+                                {tag}
+                              </option>
+                            ))}
+                          </Select>
+                        );
+                      }}
+                    />
+                    <Button size="sm" onClick={() => removeRoute(idx)}>
+                      ✕
+                    </Button>
+                  </HStack>
+                  <Controller
+                    name={`cascade_routes.${idx}.exit_address`}
+                    control={form.control}
+                    render={({ field, fieldState }) => (
+                      <CustomInput
+                        {...field}
+                        value={field.value ?? ""}
+                        size="sm"
+                        aria-label={t("nodes.cascadeExitAddress")}
+                        placeholder={t("nodes.cascadeExitAddressPlaceholder")}
+                        error={fieldState.error ? t("nodes.invalidCascadeExitAddress") : undefined}
+                      />
+                    )}
                   />
-                  <Button size="sm" onClick={() => removeRoute(idx)}>
-                    ✕
-                  </Button>
-                </HStack>
+                </VStack>
               ))}
               <Button
                 size="sm"
@@ -516,6 +532,7 @@ export const NodeForm: NodeFormType = ({
                     entry_inbound_tag: "",
                     exit_node_id: 0,
                     cascade_inbound_tag: "",
+                    exit_address: "",
                   })
                 }
               >
