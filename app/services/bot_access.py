@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from _thread import LockType
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from threading import BoundedSemaphore, Lock
@@ -11,6 +13,7 @@ from typing import Literal, cast
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -25,6 +28,15 @@ from config import XRAY_THREAD_POOL_SIZE
 _bearer = HTTPBearer(auto_error=False)
 _VISION_FLOW = "xtls-rprx-vision"
 _strict_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
+_delivery_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
+_delivery_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-access-delivery")
+_delivery_locks = [Lock() for _ in range(256)]
+
+
+class _CommitUncertain(HTTPException):
+    def __init__(self, user_id: int):
+        super().__init__(status_code=503, detail="Unable to confirm user access")
+        self.user_id = user_id
 
 
 async def mutation_session_factory():
@@ -60,29 +72,78 @@ async def authorize_mutation(
 
 
 async def run_mutation(bot_id: int, operation: str, *, session_factory=GetDB, username=None, payload=None):
-    """Await RPC on XRay's bounded executor; its worker owns the DB lifecycle.
+    """Commit on the bounded executor; a separate worker delivers to XRay.
 
     Admission fails fast instead of accumulating an unbounded queue of sessions.
     Cancellation of the HTTP waiter does not cancel a running DB transaction.
     """
 
     def execute():
-        with session_factory() as db:
-            bot = db.get(Bot, bot_id)
-            if bot is None:
-                raise _unauthorized()
-            if operation == "create":
-                if not xray.config.inbounds_by_protocol.get("vless"):
-                    raise HTTPException(status_code=400, detail="Protocol vless is disabled on your server")
+        if not _delivery_slots.acquire(blocking=False):
+            raise HTTPException(status_code=503, detail="User access synchronization is busy")
+        decision: Future[int | None] = Future()
+
+        def deliver_after_commit():
+            user_id = decision.result()
+            if user_id is not None:
+                project_user_access(bot_id, user_id, session_factory)
+
+        try:
+            future = _delivery_executor.submit(deliver_after_commit)
+        except Exception as exc:
+            _delivery_slots.release()
+            logger.error("[bot_access.delivery] admission_failed bot=%s error_type=%s", bot_id, type(exc).__name__)
+            raise HTTPException(status_code=503, detail="User access synchronization is busy") from None
+
+        def finished(done):
+            try:
+                done.result()
+            except Exception as exc:
+                user_id = decision.result() if decision.done() else None
+                logger.error(
+                    "[bot_access.delivery] failed bot=%s user=%s error_type=%s", bot_id, user_id, type(exc).__name__
+                )
+            finally:
+                _delivery_slots.release()
+
+        future.add_done_callback(finished)
+
+        try:
+            with session_factory() as db:
+                bot = db.get(Bot, bot_id)
+                if bot is None:
+                    raise _unauthorized()
                 try:
-                    user = create_user(db, bot, payload)
+                    if operation == "create":
+                        if not xray.config.inbounds_by_protocol.get("vless"):
+                            raise HTTPException(status_code=400, detail="Protocol vless is disabled on your server")
+                        user = create_user(db, bot, payload)
+                    else:
+                        user = get_owned_user(db, bot, username)
+                        user = update_user(db, user, payload) if operation == "update" else revoke_user_sub(db, user)
                 except IntegrityError:
                     db.rollback()
-                    raise HTTPException(status_code=409, detail="User already exists") from None
-            else:
-                user = get_owned_user(db, bot, username)
-                user = update_user(db, user, payload) if operation == "update" else revoke_user_sub(db, user)
-            return user_response(user)
+                    if operation == "create":
+                        raise HTTPException(status_code=409, detail="User already exists") from None
+                    raise
+                except HTTPException as exc:
+                    uncertain_id = getattr(exc, "user_id", None)
+                    if uncertain_id is not None:
+                        decision.set_result(uncertain_id)
+                    raise
+                decision.set_result(int(inspect(user).identity[0]))
+                owned = (
+                    db.query(User)
+                    .filter(User.id == inspect(user).identity[0], User.bot_id == bot_id)
+                    .populate_existing()
+                    .first()
+                )
+                if owned is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+                return user_response(owned)
+        finally:
+            if not decision.done():
+                decision.set_result(None)
 
     return await _run_strict_worker(execute)
 
@@ -309,7 +370,67 @@ def create_user(db: Session, bot: Bot, payload: BotAccessUserCreate) -> User:
             }
         )
         dbuser = crud.create_user(db, user, admin=None, commit=False)
-        return _project_and_commit(db, dbuser, previous=None)
+        _commit_user(db, dbuser)
+        return dbuser
+
+
+def _commit_user(db: Session, user: User) -> None:
+    bot_id, user_id = int(user.bot_id), int(user.id)
+    try:
+        db.commit()
+    except IntegrityError:
+        raise
+    except Exception as exc:
+        logger.error(
+            "[bot_access.transaction] commit_uncertain bot=%s user=%s error_type=%s",
+            bot_id,
+            user_id,
+            type(exc).__name__,
+        )
+        raise _CommitUncertain(user_id) from None
+
+
+def project_user_access(bot_id: int, user_id: int, session_factory=GetDB) -> None:
+    """Apply the latest committed state without holding a DB session during RPC."""
+    with _delivery_locks[user_id % len(_delivery_locks)]:
+        previous = None
+        previous_state: tuple[object, ...] | None = None
+        state: tuple[object, ...]
+        # A continuously changing user must not occupy a delivery worker forever.
+        for _ in range(3):
+            with session_factory() as db:
+                user = db.query(User).filter(User.id == user_id, User.bot_id == bot_id).populate_existing().first()
+                if user is None:
+                    # Once delivery has started, repair any stale effect using
+                    # the current owner's state; before then preserve isolation.
+                    user = db.query(User).filter(User.id == user_id).populate_existing().first()
+                    if user is not None and previous is None:
+                        return
+                if user is None:
+                    if previous is None:
+                        return
+                    projection = xray.operations.StrictUserProjection.for_removed(bot_id, user_id, previous.email)
+                    blocked_node_ids = set()
+                    state = ("removed",)
+                else:
+                    blocked_node_ids = crud.get_blocked_bs_node_ids(db, user_id)
+                    state = (
+                        str(user.status),
+                        json.dumps(user.inbounds, sort_keys=True, default=str),
+                        json.dumps(
+                            [(proxy.type, proxy.settings) for proxy in user.proxies], sort_keys=True, default=str
+                        ),
+                        frozenset(blocked_node_ids),
+                    )
+                    if previous_state == state:
+                        return
+                    projection = xray.operations.StrictUserProjection(user, previous=None)
+            if previous_state == state:
+                return
+            projection.apply_available(blocked_node_ids=blocked_node_ids)
+            previous = projection.current
+            previous_state = state
+        logger.error("[bot_access.delivery] state_changed_repeatedly bot=%s user=%s", bot_id, user_id)
 
 
 def list_users(db: Session, bot: Bot) -> list[User]:
@@ -321,82 +442,19 @@ def update_user(db: Session, dbuser: User, payload: BotAccessUserModify) -> User
     bot_id, username = cast(int, dbuser.bot_id), cast(str, dbuser.username)
     with _user_mutation_guard(db, bot_id, username):
         dbuser = _lock_owned_user(db, bot_id, username)
-        previous = xray.operations.user_projection(dbuser)
         dbuser = crud.update_user(db, dbuser, modify, commit=False)
-        return _project_and_commit(db, dbuser, previous)
+        _commit_user(db, dbuser)
+        return dbuser
 
 
 def revoke_user_sub(db: Session, dbuser: User) -> User:
     bot_id, username = cast(int, dbuser.bot_id), cast(str, dbuser.username)
     with _user_mutation_guard(db, bot_id, username):
         dbuser = _lock_owned_user(db, bot_id, username)
-        previous = xray.operations.user_projection(dbuser)
         dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
         dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
-        return _project_and_commit(db, dbuser, previous)
-
-
-def _project_and_commit(db: Session, dbuser: User, previous) -> User:
-    try:
-        projection = xray.operations.StrictUserProjection(
-            dbuser, previous, configured_nodes=crud.get_nodes(db, enabled=True, include_pending=True)
-        )
-    except Exception as exc:
-        # No RPC has been attempted while assembling the projection, so there
-        # is nothing to compensate.  Roll back the local mutation instead.
-        logger.error(
-            "[bot_access.projection] prepare_failed bot=%s user=%s error_type=%s",
-            dbuser.bot_id,
-            dbuser.username,
-            type(exc).__name__,
-        )
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to synchronize user access",
-        ) from None
-    try:
-        projection.apply()
-    except Exception as exc:
-        if not projection.attempted:
-            logger.error(
-                "[bot_access.projection] failed bot=%s user=%s email=%s error_type=%s",
-                projection.bot_id,
-                projection.user_id,
-                projection.current.email,
-                type(exc).__name__,
-            )
-        try:
-            # Keep the mutation session's user-row lock until all best-effort
-            # compensation finishes; another worker must not project in between.
-            projection.compensate()
-        finally:
-            _cleanup_failed_mutation(db, cast(int, projection.bot_id), projection.current.email)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to synchronize user access",
-        ) from None
-    try:
-        db.commit()
-    except Exception as exc:
-        # The server may have committed and released its row lock before the
-        # acknowledgement was lost. Restoring our old projection could overwrite
-        # a later mutation already confirmed by another web worker.
-        logger.error(
-            "[bot_access.projection] commit_uncertain bot=%s user=%s email=%s error_type=%s",
-            projection.bot_id,
-            projection.user_id,
-            projection.current.email,
-            type(exc).__name__,
-        )
-        _cleanup_failed_mutation(db, cast(int, projection.bot_id), projection.current.email)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to confirm user access",
-        ) from None
-    # Expired attributes reload when the response is built after the guard exits.
-    # Reacquiring a pool connection here could block while holding the local lock.
-    return dbuser
+        _commit_user(db, dbuser)
+        return dbuser
 
 
 def user_response(dbuser: User) -> BotAccessUserResponse:
