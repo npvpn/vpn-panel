@@ -595,3 +595,64 @@ def test_physically_disjoint_or_filtered_inbound_is_allowed(lab):
         s.get(Node, 1).inbounds = []
         s.flush()
         validate_managed_bindings(s, candidate)
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+@pytest.mark.parametrize("is_sudo", [False, True])
+def test_bot_scoped_managed_settings_require_sudo(monkeypatch, method, is_sudo):
+    import importlib.util
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.models.admin import Admin, oauth2_scheme
+
+    spec = importlib.util.spec_from_file_location(
+        "managed_auth_routes", Path(__file__).parents[1] / "app/routers/managed.py"
+    )
+    managed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(managed)
+    app = FastAPI()
+    app.include_router(managed.router)
+    db = object()
+    app.dependency_overrides[managed.get_db] = lambda: db
+    app.dependency_overrides[oauth2_scheme] = lambda: "token"
+    monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=is_sudo))
+    state = {"key": "bot_settings:42", "version": "v1", "source": "telegram"}
+    read = Mock(return_value=state)
+    push = Mock(return_value=state)
+    update_hosts = Mock()
+    monkeypatch.setattr(managed.svc, "read_managed_bot_state", read)
+    monkeypatch.setattr(managed.svc, "apply_managed_bot_push", push)
+    monkeypatch.setattr(managed.xray, "hosts", SimpleNamespace(update=update_hosts), raising=False)
+    payload = {
+        "data": {"username": "external_bot", "external_bot": True},
+        "version": "v1",
+        "source": "telegram",
+        "access_token": "new-credential",
+        "rotation_id": "rotation-1",
+    }
+
+    with TestClient(app) as client:
+        response = client.request(
+            method, "/api/managed/bot_settings/bots/42", **({"json": payload} if method == "PUT" else {})
+        )
+
+    if not is_sudo:
+        assert response.status_code == 403
+        read.assert_not_called()
+        push.assert_not_called()
+        update_hosts.assert_not_called()
+    else:
+        assert response.status_code == 200
+        assert response.json() == {**state, "applied_at": None}
+        if method == "GET":
+            read.assert_called_once_with(db, "bot_settings", 42)
+            push.assert_not_called()
+            update_hosts.assert_not_called()
+        else:
+            push.assert_called_once_with(db, "bot_settings", 42, **payload)
+            read.assert_not_called()
+            update_hosts.assert_called_once_with()

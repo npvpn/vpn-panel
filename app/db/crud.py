@@ -12,7 +12,6 @@ from uuid import UUID
 from sqlalchemy import Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session, joinedload, selectinload
 from sqlalchemy.sql.functions import coalesce
@@ -98,26 +97,24 @@ _BOT_CREATION_LOCK = Lock()
 def _lock_bot_creation(db: Session):
     """Serialize the 0→1→2 transition that materializes host bindings."""
     if db.bind is not None and db.bind.dialect.name == "mysql":
-        # Advisory locks live on a MySQL connection, while Session.commit() may
-        # return the session connection to the pool. Keep a dedicated connection
-        # open so RELEASE_LOCK always addresses the one that acquired the lock.
-        bind = db.get_bind()
-        engine = bind if isinstance(bind, Engine) else bind.engine
-        connection = engine.connect()
-        try:
-            acquired = connection.execute(text("SELECT GET_LOCK('npvpn_bot_creation', 10)")).scalar()
-            if acquired != 1:
-                raise ValueError("Could not acquire bot creation lock")
-            try:
-                yield
-            finally:
-                connection.execute(text("SELECT RELEASE_LOCK('npvpn_bot_creation')"))
-        finally:
-            connection.close()
+        # A transaction-owned singleton row serializes even an empty bots table.
+        # It uses the request's existing connection; commit/rollback releases it.
+        # Both callers commit once, after host binding + identity + settings.
+        db.execute(
+            text(
+                "INSERT INTO global_settings (`key`, data, created_at, updated_at) "
+                "VALUES ('_bot_creation_lock', '{}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+                "ON DUPLICATE KEY UPDATE `key` = `key`"
+            )
+        )
+        db.query(GlobalSetting).filter(GlobalSetting.key == "_bot_creation_lock").with_for_update().one()
+        # Locking reads see the latest committed identities even if auth
+        # established an older REPEATABLE READ snapshot before this lock.
+        yield db.query(Bot).populate_existing().with_for_update().all()
         return
 
     with _BOT_CREATION_LOCK:
-        yield
+        yield db.query(Bot).populate_existing().all()
 
 
 def add_default_host(db: Session, inbound: ProxyInbound, *, commit: bool = True):
@@ -639,16 +636,17 @@ def count_bots(db: Session) -> int:
     return int(db.query(func.count(Bot.id)).scalar() or 0)
 
 
-def bind_all_hosts_to_only_bot(db: Session) -> None:
+def bind_all_hosts_to_only_bot(db: Session, *, existing_bots: list[Bot] | None = None) -> None:
     """Записать неявный доступ единственного бота, прежде чем появится второй.
 
     Пока бот один, предикат и так отдаёт ему все хосты. Без этих строк
     пустая привязка после появления второго бота станет «никому».
     rented_at не заполняется и уже стоящие отметки не сдвигаются.
     """
-    if count_bots(db) != 1:
+    bots = existing_bots if existing_bots is not None else db.query(Bot).all()
+    if len(bots) != 1:
         return
-    only = db.query(Bot).one()
+    only = bots[0]
     linked_ids: Query[Row[int]] = db.query(host_bot_association.c.host_id).filter(
         host_bot_association.c.bot_id == only.id
     )
@@ -693,12 +691,15 @@ def create_bot(
     normalized = _normalize_bot_username(username)
     if not normalized:
         raise ValueError("Bot username is required")
-    with _lock_bot_creation(db):
-        if get_bot(db, normalized):
+    with _lock_bot_creation(db) as existing_bots:
+        # Let the database apply the column collation here.  A Python string
+        # comparison would miss e.g. a case-insensitive unique index and turn
+        # its IntegrityError at flush into a 500.
+        if db.query(Bot).filter(Bot.username == normalized).with_for_update().first() is not None:
             raise ValueError(f'Bot "{normalized}" already exists')
 
-        is_first_bot = count_bots(db) == 0
-        bind_all_hosts_to_only_bot(db)
+        is_first_bot = not existing_bots
+        bind_all_hosts_to_only_bot(db, existing_bots=existing_bots)
         bot = Bot(
             username=normalized,
             title=title or None,
@@ -959,7 +960,7 @@ def _registration_created_at(value: datetime) -> datetime:
     return value
 
 
-def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
+def create_user(db: Session, user: UserCreate, admin: Admin = None, *, commit: bool = True) -> User:
     """
     Creates a new user with provided details.
 
@@ -974,7 +975,9 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     excluded_inbounds_tags = user.excluded_inbounds
     proxies = []
     for proxy_type, settings in user.proxies.items():
-        excluded_inbounds = [get_or_create_inbound(db, tag) for tag in excluded_inbounds_tags[proxy_type]]
+        excluded_inbounds = [
+            get_or_create_inbound(db, tag, commit=commit) for tag in excluded_inbounds_tags[proxy_type]
+        ]
         proxies.append(
             Proxy(type=proxy_type.value, settings=settings.dict(no_obj=True), excluded_inbounds=excluded_inbounds)
         )
@@ -1013,7 +1016,10 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     # Ensure stable subscription token exists from day one
     dbuser.subscription_token = create_subscription_token(user.username)
     db.add(dbuser)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1048,7 +1054,7 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
-def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
+def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool = True) -> User:
     """
     Updates a user with new details.
 
@@ -1082,7 +1088,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                 Proxy.user == dbuser, Proxy.type == proxy_type
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
-                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag) for tag in tags]
+                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=commit) for tag in tags]
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1100,7 +1106,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                     ):
                         reminder = get_notification_reminder(db, dbuser.id, ReminderType.data_usage, threshold=percent)
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=commit)
 
             else:
                 dbuser.status = UserStatus.limited
@@ -1119,7 +1125,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                             db, dbuser.id, ReminderType.expiration_date, threshold=days_left
                         )
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=commit)
             else:
                 dbuser.status = UserStatus.expired
 
@@ -1164,7 +1170,10 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
 
     dbuser.edit_at = datetime.utcnow()
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1474,7 +1483,7 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     return dbuser
 
 
-def revoke_user_sub(db: Session, dbuser: User) -> User:
+def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Revokes the subscription of a user and updates proxies settings.
 
@@ -1504,9 +1513,12 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
     modify = UserModify.model_validate(
         {"proxies": {proxy_type: settings.dict(no_obj=True) for proxy_type, settings in user.proxies.items()}}
     )
-    dbuser = update_user(db, dbuser, modify)
+    dbuser = update_user(db, dbuser, modify, commit=commit)
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
 
@@ -1534,14 +1546,17 @@ def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:
     return dbuser
 
 
-def ensure_subscription_token(db: Session, dbuser: User) -> User:
+def ensure_subscription_token(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Ensures the user has a persistent subscription token stored.
     If missing, generates one and persists it.
     """
     if dbuser.subscription_token is None:
         dbuser.subscription_token = create_subscription_token(dbuser.username)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(dbuser)
     return dbuser
 
@@ -3117,7 +3132,7 @@ def delete_notification_reminder_by_type(
     db.commit()
 
 
-def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) -> None:
+def delete_notification_reminder(db: Session, dbreminder: NotificationReminder, *, commit: bool = True) -> None:
     """
     Deletes a specific notification reminder.
 
@@ -3126,7 +3141,10 @@ def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) 
         dbreminder (NotificationReminder): The NotificationReminder object to delete.
     """
     db.delete(dbreminder)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return
 
 
