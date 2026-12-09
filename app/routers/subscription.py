@@ -251,6 +251,8 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
     клиентского конфига (app.services.xray_templates, NPVPN-2024) через процессный
     кэш; привязка документа к серверу лежит прямо на хосте (host["client_config_id"]).
     """
+    if ctx.is_revoked and plan.config_format not in ("v2ray", "v2ray-json", "incy"):
+        return Response(status_code=403, headers=ctx.response_headers)
     if ctx.bot_settings.get("subscription_delivery_mode") == "per_tunnel":
         plan = SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
     monthly_limit = int(ctx.panel_settings.get("bs_monthly_limit") or 0)
@@ -307,10 +309,6 @@ def user_subscription(
         return render_not_found(request, db, token)
     crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
-    user: UserResponse = UserResponse.model_validate(dbuser)
-    bot_settings = resolve_bot_settings(dbuser)
-    panel_settings = get_panel_settings(db)
-
     is_limited = not is_revoked and not is_expired and crud.is_device_limit_reached(db, dbuser)
 
     accept_header = request.headers.get("Accept", "")
@@ -326,6 +324,9 @@ def user_subscription(
         return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
 
     # 2) Общий контекст рендера (лимиты устройств, БС-контекст, заголовки).
+    user: UserResponse = UserResponse.model_validate(dbuser)
+    bot_settings = resolve_bot_settings(dbuser)
+    panel_settings = get_panel_settings(db)
     ctx = build_render_context(
         request,
         db,

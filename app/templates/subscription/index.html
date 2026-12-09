@@ -1,6 +1,7 @@
 {# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked.html задают
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
+{% from "apple-install.html" import ios_install, mac_install %}
 {% macro copy_key_button(label='Копировать ключ') %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url)">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 3H4V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 7H20V19C20 20.1046 19.1046 21 18 21H10C8.89543 21 8 20.1046 8 19V7Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -55,11 +56,17 @@
       }).then(res => {
         let supportAccount = res.headers.get("X-Custom-SUPPORT_ACCOUNT");
       });
+      {# NPVPN-2499: на отозванном адресе текущий ключ не показываем — ни в HTML, ни в скрипте. #}
+      {% if page_state == "revoked" %}
+      const sub = "";
+      let fullUrl = "";
+      {% else %}
       const sub = "{{ user.subscription_url }}";
       let fullUrl = `{{ user.subscription_url }}`;
       if (sub && sub.startsWith('/')) {
         fullUrl = `${window.location.origin}${sub}`;
       }
+      {% endif %}
       const userData = {
         username: "{{ user.username }}",
         subscription_url: fullUrl,
@@ -89,8 +96,7 @@
           pageState: '{{ page_state }}',
           // вкладка по макету: истекла/устарел — «Тариф», лимит — «Устройства»
           currentPage: '{{ "tariff" if page_state in ("expired", "revoked") else ("devices" if page_state == "limited" else "settings") }}',
-          // clientApps: {{ client_apps | tojson }},
-          clientApps: JSON.parse('{{ client_apps | tojson | safe }}'),
+          clientApps: {{ client_apps | tojson }},
 
           devices: initialDevices,
           deviceLimit: Number("{{ user.device_limit or 0 }}"),
@@ -105,6 +111,10 @@
           toastReturnFocus: null,
 
           selectedClient: null,
+          iosRegionOpen: false,
+          macMenu: null,
+          incyMacDownloads: null,
+          incyManifestRequest: null,
 
           selectClient(app) {
               this.selectedClient = app.id;
@@ -230,6 +240,9 @@
               ));
 
               this.$watch('currentPlatform', () => {
+                  this.iosRegionOpen = false;
+                  this.macMenu = null;
+                  if (this.currentPlatform === 'macos') this.loadIncyMacDownloads();
                   this.selectedClient = null;
                   this.$nextTick(() => {
                       const apps = this.availableApps;
@@ -323,8 +336,116 @@ get alternativeApps() {
           deeplink(app) {
             return `${app.scheme}://add/${this.user.subscription_url}`;
           },
-          regionLabel(region) {
-            return region === 'ru' ? 'Для России' : (region === 'global' ? 'Global' : 'Скачать');
+          downloadLabel(name, region) {
+            if (!region || region === 'default') return name;
+            const label = region === 'ru' ? 'Россия' : region === 'global' ? 'другие страны' : region;
+            return `${name} (${label})`;
+          },
+          appleApp(app) {
+            return [app.id, app.scheme].map(value => value?.toLowerCase())
+              .find(value => value === 'happ' || value === 'incy');
+          },
+          macArchitecture(url) {
+            const file = url.pathname.split('/').pop()?.toLowerCase() || '';
+            if (/[-_.](arm64|aarch64)(?=[-_.]|$)/.test(file)) return 'arm64';
+            if (/[-_.](intel|x64|x86_64|amd64)(?=[-_.]|$)/.test(file)) return 'intel';
+          },
+          macOptions(app) {
+            const kind = this.appleApp(app);
+            const direct = [];
+            const store = [];
+            const seen = new Set();
+            const architectures = new Set();
+            const incyReleases = 'https://github.com/INCY-DEV/incy-platforms/releases/download';
+            const appStore = {
+              happ: 'https://apps.apple.com/us/app/happ-proxy-utility/id6504287215',
+              incy: 'https://apps.apple.com/us/app/incy/id6756943388',
+            };
+            const officialSites = { happ: 'https://happ.info/', incy: 'https://incy.cc/' };
+            const officialSite = kind ? officialSites[kind] : undefined;
+            const officialHost = officialSite ? new URL(officialSite).hostname : undefined;
+            const officialHomePaths = kind === 'happ' ? ['', '/en', '/ru', '/zh', '/fa'] : [''];
+            const architectureLabels = { arm64: 'Apple Silicon', intel: 'Intel' };
+            const architectureDescriptions = { arm64: 'Mac с чипом Apple M-серии', intel: 'Mac с процессором Intel' };
+            for (const { url, region } of app.install || []) {
+              if (seen.has(url)) continue;
+              seen.add(url);
+              let parsed;
+              try { parsed = new URL(url); } catch { continue; }
+              if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+              if (parsed.hostname === 'apps.apple.com' || parsed.hostname === 'itunes.apple.com') {
+                store.push({ url, region });
+              } else {
+                if (parsed.hostname.replace(/^www\./, '') === officialHost && !parsed.port && !parsed.search &&
+                    officialHomePaths.includes(parsed.pathname.replace(/\/$/, ''))) continue;
+                const arch = kind === 'incy' ? this.macArchitecture(parsed) : undefined;
+                if (arch) architectures.add(arch);
+                direct.push({ url, arch });
+              }
+            }
+            if (kind && !store.some(link => link.region !== 'ru') && !seen.has(appStore[kind])) {
+              store.push({ url: appStore[kind], region: 'global' });
+            }
+            if (kind === 'happ' && !direct.length) {
+              direct.push({ url: 'https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg' });
+            }
+            if (kind === 'incy') {
+              const order = ['arm64', 'intel', undefined];
+              for (const arch of ['arm64', 'intel']) {
+                if (!architectures.has(arch)) {
+                  direct.push({ url: this.incyMacDownloads?.[arch] || `${incyReleases}/desktop-v3.9.5/incy-macos-${arch}.dmg`, arch });
+                }
+              }
+              direct.sort((a, b) => order.indexOf(a.arch) - order.indexOf(b.arch));
+            }
+            return {
+              app, kind, officialSite,
+              needsManifest: kind === 'incy' && architectures.size < 2,
+              direct: direct.map(({ url, arch }) => ({
+                url, label: architectureLabels[arch], description: architectureDescriptions[arch],
+              })),
+              store: store.map(({ url, region }) => ({ url, label: this.downloadLabel('App Store', region) })),
+            };
+          },
+          get macPrimaryOptions() {
+            return this.primaryApps.map(app => this.macOptions(app));
+          },
+          get macAlternativeOptions() {
+            return this.alternativeApps.map(app => this.macOptions(app));
+          },
+          loadIncyMacDownloads() {
+            if (this.incyManifestRequest || this.incyMacDownloads ||
+                !this.availableApps.some(app => this.macOptions(app).needsManifest)) return;
+            this.incyManifestRequest = (async () => {
+              try {
+                const response = await fetch('https://raw.githubusercontent.com/INCY-DEV/incy-platforms/main/RELEASE.json', {
+                  credentials: 'omit', referrerPolicy: 'no-referrer',
+                });
+                if (!response.ok) return;
+                const macos = (await response.json())?.desktop?.macos;
+                const downloads = {};
+                for (const arch of ['arm64', 'intel']) {
+                  const url = macos?.[arch];
+                  const prefix = 'https://github.com/INCY-DEV/incy-platforms/releases/download/';
+                  if (typeof url === 'string' && url.startsWith(prefix) &&
+                      /^desktop-v[\w.-]+\/incy-macos-(arm64|intel)\.dmg$/.test(url.slice(prefix.length)) &&
+                      this.macArchitecture(new URL(url)) === arch) {
+                    downloads[arch] = url;
+                  }
+                }
+                this.incyMacDownloads = downloads;
+              } catch {
+                // Пока манифест недоступен, работают запасные ссылки.
+              } finally {
+                this.incyManifestRequest = null;
+              }
+            })();
+          },
+          macMenuOpen(app, type) {
+            return this.macMenu?.appId === app.id && this.macMenu?.type === type;
+          },
+          toggleMacMenu(app, type) {
+            this.macMenu = this.macMenuOpen(app, type) ? null : { appId: app.id, type };
           },
           get statusText() {
             const statuses = {
@@ -700,31 +821,14 @@ get alternativeApps() {
                 <section class="setup-card">
                   <h3 class="setup-card__title">Скачайте приложение</h3>
 
-                  {# NPVPN-2362: приложения недоступны в российском App Store — до кнопок скачивания
-                     ведём на инструкцию Happ по смене региона Apple ID (скриншоты, видео, обновляют сами).
-                     Тот же текст, что в вебе (src/constants/instructionsInfo.ts). #}
-                  <template x-if="currentPlatform === 'ios' || currentPlatform === 'macos'">
-                    <div class="setup-notice">
-                      <svg class="setup-notice__icon" width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="var(--yellow)"/><path d="M16 14.5V22.5" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/><circle cx="16" cy="10" r="1.6" fill="#FFFFFF"/></svg>
-                      <div class="setup-notice__body">
-                        <p class="setup-notice__text">
-                          <strong class="setup-notice__title">Приложения недоступны в&nbsp;российском App&nbsp;Store</strong>
-                          Смените регион Apple&nbsp;ID на&nbsp;Казахстан или Беларусь, и&nbsp;они появятся.
-                        </p>
-                        <a
-                          class="setup-notice__link"
-                          href="https://happ.info/ru/apple-region/"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          <span>Инструкция по смене региона</span>
-                          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M15 10.8333V15.8333C15 16.7538 14.2538 17.5 13.3333 17.5H4.16667C3.24619 17.5 2.5 16.7538 2.5 15.8333V6.66667C2.5 5.74619 3.24619 5 4.16667 5H9.16667" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 2.5H17.5V7.5" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.33325 11.6667L17.4999 2.5" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                        </a>
-                      </div>
-                    </div>
+                  <template x-if="currentPlatform === 'ios'">
+                    {{ ios_install() }}
+                  </template>
+                  <template x-if="currentPlatform === 'macos'">
+                    {{ mac_install() }}
                   </template>
 
-                  <div class="app-chips" x-show="primaryApps.length">
+                  <div class="app-chips" x-show="primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'">
                     <template x-for="app in primaryApps" :key="app.id">
                       <a
                         :href="app.install?.[0]?.url"
@@ -757,7 +861,7 @@ get alternativeApps() {
                     </div>
                   </template>
 
-                  <template x-if="alternativeApps.length && currentPlatform !== 'androidtv'">
+                  <template x-if="alternativeApps.length && !['ios', 'macos', 'androidtv'].includes(currentPlatform)">
                     <div class="setup-card__group">
                       <p class="setup-card__label">Также подойдут</p>
                       <div class="app-chips">
