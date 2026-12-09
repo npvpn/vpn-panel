@@ -371,3 +371,39 @@ def test_node_connects_respect_parallelism_limit():
     assert not any(thread.is_alive() for thread in threads)
     assert peak_active == 2
     assert all(node.connect.call_count == 1 for node in nodes.values())
+
+
+@pytest.mark.parametrize("restart_fails", [False, True])
+@pytest.mark.parametrize("supports_restore", [False, True])
+def test_restart_after_transport_loss_applies_config_after_session_restore(restart_fails, supports_restore):
+    dbnode = MagicMock(id=149, name="node", status=NodeStatus.error, inbounds=[])
+    node = MagicMock()
+    node.connected = False
+    node._session_id = "existing-session"
+    if not supports_restore:
+        del node.try_restore
+    operation = node.restart if supports_restore else node.start
+    if restart_fails:
+        operation.side_effect = ConnectionError("restart failed")
+    config = object()
+    config_factory = MagicMock(return_value=config)
+    with (
+        patch.object(operations, "_acquire_connect_slot", return_value=1),
+        patch.object(operations, "_release_connect_slot"),
+        patch.object(operations, "GetDB"),
+        patch.object(operations, "crud") as crud,
+        patch.object(operations, "_change_node_status", return_value=True),
+        patch.object(operations, "xray") as xray_mod,
+        patch.object(operations, "node_config_json", return_value="new-config") as serialize,
+        patch.object(operations, "_cascade_kwargs", return_value={"role": "direct"}),
+        patch.object(operations, "_blocked_user_ids", return_value=set()),
+    ):
+        crud.get_node_by_id.return_value = dbnode
+        xray_mod.nodes = {149: node}
+        result = operations._restart_node_impl(149, config_factory=config_factory)
+
+    config_factory.assert_called_once_with()
+    assert serialize.call_args.args[0] is config
+    assert result is (not restart_fails)
+    operation.assert_called_once_with(config_json="new-config")
+    (node.start if supports_restore else node.restart).assert_not_called()

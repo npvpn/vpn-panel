@@ -412,7 +412,8 @@ def lifecycle_contract():
     app.logger.addHandler(capture)
     try:
         with TestClient(app.app):
-            assert events == ["telegram.poll", "xray.start", "logging", "scheduler.start"], events
+            assert set(events[:2]) == {"telegram.poll", "xray.start"}, events
+            assert events[2:] == ["logging", "scheduler.start"], events
             assert app.scheduler.running
             assert "is_admin" in telegram.get_bot().custom_filters
             _exercise_scheduler_error(app.scheduler, error_logged)

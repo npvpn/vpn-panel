@@ -31,6 +31,25 @@ def node_has_inbound(node_inbound_tags: Collection[str] | None, inbound_tag: str
     return not node_inbound_tags or inbound_tag in node_inbound_tags
 
 
+def node_uses_inbound(node, inbound_tag: str) -> bool:
+    """Входит ли тег в фактически запущенный конфиг ноды.
+
+    Cascade-преобразование может исключить разрешённый inbound, поэтому одного
+    списка назначений недостаточно для выбора узкого рестарта.
+    """
+    return inbound_tag not in getattr(node, "excluded_inbound_tags", ()) and node_has_inbound(
+        getattr(node, "inbound_tags", None), inbound_tag
+    )
+
+
+def node_has_local_connection(node) -> bool:
+    """Проверить известное локальное состояние транспорта без сетевого ping."""
+    if hasattr(node, "_session_id"):
+        return bool(node._session_id)
+    connection = getattr(node, "connection", None)
+    return connection is not None and not connection.closed
+
+
 def node_signature(
     node_inbound_tags: Iterable[str] | None,
     cascade_kwargs: dict,
