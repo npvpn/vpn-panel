@@ -75,7 +75,7 @@ def hosts(storage: dict):
                     and host.balancer_nodes_source == "selected"
                     and not resolve_host_addresses(host)
                 ):
-                    logger.warning("Host %s has no active entry addresses; omitted from subscriptions", host.id)
+                    logger.warning("Host %s has no active own entry addresses", host.id)
 
             storage[inbound_tag] = [
                 {

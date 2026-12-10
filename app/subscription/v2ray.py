@@ -13,7 +13,7 @@ from app.subscription.funcs import get_grpc_gun, get_grpc_multi
 from app.templates import render_template
 from app.utils.helpers import UUIDEncoder
 from app.xray.client_configs import select_config
-from app.xray.host_balancer import apply_host_balancer, proxy_outbound_tag
+from app.xray.host_balancer import apply_host_balancer, pin_host_routes, proxy_outbound_tag
 from app.xray.host_injection import InjectionError, strip_injection_directives, validate_composed_tag_graph
 from config import (
     EXTERNAL_CONFIG,
@@ -479,31 +479,72 @@ class V2rayJsonConfig(str):
         )
         return [outbound, dialer] if dialer else [outbound]
 
-    def add_probe_endpoint(self, remark, endpoint):
+    @staticmethod
+    def _composed_balancing(config, balancing):
+        if balancing is not None or not (config.get("routing") or {}).get("balancers"):
+            return balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
+        return None
+
+    def add_probe_endpoint(self, remark, tag, endpoint, client_config_id, participants, balancing, *, composed=False):
+        try:
+            config = self._assemble_config(remark, [], client_config_id)
+            template_outbounds = config["outbounds"]
+            tags = [outbound["tag"] for outbound in template_outbounds if outbound.get("tag")]
+            if not isinstance(config.get("inbounds", []), list) or not isinstance(config.get("routing", {}), dict):
+                raise InjectionError("invalid_probe_template")
+            for inbound in config.get("inbounds", []):
+                if inbound.get("protocol") in {"socks", "http"}:
+                    listen = inbound.get("listen")
+                    if listen in (None, "", "0.0.0.0"):
+                        inbound["listen"] = "127.0.0.1"
+                    elif listen == "::":
+                        inbound["listen"] = "::1"
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise InjectionError("invalid_probe_template") from exc
+        template_tags = set(tags)
+        if len(tags) != len(template_tags) or participants & template_tags:
+            raise InjectionError("outbound_tag_collision")
+
+        reserved_tags = participants | template_tags
+        helper_tag = "dialer"
+        while helper_tag in reserved_tags:
+            helper_tag = f"_{helper_tag}"
         # Keep optional transport fields stable across successive probe subscriptions.
         builder = copy.copy(self)
         builder._choose = min
-        outbounds = builder.build_endpoint_outbounds(endpoint, "proxy", helper_tag="dialer")
+        outbounds = builder.build_endpoint_outbounds(endpoint, tag, helper_tag=helper_tag)
+        config["outbounds"] = outbounds + template_outbounds
         # Mobile VPN clients need a local listener to pass application traffic to Xray.
-        inbounds = [
-            {
-                "tag": "socks",
-                "port": 10808,
-                "listen": "127.0.0.1",
-                "protocol": "socks",
-                "settings": {"udp": True, "auth": "noauth", "userLevel": 8},
-                "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
-            },
-            {
-                "tag": "http",
-                "port": 10809,
-                "listen": "127.0.0.1",
-                "protocol": "http",
-                "settings": {"userLevel": 8, "allowTransparent": False},
-                "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
-            },
-        ]
-        self.config.append({"remarks": remark, "inbounds": inbounds, "outbounds": outbounds})
+        if not config.get("inbounds"):
+            config["inbounds"] = [
+                {
+                    "tag": "socks",
+                    "port": 10808,
+                    "listen": "127.0.0.1",
+                    "protocol": "socks",
+                    "settings": {"udp": True, "auth": "noauth", "userLevel": 8},
+                    "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+                },
+                {
+                    "tag": "http",
+                    "port": 10809,
+                    "listen": "127.0.0.1",
+                    "protocol": "http",
+                    "settings": {"userLevel": 8, "allowTransparent": False},
+                    "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+                },
+            ]
+        try:
+            if composed:
+                balancing = self._composed_balancing(config, balancing)
+            if balancing is not None:
+                config = apply_host_balancer(config, balancing, participants=sorted(participants))
+            pin_host_routes(config, participants, tag, template_outbounds)
+            validate_composed_tag_graph(config)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise InjectionError("invalid_probe_template") from exc
+        self.config.append(config)
+        return config
 
     def add_composed(self, remark, endpoints, client_config_id=None, balancing=None):
         outbounds = []
@@ -514,12 +555,11 @@ class V2rayJsonConfig(str):
         tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")
-        managed = balancing is not None or not (config.get("routing") or {}).get("balancers")
-        if managed:
+        balancing = self._composed_balancing(config, balancing)
+        if balancing is not None:
             others = set(tags) - set(participants)
             if any(other.startswith(tag) for tag in participants for other in others):
                 raise InjectionError("outbound_prefix_collision")
-            balancing = balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
             config = apply_host_balancer(config, balancing, participants=participants)
         validate_composed_tag_graph(config)
         self.config.append(config)

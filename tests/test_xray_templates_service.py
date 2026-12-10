@@ -255,7 +255,7 @@ def test_configs_map_skips_blank_bodies(db):
     assert _template_id(db, DEFAULT_CONFIG_SLUG) not in bodies["configs"]
 
 
-def _bind_host(db, template_id: int) -> ProxyHost:
+def _bind_host(db, template_id: int | None) -> ProxyHost:
     db.add(ProxyInbound(tag="VLESS_TCP_REALITY"))
     db.commit()
     host = ProxyHost(
@@ -268,6 +268,60 @@ def _bind_host(db, template_id: int) -> ProxyHost:
     db.commit()
     db.refresh(host)
     return host
+
+
+@pytest.mark.parametrize(
+    "operation,uses_default", [("save", False), ("revert", False), ("archive", False), ("save", True), ("revert", True)]
+)
+def test_template_change_preserves_inject_only_location(db, operation, uses_default):
+    tid = _template_id(db, DEFAULT_CONFIG_SLUG if uses_default else BS_CONFIG_SLUG)
+    body = {
+        "npvpn": {
+            "injectHosts": [
+                {"selector": {"type": "ids", "values": [100]}, "tagPrefix": "edge", "selectFrom": "HIDDEN"}
+            ],
+        },
+    }
+    version = svc.save_version(db, tid, json.dumps(body), None, _Admin())["version"]
+    host = _bind_host(db, None if uses_default else tid)
+    host.balancer_nodes_source = "selected"
+    host.address = ""
+    db.commit()
+
+    with pytest.raises(svc.XrayTemplateError, match=host.remark):
+        if operation == "save":
+            svc.save_version(db, tid, "{}", None, _Admin())
+        elif operation == "revert":
+            svc.revert(db, tid, version - 1, _Admin())
+        else:
+            svc.archive_config(db, tid, _Admin())
+
+    assert svc.list_versions(db, tid, limit=1, offset=0)[0]["version"] == version
+    assert svc.get_active_bodies(db)["configs"][tid] == json.dumps(body)
+
+
+def test_restore_cannot_replace_inherited_inject_with_non_inject_template(db):
+    template_id = _template_id(db, BS_CONFIG_SLUG)
+    svc.save_version(db, template_id, "{}", None, _Admin())
+    svc.archive_config(db, template_id, _Admin())
+    default_id = _template_id(db, DEFAULT_CONFIG_SLUG)
+    directive = {
+        "injectHosts": [{"selector": {"type": "ids", "values": [100]}, "tagPrefix": "edge", "selectFrom": "HIDDEN"}],
+    }
+    svc.save_version(db, default_id, json.dumps({"npvpn": directive}), None, _Admin())
+    host = _bind_host(db, template_id)
+    host.balancer_nodes_source = "selected"
+    host.address = ""
+    db.commit()
+
+    with pytest.raises(svc.XrayTemplateError, match=host.remark):
+        svc.restore_config(db, template_id)
+    assert template_id not in svc.get_active_bodies(db)["configs"]
+
+    host.host_injection = directive
+    db.commit()
+    svc.restore_config(db, template_id)
+    assert svc.get_active_bodies(db)["configs"][template_id] == "{}"
 
 
 def test_archive_keeps_host_binding_versions_and_lists_hosts(db):

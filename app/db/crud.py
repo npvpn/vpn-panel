@@ -305,6 +305,14 @@ def _prepare_host_injection(
     return result
 
 
+def _uses_only_injected_hosts(db: Session, config_id: int | None, override: dict | None) -> bool:
+    from app.services.xray_templates import build_template_lookup, get_active_bodies_for_edit
+    from app.xray.host_injection import uses_only_injected_hosts
+
+    lookup = build_template_lookup(get_active_bodies_for_edit(db))
+    return uses_only_injected_hosts(override, lookup(config_id))
+
+
 def _prepare_host_balancing(
     db: Session, host: ProxyHostModify, target: ProxyHost | None = None, *, source_ids: set[int] | None = None
 ) -> dict:
@@ -323,9 +331,24 @@ def _prepare_host_balancing(
     old_ids = (
         set(target.balancer_node_ids) if target is not None and target.balancer_nodes_source == "selected" else set()
     )
+    composition = _prepare_host_injection(db, host, target, source_ids=source_ids)
     if source == "selected":
-        if not nodes and (target is None or target.balancer_nodes_source != "selected" or target.balancer_node_ids):
-            raise ValueError("balancer_node_ids: select at least one entry node")
+        if not nodes:
+            requires_entry = target is None or target.balancer_nodes_source != "selected" or bool(old_ids)
+            if (
+                target is not None
+                and not requires_entry
+                and (
+                    target.client_config_id != host.client_config_id
+                    or target.host_injection != composition["host_injection"]
+                )
+            ):
+                previous_config_id = cast(int | None, target.client_config_id)
+                requires_entry = _uses_only_injected_hosts(db, previous_config_id, target.host_injection)
+            if requires_entry and not _uses_only_injected_hosts(
+                db, host.client_config_id, composition["host_injection"]
+            ):
+                raise ValueError("balancer_node_ids: select at least one entry node")
         if any(node.status == NodeStatus.disabled and node.id not in old_ids for node in nodes):
             raise ValueError("balancer_node_ids: disabled entry nodes cannot be added")
     balancing = host.balancing.model_dump(mode="json") if host.balancing is not None else None
@@ -335,7 +358,7 @@ def _prepare_host_balancing(
         "balancing": balancing,
         "balancer_nodes_source": source,
         "balancer_nodes": nodes,
-        **_prepare_host_injection(db, host, target, source_ids=source_ids),
+        **composition,
     }
 
 

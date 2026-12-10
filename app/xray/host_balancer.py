@@ -62,6 +62,50 @@ def _catch_all(rule: dict) -> bool:
     )
 
 
+def pin_host_routes(config: dict, participants: set[str], selected_tag: str, template_outbounds: list[dict]) -> None:
+    """Resolve routes to the location's VPN participants to the one probe outbound."""
+    routing = config.get("routing") or {}
+    balancers = routing.get("balancers", [])
+
+    def selects_participant(prefix: str) -> bool:
+        return any(tag.startswith(prefix) for tag in participants)
+
+    pinned_balancers = {
+        balancer["tag"] for balancer in balancers if any(map(selects_participant, balancer.get("selector", [])))
+    }
+    if pinned_balancers:
+        remaining = [balancer for balancer in balancers if balancer["tag"] not in pinned_balancers]
+        if remaining:
+            routing["balancers"] = remaining
+        else:
+            routing.pop("balancers")
+    for balancer in routing.get("balancers", []):
+        if balancer.get("fallbackTag") in participants:
+            balancer["fallbackTag"] = selected_tag
+    for rule in routing.get("rules", []):
+        if rule.get("balancerTag") in pinned_balancers:
+            rule.pop("balancerTag")
+            rule["outboundTag"] = selected_tag
+        elif rule.get("outboundTag") in participants:
+            rule["outboundTag"] = selected_tag
+
+    for observer_key in ("observatory", "burstObservatory"):
+        observer = config.get(observer_key)
+        if observer and "subjectSelector" in observer:
+            observer["subjectSelector"] = list(
+                dict.fromkeys(
+                    selected_tag if selects_participant(prefix) else prefix for prefix in observer["subjectSelector"]
+                )
+            )
+    for outbound in template_outbounds:
+        proxy_settings = outbound.get("proxySettings") or {}
+        if proxy_settings.get("tag") in participants:
+            proxy_settings["tag"] = selected_tag
+        sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
+        if sockopt.get("dialerProxy") in participants:
+            sockopt["dialerProxy"] = selected_tag
+
+
 def apply_host_balancer(config: dict, balancing: dict | None = None, *, participants: list[str] | None = None) -> dict:
     """Шаблон владеет балансировкой до явного выбора стратегии хоста.
 
