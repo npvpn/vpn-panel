@@ -35,3 +35,14 @@ def test_counts_active_devices_and_users_over_limit():
         )
         db.flush()
         assert collect_counts(db) == {str(bot.id): (2, 1), str(other.id): (1, 0)}
+
+
+def test_collector_exposes_snapshot_and_last_success(monkeypatch):
+    from app.utils import device_metrics
+
+    monkeypatch.setattr(device_metrics, "_snapshot", {"1": (2, 1)})
+    monkeypatch.setattr(device_metrics, "_last_success", 123.0)
+    families = {metric.name: metric for metric in device_metrics.DeviceMetricsCollector().collect()}
+    assert families["marzban_devices_active"].samples[0].value == 2
+    assert families["marzban_users_device_limit_exceeded"].samples[0].value == 1
+    assert families["marzban_device_metrics_last_success_timestamp_seconds"].samples[0].value == 123
