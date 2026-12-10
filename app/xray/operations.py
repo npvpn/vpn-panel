@@ -57,15 +57,19 @@ def _remember_applied_inbounds(node, config_json: str) -> None:
     """Record tags of the exact config successfully applied to this process."""
     try:
         parsed = json.loads(config_json)
-    except (TypeError, ValueError):
+        inbounds = parsed.get("inbounds", [])
+        if not isinstance(inbounds, list) or not all(isinstance(inbound, dict) for inbound in inbounds):
+            raise ValueError("unexpected inbounds")
+        tags = {
+            inbound["tag"]
+            for inbound in inbounds
+            if inbound.get("protocol") in {"vless", "vmess", "trojan", "shadowsocks"} and inbound.get("tag")
+        }
+    except (AttributeError, TypeError, ValueError):
         node._bot_access_runtime_tags = None
         logger.error("[bot_access.delivery] applied config has unknown inbounds")
         return
-    node._bot_access_runtime_tags = {
-        inbound["tag"]
-        for inbound in parsed.get("inbounds", [])
-        if inbound.get("protocol") in {"vless", "vmess", "trojan", "shadowsocks"} and inbound.get("tag")
-    }
+    node._bot_access_runtime_tags = tags
 
 
 def _restart_with_known_inbounds(node, config_json: str) -> None:
