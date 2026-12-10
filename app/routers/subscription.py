@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Request, Response
@@ -106,7 +106,15 @@ def resolve_subscription_context(token: str, db: Session):
     # If token created before user record (e.g., renamed/recreated), treat as invalid
     if dbuser.created_at and sub.get("created_at") and dbuser.created_at > sub["created_at"]:
         return None, False, None
-    revoked = bool(dbuser.sub_revoked_at and sub.get("created_at") and dbuser.sub_revoked_at > sub["created_at"])
+    revoked = False
+    if dbuser.sub_revoked_at and sub.get("created_at"):
+        revoked_at = dbuser.sub_revoked_at
+        issued_at = sub["created_at"]
+        # Current tokens round their issue time up. In the ambiguous second,
+        # timestamps cannot distinguish a pre-revoke token from the new one.
+        # DATETIME in MySQL may also discard revoke microseconds.
+        rounded_revoke = revoked_at.replace(microsecond=0) + timedelta(seconds=1)
+        revoked = bool(revoked_at > issued_at or (issued_at <= rounded_revoke and dbuser.subscription_token != token))
     return dbuser, revoked, sub.get("created_at")
 
 
