@@ -181,15 +181,24 @@ class StrictUserProjection:
                     )
                     raise
 
-    def apply_available(self, *, blocked_node_ids: set[int] | None = None):
+    def apply_available(self, *, blocked_node_ids: set[int] | None = None, targets_only=None, pending_targets=None):
         """Apply the current snapshot to ready endpoints independently."""
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
         ready = {id(node) for node in _get_ready_nodes()}
         targets = [("master", None)] + [
             (node_id, node) for node_id, node in list(xray.nodes.items()) if id(node) in ready
         ]
+        failures = set()
+        retained = set(targets_only or ()) | set(pending_targets or ())
+        if retained:
+            for node_id, tag in retained:
+                node = xray.nodes.get(node_id)
+                if node is not None and id(node) not in ready and _node_has_inbound(node, tag):
+                    failures.add((node_id, tag))
         for node_id, node in targets:
             for tag in sorted(tags):
+                if targets_only is not None and (node_id, tag) not in targets_only:
+                    continue
                 if node is None:
                     if not node_has_inbound(xray.master_inbound_tags, tag):
                         continue
@@ -200,6 +209,7 @@ class StrictUserProjection:
                     account = None if node_id in (blocked_node_ids or ()) else self.current.accounts.get(tag)
                     _project_inbound_strict(api, tag, self.current.email, account)
                 except Exception as exc:
+                    failures.add((node_id, tag))
                     logger.error(
                         "[bot_access.projection] failed bot=%s user=%s node=%s inbound=%s error_type=%s",
                         self.bot_id,
@@ -208,6 +218,7 @@ class StrictUserProjection:
                         tag,
                         type(exc).__name__,
                     )
+        return failures
 
     def compensate(self):
         for node_id, node, tag in reversed(self.attempted):

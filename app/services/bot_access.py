@@ -21,6 +21,7 @@ from app import logger, xray
 from app.db import GetDB, crud, get_db
 from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
+from app.services.bot_access_recovery import RecoveryQueue
 from app.utils.concurrency import get_xray_executor
 from app.xray.host_addresses import host_allowed_for_bot
 from config import XRAY_THREAD_POOL_SIZE
@@ -31,12 +32,23 @@ _strict_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-access-delivery")
 _delivery_locks = [Lock() for _ in range(256)]
+_recovery_slots = BoundedSemaphore(4096)
+_recovery_queue = RecoveryQueue(_recovery_slots.release)
 
 
 class _CommitUncertain(HTTPException):
     def __init__(self, user_id: int):
         super().__init__(status_code=503, detail="Unable to confirm user access")
         self.user_id = user_id
+
+
+class _DeliveryStateUnstable(RuntimeError):
+    pass
+
+
+class _RetryProjectionError(RuntimeError):
+    def __init__(self, targets):
+        self.targets = set(targets)
 
 
 async def mutation_session_factory():
@@ -81,28 +93,84 @@ async def run_mutation(bot_id: int, operation: str, *, session_factory=GetDB, us
     def execute():
         if not _delivery_slots.acquire(blocking=False):
             raise HTTPException(status_code=503, detail="User access synchronization is busy")
+        if not _recovery_slots.acquire(blocking=False):
+            _delivery_slots.release()
+            raise HTTPException(status_code=503, detail="User access recovery is busy")
+        try:
+            _recovery_queue.ensure_started()
+        except Exception as exc:
+            _recovery_slots.release()
+            _delivery_slots.release()
+            logger.error("[bot_access.recovery] admission_failed error_type=%s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="User access recovery is busy") from None
         decision: Future[int | None] = Future()
+        delivery_username = username if username is not None else getattr(payload, "username", None)
+        delivery_started = [False]
+        observed_failures = set()
 
         def deliver_after_commit():
             user_id = decision.result()
             if user_id is not None:
-                project_user_access(bot_id, user_id, session_factory)
+                if operation == "revoke":
+                    email = f"{user_id}.{delivery_username}" if delivery_username is not None else None
+                    return project_user_access(
+                        bot_id, user_id, session_factory, True, None, email, None, delivery_started, observed_failures
+                    )
+                return project_user_access(
+                    bot_id, user_id, session_factory, False, None, None, None, delivery_started, observed_failures
+                )
 
         try:
             future = _delivery_executor.submit(deliver_after_commit)
         except Exception as exc:
             _delivery_slots.release()
+            _recovery_slots.release()
             logger.error("[bot_access.delivery] admission_failed bot=%s error_type=%s", bot_id, type(exc).__name__)
             raise HTTPException(status_code=503, detail="User access synchronization is busy") from None
 
         def finished(done):
+            needs_retry = False
+            full = False
+            targets = None
             try:
-                done.result()
+                targets = done.result()
+                needs_retry = bool(targets)
             except Exception as exc:
                 user_id = decision.result() if decision.done() else None
                 logger.error(
                     "[bot_access.delivery] failed bot=%s user=%s error_type=%s", bot_id, user_id, type(exc).__name__
                 )
+                targets = set(observed_failures) or None
+                needs_retry = True
+                full = True
+            user_id = decision.result() if decision.done() else None
+            try:
+                if needs_retry and user_id is not None:
+                    email = f"{user_id}.{delivery_username}" if delivery_username is not None else None
+
+                    def reconcile(targets, full):
+                        observed_failures.update(targets)
+                        try:
+                            return project_user_access(
+                                bot_id,
+                                user_id,
+                                session_factory,
+                                operation == "revoke" or delivery_started[0],
+                                None if full else targets,
+                                email,
+                                targets if full else None,
+                                delivery_started,
+                                observed_failures,
+                            )
+                        except Exception as exc:
+                            raise _RetryProjectionError(observed_failures) from exc
+
+                    # A scoped retry may acquire panel reconciliation rights later;
+                    # keep it separate so a newer scoped job cannot replace it.
+                    scope = True if operation == "revoke" or delivery_started[0] else object()
+                    _recovery_queue.enqueue((bot_id, user_id, scope), reconcile, targets, full)
+                else:
+                    _recovery_slots.release()
             finally:
                 _delivery_slots.release()
 
@@ -120,6 +188,7 @@ async def run_mutation(bot_id: int, operation: str, *, session_factory=GetDB, us
                         user = create_user(db, bot, payload)
                     else:
                         user = get_owned_user(db, bot, username)
+                        delivery_username = str(user.username)
                         user = update_user(db, user, payload) if operation == "update" else revoke_user_sub(db, user)
                 except IntegrityError:
                     db.rollback()
@@ -390,11 +459,22 @@ def _commit_user(db: Session, user: User) -> None:
         raise _CommitUncertain(user_id) from None
 
 
-def project_user_access(bot_id: int, user_id: int, session_factory=GetDB) -> None:
+def project_user_access(
+    bot_id: int,
+    user_id: int,
+    session_factory=GetDB,
+    reconcile_owner=False,
+    targets_only=None,
+    email=None,
+    pending_targets=None,
+    delivery_started=None,
+    observed_failures=None,
+):
     """Apply the latest committed state without holding a DB session during RPC."""
     with _delivery_locks[user_id % len(_delivery_locks)]:
         previous = None
         previous_state: tuple[object, ...] | None = None
+        failed = None
         state: tuple[object, ...]
         # A continuously changing user must not occupy a delivery worker forever.
         for _ in range(3):
@@ -404,12 +484,14 @@ def project_user_access(bot_id: int, user_id: int, session_factory=GetDB) -> Non
                     # Once delivery has started, repair any stale effect using
                     # the current owner's state; before then preserve isolation.
                     user = db.query(User).filter(User.id == user_id).populate_existing().first()
-                    if user is not None and previous is None:
+                    if user is not None and previous is None and not reconcile_owner:
                         return
                 if user is None:
-                    if previous is None:
+                    if previous is None and email is None:
                         return
-                    projection = xray.operations.StrictUserProjection.for_removed(bot_id, user_id, previous.email)
+                    projection = xray.operations.StrictUserProjection.for_removed(
+                        bot_id, user_id, previous.email if previous is not None else email
+                    )
                     blocked_node_ids = set()
                     state = ("removed",)
                 else:
@@ -422,15 +504,30 @@ def project_user_access(bot_id: int, user_id: int, session_factory=GetDB) -> Non
                         ),
                         frozenset(blocked_node_ids),
                     )
-                    if previous_state == state:
-                        return
                     projection = xray.operations.StrictUserProjection(user, previous=None)
             if previous_state == state:
-                return
-            projection.apply_available(blocked_node_ids=blocked_node_ids)
+                return failed
+            if previous_state is not None:
+                targets_only = None
+                pending_targets = set(pending_targets or ()) | set(failed or ())
+            if delivery_started is not None:
+                delivery_started[0] = True
+            if targets_only is None:
+                if pending_targets:
+                    failed = projection.apply_available(
+                        blocked_node_ids=blocked_node_ids, pending_targets=pending_targets
+                    )
+                else:
+                    failed = projection.apply_available(blocked_node_ids=blocked_node_ids)
+            else:
+                failed = projection.apply_available(blocked_node_ids=blocked_node_ids, targets_only=targets_only)
+            if observed_failures is not None:
+                observed_failures.clear()
+                observed_failures.update(failed or ())
             previous = projection.current
             previous_state = state
         logger.error("[bot_access.delivery] state_changed_repeatedly bot=%s user=%s", bot_id, user_id)
+        raise _DeliveryStateUnstable("User changed repeatedly during delivery")
 
 
 def list_users(db: Session, bot: Bot) -> list[User]:

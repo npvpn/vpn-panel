@@ -10,7 +10,7 @@ import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from threading import Event, current_thread
+from threading import BoundedSemaphore, Event, current_thread
 from types import SimpleNamespace
 
 import httpx
@@ -124,6 +124,10 @@ def client(db, monkeypatch: pytest.MonkeyPatch):
             return future
 
     executor = ObservedExecutor()
+    recovery_slots = BoundedSemaphore(4096)
+    recovery_queue = bot_access.RecoveryQueue(recovery_slots.release, delay=1.0)
+    monkeypatch.setattr(bot_access, "_recovery_slots", recovery_slots)
+    monkeypatch.setattr(bot_access, "_recovery_queue", recovery_queue)
 
     class DeliveryAwareClient(TestClient):
         def request(self, *args, **kwargs):
@@ -138,6 +142,7 @@ def client(db, monkeypatch: pytest.MonkeyPatch):
         yield DeliveryAwareClient(app)
     finally:
         executor.shutdown(wait=True)
+        recovery_queue.close()
 
 
 def _auth(token: str = TOKEN_A) -> dict[str, str]:
@@ -706,7 +711,8 @@ def test_delivery_limits_repeated_changes_and_logs_error(client, db, monkeypatch
         db.commit()
 
     monkeypatch.setattr(operations.StrictUserProjection, "apply_available", apply)
-    bot_access.project_user_access(bot_id, user_id, lambda: nullcontext(db))
+    with pytest.raises(bot_access._DeliveryStateUnstable):
+        bot_access.project_user_access(bot_id, user_id, lambda: nullcontext(db))
     assert len(applied) == 3
     assert "state_changed_repeatedly" in caplog.text
 
@@ -1688,3 +1694,348 @@ def test_configured_relevant_node_without_runtime_transport_does_not_block_creat
     assert response.status_code == 200
     assert len(healthy.users) == 1
     assert db.query(User).filter(User.username == "own_user").first() is not None
+
+
+def test_failed_endpoint_is_reported_for_retry(client, db, monkeypatch):
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    failed = ProjectionClient("failed")
+    failed.fail_add = 1
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=failed, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    failures = operations.StrictUserProjection(user, previous=None).apply_available()
+    assert failures == {(7, "default-vless")}
+
+
+def test_delivery_reconciles_revoked_key_after_user_changes_owner(client, db, monkeypatch):
+    first = db.query(Bot).filter_by(username="bot_a").one()
+    second = db.query(Bot).filter_by(username="bot_b").one()
+    user = bot_access.create_user(db, first, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    first_id, user_id = first.id, user.id
+    old_key = user.proxies[0].settings["id"]
+    bot_access.revoke_user_sub(db, user)
+    user.bot_id = second.id
+    db.commit()
+    ready = ProjectionClient("ready")
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=ready, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    bot_access.project_user_access(first_id, user_id, lambda: nullcontext(db), reconcile_owner=True)
+    assert len(ready.users) == 1
+    assert str(next(iter(ready.users.values())).id) != old_key
+
+
+def test_failed_delivery_retries_only_failed_node_with_latest_state(client, db, monkeypatch):
+    import time
+
+    healthy = ProjectionClient("healthy")
+    failed = ProjectionClient("failed")
+    failed.fail_add = 1
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            7: SimpleNamespace(api=failed, _started=True, _session_id="ready", inbound_tags=[]),
+            8: SimpleNamespace(api=healthy, _started=True, _session_id="ready", inbound_tags=[]),
+        },
+    )
+    bot_id = db.query(Bot).filter_by(username="bot_a").one().id
+    sessions = sessionmaker(bind=db.get_bind())
+    asyncio.run(
+        bot_access.run_mutation(
+            bot_id,
+            "create",
+            session_factory=sessions,
+            payload=bot_access.BotAccessUserCreate.model_validate(_create_payload()),
+        )
+    )
+    deadline = time.monotonic() + 5
+    while not healthy.users and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(healthy.users) == 1
+    assert failed.users == {}
+    healthy_events = list(healthy.events)
+    deadline = time.monotonic() + 5
+    while not failed.users and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert failed.users == healthy.users
+    assert healthy.events == healthy_events
+
+
+def test_failed_delivery_rechecks_state_on_successful_nodes(client, db, monkeypatch):
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    bot_id, user_id = bot.id, user.id
+    attempts = []
+
+    def apply(projection, **kwargs):
+        attempts.append((bool(projection.current.accounts), kwargs.get("targets_only")))
+        if len(attempts) == 1:
+            db.get(User, user_id).status = UserStatus.disabled
+            db.commit()
+            return {(7, "default-vless")}
+        return set()
+
+    monkeypatch.setattr(operations.StrictUserProjection, "apply_available", apply)
+    bot_access.project_user_access(bot_id, user_id, lambda: nullcontext(db))
+    assert attempts == [(True, None), (False, None)]
+
+
+def test_retry_removes_deleted_user_by_original_email(client, db, monkeypatch):
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    bot_id, user_id = bot.id, user.id
+    email = f"{user.id}.{user.username}"
+    ready = ProjectionClient("ready")
+    account = operations.user_projection(user).accounts["default-vless"]
+    ready.users[("default-vless", email)] = account
+    db.delete(user)
+    db.commit()
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=ready, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    bot_access.project_user_access(bot_id, user_id, lambda: nullcontext(db), True, {(7, "default-vless")}, email)
+    assert ready.users == {}
+
+
+def test_revoke_reconciles_after_transfer_between_commit_and_delivery(client, monkeypatch, tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'revoke-transfer.sqlite3'}", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        first, second = Bot(username="first"), Bot(username="second")
+        session.add_all([first, second])
+        session.commit()
+        user = bot_access.create_user(session, first, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+        first_id, second_id, user_id = first.id, second.id, user.id
+        old_account = operations.user_projection(user).accounts["default-vless"]
+    ready = ProjectionClient("ready")
+    ready.users[("default-vless", old_account.email)] = old_account
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=ready, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    original_commit = bot_access._commit_user
+
+    def transfer_after_commit(session, user):
+        original_commit(session, user)
+        with sessions() as other:
+            moved = other.get(User, user_id)
+            moved.bot_id = second_id
+            other.commit()
+
+    monkeypatch.setattr(bot_access, "_commit_user", transfer_after_commit)
+    try:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(bot_access.run_mutation(first_id, "revoke", session_factory=sessions, username="own_user"))
+        assert error.value.status_code == 404
+        bot_access._delivery_executor.futures[-1].result(timeout=5)
+        with sessions() as session:
+            current_key = session.get(User, user_id).proxies[0].settings["id"]
+        assert str(ready.users[("default-vless", old_account.email)].id) == current_key
+        assert current_key != str(old_account.id)
+    finally:
+        engine.dispose()
+
+
+def test_full_reconciliation_retains_failed_offline_endpoint(client, db, monkeypatch):
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    failed = ProjectionClient("offline")
+    node = SimpleNamespace(api=failed, _started=False, _session_id=None, inbound_tags=[])
+    monkeypatch.setattr(xray, "nodes", {7: node})
+    pending = {(7, "default-vless")}
+    result = bot_access.project_user_access(bot.id, user.id, lambda: nullcontext(db), True, None, None, pending)
+    assert result == pending
+    node._started, node._session_id = True, "ready"
+    result = bot_access.project_user_access(bot.id, user.id, lambda: nullcontext(db), True, result)
+    assert not result
+    assert len(failed.users) == 1
+
+
+def test_revoke_removes_canonical_email_after_deleted_before_delivery(client, monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'revoke-delete.sqlite3'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        bot = Bot(username="delete_owner")
+        session.add(bot)
+        session.commit()
+        user = bot_access.create_user(session, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+        bot_id, user_id = bot.id, user.id
+        old_account = operations.user_projection(user).accounts["default-vless"]
+    ready = ProjectionClient("ready")
+    ready.users[("default-vless", old_account.email)] = old_account
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=ready, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    original_commit = bot_access._commit_user
+
+    def delete_after_commit(session, user):
+        original_commit(session, user)
+        with sessions() as other:
+            other.delete(other.get(User, user_id))
+            other.commit()
+
+    monkeypatch.setattr(bot_access, "_commit_user", delete_after_commit)
+    try:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(bot_access.run_mutation(bot_id, "revoke", session_factory=sessions, username="OWN_USER"))
+        assert error.value.status_code == 404
+        bot_access._delivery_executor.futures[-1].result(timeout=5)
+        assert ready.users == {}
+    finally:
+        engine.dispose()
+
+
+def test_failed_targets_survive_database_error_after_rpc(client, db, monkeypatch):
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    reads = 0
+    observed = set()
+
+    def sessions():
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise RuntimeError("database unavailable")
+        return nullcontext(db)
+
+    monkeypatch.setattr(
+        operations.StrictUserProjection, "apply_available", lambda *_args, **_kwargs: {(7, "default-vless")}
+    )
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        bot_access.project_user_access(bot.id, user.id, sessions, observed_failures=observed)
+    assert observed == {(7, "default-vless")}
+
+
+def test_recovery_worker_start_failure_rejects_mutation_before_commit(client, db, monkeypatch):
+    bot_id = db.query(Bot).filter_by(username="bot_a").one().id
+    delivery_slots, recovery_slots = BoundedSemaphore(1), BoundedSemaphore(1)
+    monkeypatch.setattr(bot_access, "_delivery_slots", delivery_slots)
+    monkeypatch.setattr(bot_access, "_recovery_slots", recovery_slots)
+
+    def fail():
+        raise RuntimeError("thread limit")
+
+    monkeypatch.setattr(bot_access._recovery_queue, "ensure_started", fail)
+    sessions = sessionmaker(bind=db.get_bind())
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(
+            bot_access.run_mutation(
+                bot_id,
+                "create",
+                session_factory=sessions,
+                payload=bot_access.BotAccessUserCreate.model_validate(_create_payload()),
+            )
+        )
+    assert error.value.status_code == 503
+    assert db.query(User).filter_by(username="own_user").first() is None
+    assert delivery_slots.acquire(blocking=False)
+    assert recovery_slots.acquire(blocking=False)
+    delivery_slots.release()
+    recovery_slots.release()
+
+
+def test_retry_reads_new_key_and_does_not_repeat_healthy_endpoint(client, db, monkeypatch):
+    captured = []
+    queued = Event()
+    healthy, failed = ProjectionClient("healthy"), ProjectionClient("failed")
+    failed.fail_add = 1
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            7: SimpleNamespace(api=failed, _started=True, _session_id="ready", inbound_tags=[]),
+            8: SimpleNamespace(api=healthy, _started=True, _session_id="ready", inbound_tags=[]),
+        },
+    )
+
+    def enqueue(_key, runner, targets, full):
+        captured.append((runner, targets, full))
+        bot_access._recovery_slots.release()
+        queued.set()
+
+    monkeypatch.setattr(bot_access._recovery_queue, "enqueue", enqueue)
+    bot_id = db.query(Bot).filter_by(username="bot_a").one().id
+    sessions = sessionmaker(bind=db.get_bind())
+    asyncio.run(
+        bot_access.run_mutation(
+            bot_id,
+            "create",
+            session_factory=sessions,
+            payload=bot_access.BotAccessUserCreate.model_validate(_create_payload()),
+        )
+    )
+    assert queued.wait(5)
+    healthy_events = list(healthy.events)
+    with sessions() as session:
+        user = session.query(User).filter_by(username="own_user").one()
+        user.proxies[0].settings = {
+            **user.proxies[0].settings,
+            "id": "00000000-0000-0000-0000-000000000001",
+        }
+        session.commit()
+    runner, targets, full = captured[0]
+    assert not runner(targets, full)
+    assert str(next(iter(failed.users.values())).id) == "00000000-0000-0000-0000-000000000001"
+    assert healthy.events == healthy_events
+
+
+def test_failed_rpc_then_db_error_enqueues_full_retry_with_targets(client, db, monkeypatch):
+    captured = []
+    queued = Event()
+    count = 0
+    sessions = sessionmaker(bind=db.get_bind())
+    bot_id = db.query(Bot).filter_by(username="bot_a").one().id
+
+    def session_factory():
+        nonlocal count
+        count += 1
+        if count == 3:
+            raise RuntimeError("database unavailable after RPC")
+        return sessions()
+
+    def enqueue(_key, _runner, targets, full):
+        captured.append((targets, full))
+        bot_access._recovery_slots.release()
+        queued.set()
+
+    failed = ProjectionClient("failed")
+    failed.fail_add = 1
+    monkeypatch.setattr(
+        xray, "nodes", {7: SimpleNamespace(api=failed, _started=True, _session_id="ready", inbound_tags=[])}
+    )
+    monkeypatch.setattr(bot_access._recovery_queue, "enqueue", enqueue)
+    asyncio.run(
+        bot_access.run_mutation(
+            bot_id,
+            "create",
+            session_factory=session_factory,
+            payload=bot_access.BotAccessUserCreate.model_validate(_create_payload()),
+        )
+    )
+    assert queued.wait(5)
+    assert captured == [({(7, "default-vless")}, True)]
+
+
+def test_full_recovery_queue_rejects_mutation_before_commit(client, db, monkeypatch):
+    slots = BoundedSemaphore(1)
+    assert slots.acquire(blocking=False)
+    monkeypatch.setattr(bot_access, "_recovery_slots", slots)
+    bot_id = db.query(Bot).filter_by(username="bot_a").one().id
+    sessions = sessionmaker(bind=db.get_bind())
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(
+            bot_access.run_mutation(
+                bot_id,
+                "create",
+                session_factory=sessions,
+                payload=bot_access.BotAccessUserCreate.model_validate(_create_payload()),
+            )
+        )
+    assert error.value.status_code == 503
+    assert db.query(User).filter_by(username="own_user").first() is None
+    slots.release()
