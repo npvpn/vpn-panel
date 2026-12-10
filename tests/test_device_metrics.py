@@ -12,6 +12,9 @@ from app.db.base import Base
 from app.db.models import Bot, User, UserDevice
 from app.utils.device_metrics import collect_counts
 
+if sys.modules.get("app.subscription.share") is share:
+    del sys.modules["app.subscription.share"]
+
 
 def test_counts_active_devices_and_users_over_limit():
     engine = create_engine("sqlite://")
