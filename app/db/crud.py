@@ -306,12 +306,11 @@ def _prepare_host_injection(
 
 
 def _uses_only_injected_hosts(db: Session, config_id: int | None, override: dict | None) -> bool:
-    from app.services.xray_templates import build_template_lookup, get_active_bodies
-    from app.xray.host_injection import resolve_host_injection
+    from app.services.xray_templates import build_template_lookup, get_active_bodies_for_edit
+    from app.xray.host_injection import uses_only_injected_hosts
 
-    lookup = build_template_lookup(get_active_bodies(db))
-    injection = resolve_host_injection(override, lookup(config_id))
-    return injection is not None and not injection.addVirtualHostAsOutbound
+    lookup = build_template_lookup(get_active_bodies_for_edit(db))
+    return uses_only_injected_hosts(override, lookup(config_id))
 
 
 def _prepare_host_balancing(

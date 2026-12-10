@@ -479,7 +479,13 @@ class V2rayJsonConfig(str):
         )
         return [outbound, dialer] if dialer else [outbound]
 
-    def add_probe_endpoint(self, remark, tag, endpoint, client_config_id, participants, balancing):
+    @staticmethod
+    def _composed_balancing(config, balancing):
+        if balancing is not None or not (config.get("routing") or {}).get("balancers"):
+            return balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
+        return None
+
+    def add_probe_endpoint(self, remark, tag, endpoint, client_config_id, participants, balancing, *, composed=False):
         try:
             config = self._assemble_config(remark, [], client_config_id)
             template_outbounds = config["outbounds"]
@@ -529,6 +535,8 @@ class V2rayJsonConfig(str):
                 },
             ]
         try:
+            if composed:
+                balancing = self._composed_balancing(config, balancing)
             if balancing is not None:
                 config = apply_host_balancer(config, balancing, participants=sorted(participants))
             pin_host_routes(config, participants, tag, template_outbounds)
@@ -547,12 +555,11 @@ class V2rayJsonConfig(str):
         tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")
-        managed = balancing is not None or not (config.get("routing") or {}).get("balancers")
-        if managed:
+        balancing = self._composed_balancing(config, balancing)
+        if balancing is not None:
             others = set(tags) - set(participants)
             if any(other.startswith(tag) for tag in participants for other in others):
                 raise InjectionError("outbound_prefix_collision")
-            balancing = balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
             config = apply_host_balancer(config, balancing, participants=participants)
         validate_composed_tag_graph(config)
         self.config.append(config)

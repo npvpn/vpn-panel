@@ -385,7 +385,10 @@ def test_per_tunnel_retains_source_transport_and_fragment(monkeypatch):
             ("http", "127.0.0.1", 10809),
         ]
         assert profile["inbounds"][0]["settings"]["udp"] is True
-        assert profile["routing"] == FILE_TEMPLATE["routing"]
+        assert profile["routing"]["rules"] == [
+            *FILE_TEMPLATE["routing"]["rules"],
+            {"type": "field", "network": "tcp,udp", "outboundTag": profile["outbounds"][0]["tag"]},
+        ]
     first, second = profiles
     assert first["remarks"] != second["remarks"]
     assert first["outbounds"][1:] == FILE_TEMPLATE["outbounds"]
@@ -456,6 +459,38 @@ def test_inject_only_location_uses_panel_names_in_probe_subscription(monkeypatch
         "Нидерланды Inject 2 · same.example",
         "Нидерланды Inject 2 · other.example",
     ]
+
+
+@pytest.mark.parametrize("balancing", [None, {}])
+def test_inject_only_without_explicit_strategy_routes_proxy_in_both_subscriptions(monkeypatch, balancing):
+    directive = injection()
+    directive["injectHosts"][0].update(tagPrefix="edge", selectFrom="HIDDEN")
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {"rules": [{"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"}]}
+    kwargs = {
+        "directive": directive,
+        "template": template,
+        "recipient_changes": {
+            "address": [],
+            "node_ids": [],
+            "balancer_nodes_source": "selected",
+            "balancing": balancing,
+        },
+    }
+
+    ordinary, _ = scenario(monkeypatch, **kwargs)
+    probe, _ = scenario(monkeypatch, per_tunnel=True, **kwargs)
+
+    assert len(ordinary.config) == 1
+    ordinary_routing = ordinary.config[0]["routing"]
+    assert ordinary_routing["rules"][0]["balancerTag"] == ordinary_routing["balancers"][0]["tag"]
+    assert len(probe.config) == 2
+    for profile in probe.config:
+        rule = profile["routing"]["rules"][0]
+        assert rule["domain"] == ["domain:example.org"]
+        assert rule["outboundTag"] == profile["outbounds"][0]["tag"]
+        assert rule["outboundTag"].startswith("edge")
+        assert "balancers" not in profile["routing"]
 
 
 def test_probe_inherits_location_document_and_routes_to_one_tunnel(monkeypatch):

@@ -47,6 +47,11 @@ def resolve_host_injection(host_override: dict | None, template: Mapping) -> Hos
     return value if value is not None and value.enabled else None
 
 
+def uses_only_injected_hosts(host_override: dict | None, template: Mapping) -> bool:
+    injection = resolve_host_injection(host_override, template)
+    return injection is not None and not injection.addVirtualHostAsOutbound
+
+
 def strip_injection_directives(template: dict) -> dict:
     result = deepcopy(template)
     result.pop("npvpn", None)

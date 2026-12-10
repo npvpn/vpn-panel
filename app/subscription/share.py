@@ -569,7 +569,13 @@ def process_inbounds_and_tags(
                     )
                 try:
                     profile = conf.add_probe_endpoint(
-                        name, tag, endpoint, item["host"].get("client_config_id"), participants, item["balancing"]
+                        name,
+                        tag,
+                        endpoint,
+                        item["host"].get("client_config_id"),
+                        participants,
+                        item["balancing"],
+                        composed=item["injection"] is not None,
                     )
                 except InjectionError as exc:
                     logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
