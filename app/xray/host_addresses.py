@@ -90,6 +90,8 @@ def host_allowed_for_bot(
     user_bot_username: str | None,
     *,
     panel_bot_count: int | None = None,
+    legacy_user: bool = False,
+    legacy_host: bool = False,
 ) -> bool:
     """Хост доступен этому пользователю.
 
@@ -107,6 +109,8 @@ def host_allowed_for_bot(
     условия по share.py и остальным местам дал Critical-находку раньше в этой
     фиче, а share.py — горячий путь подписки и не должен тянуть сервисный слой.
     """
+    if not user_bot_username and legacy_user and legacy_host:
+        return True
     if panel_bot_count == 0:
         return not user_bot_username
     if panel_bot_count == 1:

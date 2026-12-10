@@ -65,7 +65,7 @@ def hosts(storage: dict):
 
     storage.clear()
     with GetDB() as db:
-        panel_bot_count = crud.count_bots(db)
+        panel_bot_count = crud.count_host_access_bots(db)
         for inbound_tag in config.inbounds_by_tag:
             inbound_hosts: Sequence[ProxyHost] = crud.get_hosts(db, inbound_tag)
 
@@ -131,6 +131,7 @@ def hosts(storage: dict):
                     "random_user_agent": host.random_user_agent,
                     "use_sni_as_host": host.use_sni_as_host,
                     "bot_usernames": host.bot_usernames,
+                    "legacy_panel_access": bool(host.legacy_panel_access),
                     "xhttp_extra": host.xhttp_extra,
                     "order": host.order,
                 }

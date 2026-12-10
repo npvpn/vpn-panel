@@ -8,12 +8,14 @@ app.models.admin, app.utils.responses), из-за чего его нельзя �
 
 from collections.abc import Sequence
 from datetime import datetime
+from time import time
 from typing import Any
 
-from sqlalchemy import Row, func, select
+from sqlalchemy import Row, and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import Bot, BotBsDaily, ProxyHost, User, UserDevice, host_bot_association
+from app.models.user import UserStatus
 from app.xray.host_addresses import visible_nodes
 
 
@@ -74,6 +76,20 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
         .all()
     )
 
+    subscription_rows = db.execute(
+        select(Bot.username, Bot.source_bot_id, Bot.external_bot, func.count(User.id))
+        .select_from(Bot)
+        .outerjoin(
+            User,
+            and_(
+                User.bot_id == Bot.id,
+                User.status == UserStatus.active,
+                or_(User.expire.is_(None), User.expire == 0, User.expire > int(time())),
+            ),
+        )
+        .group_by(Bot.username, Bot.source_bot_id, Bot.external_bot)
+    ).all()
+
     devices_rows = db.execute(
         select(Bot.username, func.count(UserDevice.id))
         .select_from(UserDevice)
@@ -105,14 +121,22 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
             username,
             {
                 "bot_username": username,
+                "source_bot_id": None,
+                "external_bot": False,
                 "rented_hosts": 0,
                 "rented_host_remarks": [],
                 "regular_rented_hosts": 0,
                 "bs_rented_hosts": 0,
                 "devices_active": 0,
+                "subscriptions_active": 0,
                 "bs_bytes": 0,
             },
         )
+
+    for username, source_bot_id, external_bot, count in subscription_rows:
+        row_for(username)["source_bot_id"] = source_bot_id
+        row_for(username)["external_bot"] = bool(external_bot)
+        row_for(username)["subscriptions_active"] = int(count)
 
     for username, host in rented_rows:
         row = row_for(username)

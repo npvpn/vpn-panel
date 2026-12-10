@@ -312,6 +312,7 @@ class UserModify(User):
 
 class UserResponse(User):
     username: str
+    legacy_panel_access: bool = False
     status: UserStatus
     used_traffic: int
     lifetime_used_traffic: int = 0

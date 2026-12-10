@@ -11,9 +11,12 @@ class BotUsage(BaseModel):
     """
 
     bot_username: str
+    source_bot_id: int | None = None
+    external_bot: bool = False
     rented_hosts: int
     rented_host_remarks: list[str]
     devices_active: int
+    subscriptions_active: int
     bs_bytes: int
     regular_rented_hosts: int = 0
     bs_rented_hosts: int = 0

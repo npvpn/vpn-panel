@@ -127,6 +127,10 @@ def apply_managed_bot_push(
 ) -> dict[str, Any]:
     section = MANAGED_BOT_SECTIONS[key]
     normalized = section.validate(data)
+    # Older senders issued this token before they sent the explicit flag.
+    # A token is only used for third-party API access, so fail closed here.
+    if access_token:
+        normalized["external_bot"] = True
     logger.info(
         "managed bot push: key=%s source_bot_id=%s username=%s version=%s source=%s",
         key,
@@ -169,7 +173,10 @@ def _apply_locked_managed_bot_push(
     rotation_id: str | None = None,
 ) -> dict[str, Any]:
     from app.db import crud
-    from app.db.models import Bot, BotSettings, ManagedSetting, User
+    from app.db.models import Bot, BotAccessRevokedSource, BotSettings, ManagedSetting, ProxyHost, User
+
+    if db.query(BotAccessRevokedSource).filter_by(source_bot_id=source_bot_id).with_for_update().first() is not None:
+        raise ManagedBotConflictError("bot_access_revoked")
 
     # Serialize token state with promotion in require_bot_access as well as
     # managed pushes. Refresh an identity already present in this session.
@@ -177,8 +184,12 @@ def _apply_locked_managed_bot_push(
     username_match = (
         db.query(Bot).filter(Bot.username == normalized["username"]).populate_existing().with_for_update().first()
     )
+    if bot is not None and normalized["external_bot"] and not bot.external_bot:
+        raise ManagedBotConflictError("bot_identity_type_conflict")
     if bot is None:
         bot = username_match
+        if bot is not None and normalized["external_bot"] and bot.source_bot_id is None:
+            raise ManagedBotConflictError("bot_username_conflict")
         if bot is not None:
             logger.info(
                 "managed bot push: bound existing bot by username=%s panel_bot_id=%s "
@@ -250,11 +261,17 @@ def _apply_locked_managed_bot_push(
             title=normalized["title"],
             source_bot_id=source_bot_id,
             admin_sync_enabled=True,
+            external_bot=normalized["external_bot"],
         )
         db.add(bot)
         db.flush()
         if is_first_bot and not normalized["external_bot"]:
             db.query(User).update({User.bot_id: bot.id}, synchronize_session=False)
+        elif is_first_bot and normalized["external_bot"]:
+            db.query(User).filter(User.bot_id.is_(None)).update(
+                {User.legacy_panel_access: True}, synchronize_session=False
+            )
+            db.query(ProxyHost).update({ProxyHost.legacy_panel_access: True}, synchronize_session=False)
         logger.info(
             "managed bot push: created panel bot id=%s username=%s source_bot_id=%s",
             bot.id,
@@ -272,6 +289,8 @@ def _apply_locked_managed_bot_push(
 
     bot_row = cast(Any, bot)
     bot_row.source_bot_id = source_bot_id
+    if normalized["external_bot"]:
+        bot_row.external_bot = True
     bot_row.username = normalized["username"]
     bot_row.title = normalized["title"]
     if access_token_hash:
@@ -343,6 +362,28 @@ def read_bot_managed_state(db: Session, bot: Any) -> dict[str, Any] | None:
     if bot.source_bot_id is None:
         return None
     return read_managed_state(db, bot_managed_state_key(int(bot.source_bot_id)))
+
+
+def revoke_external_bot(db: Session, source_bot_id: int) -> bool:
+    """Block late pushes and revoke both credentials for the stable identity."""
+    from app.db import crud
+    from app.db.models import Bot, BotAccessRevokedSource
+
+    with crud._lock_bot_creation(db):
+        bot: Any = db.query(Bot).filter(Bot.source_bot_id == source_bot_id).with_for_update().first()
+        if bot is not None and not bot.external_bot:
+            return False
+        marker = db.query(BotAccessRevokedSource).filter_by(source_bot_id=source_bot_id).with_for_update().first()
+        if marker is None:
+            db.add(BotAccessRevokedSource(source_bot_id=source_bot_id))
+        if bot is not None:
+            bot.api_token_hash = None
+            bot.api_token_pending_hash = None
+            bot.api_token_pending_expires_at = None
+            bot.api_token_rotation_id = None
+            bot.admin_sync_enabled = False
+        db.commit()
+    return True
 
 
 def set_bot_admin_sync(db: Session, bot: Any, enabled: bool) -> None:

@@ -1,4 +1,5 @@
 import _thread
+import json
 import subprocess
 import threading
 import time
@@ -50,6 +51,29 @@ def _node_has_inbound(node, inbound_tag: str) -> bool:
     return inbound_tag not in getattr(node, "excluded_inbound_tags", ()) and node_has_inbound(
         getattr(node, "inbound_tags", None), inbound_tag
     )
+
+
+def _remember_applied_inbounds(node, config_json: str) -> None:
+    """Record tags of the exact config successfully applied to this process."""
+    try:
+        parsed = json.loads(config_json)
+    except (TypeError, ValueError):
+        node._bot_access_runtime_tags = None
+        logger.error("[bot_access.delivery] applied config has unknown inbounds")
+        return
+    node._bot_access_runtime_tags = {
+        inbound["tag"]
+        for inbound in parsed.get("inbounds", [])
+        if inbound.get("protocol") in {"vless", "vmess", "trojan", "shadowsocks"} and inbound.get("tag")
+    }
+
+
+def _restart_with_known_inbounds(node, config_json: str) -> None:
+    # A timeout can follow remote application: old knowledge is invalid as
+    # soon as the RPC starts, even if it later reports an error.
+    node._bot_access_runtime_tags = None
+    node.restart(config_json=config_json)
+    _remember_applied_inbounds(node, config_json)
 
 
 def _get_ready_nodes():
@@ -181,9 +205,18 @@ class StrictUserProjection:
                     )
                     raise
 
-    def apply_available(self, *, blocked_node_ids: set[int] | None = None, targets_only=None, pending_targets=None):
+    def apply_available(
+        self,
+        *,
+        blocked_node_ids: set[int] | None = None,
+        targets_only=None,
+        pending_targets=None,
+        authoritative_targets=False,
+    ):
         """Apply the current snapshot to ready endpoints independently."""
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
+        if authoritative_targets:
+            tags |= {tag for _, tag in (targets_only or ())}
         ready = {id(node) for node in _get_ready_nodes()}
         targets = [("master", None)] + [
             (node_id, node) for node_id, node in list(xray.nodes.items()) if id(node) in ready
@@ -193,7 +226,9 @@ class StrictUserProjection:
         if retained:
             for node_id, tag in retained:
                 node = xray.nodes.get(node_id)
-                if node is not None and id(node) not in ready and _node_has_inbound(node, tag):
+                if authoritative_targets and (node is None or id(node) not in ready):
+                    failures.add((node_id, tag))
+                elif node is not None and id(node) not in ready and _node_has_inbound(node, tag):
                     failures.add((node_id, tag))
         for node_id, node in targets:
             for tag in sorted(tags):
@@ -202,7 +237,7 @@ class StrictUserProjection:
                 if node is None:
                     if not node_has_inbound(xray.master_inbound_tags, tag):
                         continue
-                elif not _node_has_inbound(node, tag):
+                elif not authoritative_targets and not _node_has_inbound(node, tag):
                     continue
                 try:
                     api = xray.api if node is None else getattr(node, "api")
@@ -1324,7 +1359,7 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                             f'[connect_node] HARD decision node_id={node_id} ("{dbnode.name}"): '
                             f"reuse session → /restart only (no /connect)"
                         )
-                        node.restart(config_json=prepare_config_json())
+                        _restart_with_known_inbounds(node, prepare_config_json())
                     else:
                         logger.debug(
                             f'[connect_node] HARD decision node_id={node_id} ("{dbnode.name}"): '
@@ -1340,7 +1375,7 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                         node.connect(peer_certificate=peer_certificate)
                         hard_session_started = True
                         get_node_scheduler().check_current(node_id)
-                        node.restart(config_json=config_json)
+                        _restart_with_known_inbounds(node, config_json)
                     logger.debug(
                         f'[connect_node] HARD done node_id={node_id} ("{dbnode.name}"): '
                         f"Xray restarted under new session"
@@ -1351,7 +1386,7 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                     restored = False
                     try:
                         if restart_on_restore and hasattr(node, "try_restore"):
-                            node.restart(config_json=prepare_config_json())
+                            _restart_with_known_inbounds(node, prepare_config_json())
                             restored = True
                         elif hasattr(node, "try_restore"):
                             restored = node.try_restore()
@@ -1369,6 +1404,9 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                                 f"try_restore=False → start() "
                                 f"( /connect only if session missing/invalid )"
                             )
+                            # start() may reattach or apply a new config; it does
+                            # not report which. Do not retain stale tag knowledge.
+                            setattr(node, "_bot_access_runtime_tags", None)
                             node.start(config_json=prepare_config_json())
                     except NodeOperationSuperseded:
                         raise
@@ -1398,6 +1436,9 @@ def _connect_node_impl(node_id, config=None, force: bool = False, *, config_fact
                 if not _change_node_status(node_id, NodeStatus.connected, version=version):
                     get_node_scheduler().check_current(node_id)
                     return False
+                from app.services.bot_access_delivery import schedule_node
+
+                schedule_node(node_id)
                 logger.debug(f'[connect_node] DONE node_id={node_id} ("{dbnode.name}") path={path} xray=v{version}')
                 logger.info(f'Connected to "{dbnode.name}" node, xray run on v{version}')
                 return True
@@ -1499,10 +1540,14 @@ def _restart_node_impl(node_id, config=None, *, config_factory=None):
             config = config_factory() if config_factory is not None else xray.config.include_db_users()
 
         get_node_scheduler().check_current(node_id)
-        node.restart(config_json=node_config_json(config, node_inbound_tags, cascade_kwargs, blocked_user_ids))
+        config_json = node_config_json(config, node_inbound_tags, cascade_kwargs, blocked_user_ids)
+        _restart_with_known_inbounds(node, config_json)
         get_node_scheduler().check_current(node_id)
         node.excluded_inbound_tags = set(cascade_kwargs.get("excluded_tags", ()))
         node.inbound_tags = set(node_inbound_tags)
+        from app.services.bot_access_delivery import schedule_node
+
+        schedule_node(node_id)
         logger.debug(f'[restart_node] done node_id={node_id} ("{dbnode.name}")')
         logger.info(f'Xray core of "{dbnode.name}" node restarted')
     except NodeOperationSuperseded:

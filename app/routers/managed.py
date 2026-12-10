@@ -11,6 +11,16 @@ from app.utils import responses
 router = APIRouter(tags=["Managed"], prefix="/api", responses={401: responses._401})
 
 
+@router.post("/managed/bot-settings/bots/{source_bot_id}/revoke")
+def revoke_external_bot(
+    source_bot_id: int, db: Session = Depends(get_db), admin: Admin = Depends(Admin.check_sudo_admin)
+):
+    del admin
+    if not svc.revoke_external_bot(db, source_bot_id):
+        raise HTTPException(status_code=404, detail="external bot not found")
+    return {"source_bot_id": source_bot_id, "revoked": True}
+
+
 @router.put("/managed/{key}/bots/{source_bot_id}", response_model=ManagedStateResponse)
 def push_managed_bot(
     key: str,

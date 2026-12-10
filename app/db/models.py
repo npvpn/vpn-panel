@@ -1,6 +1,7 @@
 import os
 from datetime import date, datetime
 from typing import cast
+from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
@@ -96,6 +97,7 @@ class Bot(Base):
     username = Column(String(64), unique=True, index=True, nullable=False)
     title = Column(String(128), nullable=True, default=None)
     source_bot_id = Column(BigInteger, unique=True, index=True, nullable=True)
+    external_bot = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     api_token_hash = Column(String(64), unique=True, nullable=True)
     api_token_pending_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     api_token_rotation_id: Mapped[str | None] = mapped_column(String(128))
@@ -107,6 +109,28 @@ class Bot(Base):
     users = relationship("User", back_populates="bot")
     settings = relationship("BotSettings", uselist=False, back_populates="bot", cascade="all, delete-orphan")
     hosts = relationship("ProxyHost", secondary=host_bot_association, back_populates="bots")
+
+
+class BotAccessRevocation(Base):
+    """Durable Xray delivery obligation; preserved even if the user is deleted."""
+
+    __tablename__ = "bot_access_revocations"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    bot_id = Column(Integer, nullable=False)
+    user_id = Column(Integer, nullable=False)
+    email = Column(String(100), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    attempted_at = Column(DateTime, nullable=True)
+    __table_args__ = (UniqueConstraint("node_id", "user_id", "email", name="uq_bot_access_revocation_target"),)
+
+
+class BotAccessRevokedSource(Base):
+    __tablename__ = "bot_access_revoked_sources"
+
+    source_bot_id = Column(BigInteger, primary_key=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class BotSettings(Base):
@@ -221,6 +245,7 @@ class User(Base):
     sub_last_user_agent = Column(String(512), nullable=True, default=None)
     subscription_token = Column(String(256), nullable=True, default=None)
     bot_id = Column(Integer, ForeignKey("bots.id"), nullable=True, index=True)
+    legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     bot = relationship("Bot", back_populates="users")
     created_at = Column(DateTime, default=datetime.utcnow)
     note = Column(String(500), nullable=True, default=None)
@@ -591,6 +616,7 @@ class ProxyHost(Base):
     remark = Column(String(256), unique=False, nullable=False)
     address = Column(String(256), unique=False, nullable=False)
     is_placeholder = Column(Boolean, nullable=False, default=False, server_default="0")
+    legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     port = Column(Integer, nullable=True)
     path = Column(String(256), unique=False, nullable=True)
     sni = Column(String(1000), unique=False, nullable=True)

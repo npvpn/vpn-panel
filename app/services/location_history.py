@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.db.models import Bot, LocationMembership
+from app.db import crud
+from app.db.models import Bot, LocationMembership, User
 from app.services.address_history import _audience_locations, _location_catalog
 from app.xray.address_policy import ARCHIVE_RETENTION_DAYS
 
@@ -28,8 +29,14 @@ def refresh_membership(db: Session, tags=None, *, now=None):
         for r in db.query(LocationMembership).filter_by(valid_until=None)
     }
     bots: list[tuple[int, str | None]] = list(db.execute(select(Bot.id, Bot.username)).tuples())
-    for bot_id, username in bots or [(0, None)]:
-        for location in _audience_locations(catalog, username, set(), len(bots)):
+    audiences = [(bot_id, username, False) for bot_id, username in bots]
+    has_legacy = db.query(User.id).filter(User.bot_id.is_(None), User.legacy_panel_access.is_(True)).first() is not None
+    if not bots or has_legacy:
+        audiences.append((0, None, has_legacy))
+    for bot_id, username, legacy_user in audiences:
+        for location in _audience_locations(
+            catalog, username, set(), crud.count_host_access_bots(db), legacy_user=legacy_user
+        ):
             parent = by_id[location.host_id]
             if parent["host"]["is_hidden"]:
                 continue

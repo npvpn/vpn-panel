@@ -407,3 +407,12 @@ def test_restart_after_transport_loss_applies_config_after_session_restore(resta
     assert result is (not restart_fails)
     operation.assert_called_once_with(config_json="new-config")
     (node.start if supports_restore else node.restart).assert_not_called()
+
+
+def test_uncertain_restart_discards_previous_runtime_inbound_knowledge():
+    node = MagicMock()
+    node._bot_access_runtime_tags = {"old-inbound"}
+    node.restart.side_effect = TimeoutError("reply lost after remote apply")
+    with pytest.raises(TimeoutError):
+        operations._restart_with_known_inbounds(node, '{"inbounds": []}')
+    assert node._bot_access_runtime_tags is None

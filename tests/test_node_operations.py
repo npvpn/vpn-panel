@@ -298,3 +298,19 @@ def test_pending_delete_cannot_be_restarted_by_another_admin_action():
     assert scheduler.request(7, kind.RESTART, manual=True) is deletion
     executor.run()
     assert not executor.jobs
+
+
+def test_delivery_waits_for_active_wave_and_blocks_new_wave():
+    module, executor, scheduler = runtime(concurrency=2)
+    scheduler.request(7, module.OperationKind.RESTART)
+    with pytest.raises(module.NodeBusyError):
+        with scheduler.delivery(7):
+            pass
+    executor.run()
+    with scheduler.delivery(7):
+        future = scheduler.request(7, module.OperationKind.RESTART)
+        assert not executor.jobs
+        assert not future.done()
+    assert len(executor.jobs) == 1
+    executor.run()
+    assert future.done()
