@@ -12,6 +12,8 @@ from tests.test_host_balancing_db import db as _load_panel  # noqa: F401
 from app.db import crud
 from app.db.models import Base
 from app.models.node import CascadeRouteModel, NodeCreate, NodeModify, NodeResponse
+from app.services.route_catalog import validate_managed_bindings
+from app.services.route_node_changes import RouteNodeConflict
 from app.xray import operations
 from app.xray.cascade_config import cascade_config
 
@@ -97,6 +99,48 @@ def test_route_preserves_international_hostname():
         exit_node_id=2, entry_inbound_tag="entry", cascade_inbound_tag="exit", exit_address="Straße.example."
     )
     assert route.exit_address == "xn--strae-oqa.example."
+
+
+@pytest.mark.parametrize("network", ["xhttp", "splithttp"])
+def test_route_rejects_exit_with_tcp_finalmask_before_writing(nodes, monkeypatch, network):
+    db, entry, exit_node = nodes
+    config = {
+        "inbounds": [
+            {
+                "tag": "masked-exit",
+                "streamSettings": {"network": network, "security": "reality", "finalmask": {"tcp": [{}]}},
+            }
+        ]
+    }
+    monkeypatch.setattr(operations.xray, "config", config, raising=False)
+    route = CascadeRouteModel(
+        exit_node_id=exit_node.id, entry_inbound_tag="new-entry", cascade_inbound_tag="masked-exit"
+    )
+
+    with pytest.raises(RouteNodeConflict, match="TCP FinalMask.*masked-exit"):
+        crud.update_node(db, entry, NodeModify(cascade_routes=[route]))
+    with pytest.raises(RouteNodeConflict, match="TCP FinalMask.*masked-exit"):
+        crud.create_node(db, NodeCreate(name="New", address="192.0.2.2", role="entry", cascade_routes=[route]))
+
+    assert entry.cascade_routes == []
+    assert not entry.config_apply_pending
+
+
+def test_catalog_edit_cannot_add_tcp_finalmask_to_active_xhttp_cascade(nodes):
+    db, entry, exit_node = nodes
+    route = CascadeRouteModel(exit_node_id=exit_node.id, entry_inbound_tag="entry", cascade_inbound_tag="exit")
+    crud.update_node(db, entry, NodeModify(cascade_routes=[route]))
+    config = {
+        "inbounds": [
+            {
+                "tag": "exit",
+                "streamSettings": {"network": "xhttp", "security": "reality", "finalMask": {"tcp": [{}]}},
+            }
+        ]
+    }
+
+    with pytest.raises(RouteNodeConflict, match="TCP FinalMask.*exit"):
+        validate_managed_bindings(db, config)
 
 
 @pytest.mark.parametrize("network,settings_key", [("xhttp", "xhttpSettings"), ("splithttp", "splithttpSettings")])

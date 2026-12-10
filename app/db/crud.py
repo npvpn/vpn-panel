@@ -76,7 +76,7 @@ from app.models.user import (
 )
 from app.models.user_template import UserTemplateCreate, UserTemplateModify
 from app.services.managed_host_routes import bind_route
-from app.services.route_node_changes import check_node_edit, release_disabled_routes
+from app.services.route_node_changes import check_cascade_transports, check_node_edit, release_disabled_routes
 from app.services.route_node_changes import get_removable_routes as get_removable_routes
 from app.subscription.device_ua import unknown_user_agents_match as _unknown_user_agents_match
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
@@ -2284,6 +2284,7 @@ def create_node(db: Session, node: NodeCreate) -> Node:
     Returns:
         Node: The newly created Node object.
     """
+    check_cascade_transports(node.cascade_routes)
     dbnode = Node(name=node.name, address=node.address, port=node.port, api_port=node.api_port, protocol=node.protocol)
 
     if node.inbounds is not None:
@@ -2362,6 +2363,7 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool =
     if current is None:
         raise NodeNotFoundError()
     dbnode = current
+    check_cascade_transports(modify.cascade_routes)
     prepare_node_apply(dbnode)
     check_node_edit(db, dbnode, modify)
     if any(

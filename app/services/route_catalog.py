@@ -10,6 +10,7 @@ from app.db.models import CascadeRoute, ManagedRoute, Node
 from app.models.managed_routes import EntryInbound, ExitInbound, ExitNode
 from app.models.node import NodeRole, NodeStatus
 from app.models.proxy import ProxyTypes
+from app.services.route_node_changes import check_cascade_catalog
 from app.xray.inbound_filter import filtered_inbounds
 from app.xray.route_bindings import binding_conflicts
 
@@ -138,6 +139,7 @@ def overlaps_catalog_listener(node, candidate):
 
 def validate_managed_bindings(db, config):
     """Reject catalog edits before publishing them in memory, on disk or to Xray."""
+    check_cascade_catalog(db, config)
     routes = db.scalars(
         select(ManagedRoute)
         .where(
