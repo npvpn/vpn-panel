@@ -2303,6 +2303,32 @@ def test_unknown_runtime_requires_full_sync_before_ack(client, db, monkeypatch):
     assert db.query(BotAccessRevocation).count() == 0
 
 
+def test_unrecognized_config_does_not_repeat_restart_or_ack(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    node = SimpleNamespace(api=ProjectionClient("ready"), _started=True, _session_id="session", inbound_tags=[])
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    requested = []
+
+    def restart(node_id, **_kwargs):
+        requested.append(node_id)
+        operations._remember_applied_inbounds(node, '{"inbounds":["unexpected"]}')
+
+    monkeypatch.setattr(operations, "restart_node", restart)
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is False
+    assert drain_node(101, sessions) is False
+    db.expire_all()
+    assert requested == [101] and db.query(BotAccessRevocation).count() == 1
+
+
 def test_soft_reconnect_schedules_durable_revocation_without_restart(client, db, monkeypatch):
     from threading import Event
 

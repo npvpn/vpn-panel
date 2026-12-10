@@ -418,9 +418,11 @@ def test_uncertain_restart_discards_previous_runtime_inbound_knowledge():
     assert node._bot_access_runtime_tags is None
 
 
-def test_restart_with_unrecognized_inbounds_keeps_runtime_unknown():
+@pytest.mark.parametrize("config", ["{}", '{"inbounds": ["unexpected"]}', '{"inbounds": [{"protocol":"vless"}]}'])
+def test_restart_with_unrecognized_inbounds_keeps_runtime_unknown(config):
     node = MagicMock()
     node._bot_access_runtime_tags = {"old-inbound"}
-    operations._restart_with_known_inbounds(node, '{"inbounds": ["unexpected"]}')
+    operations._restart_with_known_inbounds(node, config)
     node.restart.assert_called_once()
     assert node._bot_access_runtime_tags is None
+    assert node._bot_access_unusable_config is True

@@ -47,7 +47,8 @@ def drain_node(node_id: int, session_factory=GetDB) -> bool:
         if runtime_tags is None:
             # A node predating this process can run an old, unobservable config.
             # Apply an authoritative snapshot once before acknowledging debt.
-            restart_node(node_id, manual=False)
+            if getattr(node, "_bot_access_unusable_config", False) is not True:
+                restart_node(node_id, manual=False)
             return False
         try:
             with get_node_scheduler().delivery(node_id), _node_operation_lock(node_id):
