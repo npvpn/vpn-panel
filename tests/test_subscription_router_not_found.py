@@ -301,3 +301,38 @@ def test_config_generator_keeps_supported_subscription_behaviour(
     assert response.body == b"test config"
     assert generator.call_args.kwargs["revoked"] is revoked
     assert generator.call_args.kwargs["config_format"] == expected_format
+
+
+def test_old_subscription_generation_is_revoked_when_timestamps_round_to_same_second(sub, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    user = SimpleNamespace(
+        created_at=datetime(2020, 1, 1),
+        sub_revoked_at=datetime(2026, 12, 10, 0, 0, 0, 500000),
+        subscription_token="new-generation",
+    )
+    monkeypatch.setattr(
+        sub,
+        "get_subscription_payload",
+        lambda _token: {
+            "username": "alice",
+            "created_at": datetime(2026, 12, 10, 0, 0, 1),
+        },
+    )
+    monkeypatch.setattr(sub.crud, "get_user", lambda _db, _username: user)
+    assert sub.resolve_subscription_context("old-generation", None)[1] is True
+    assert sub.resolve_subscription_context("new-generation", None)[1] is False
+    user.sub_revoked_at = datetime(2026, 12, 10, 0, 0, 0)
+    assert sub.resolve_subscription_context("old-generation", None)[1] is True
+    monkeypatch.setattr(
+        sub,
+        "get_subscription_payload",
+        lambda _token: {"username": "alice", "created_at": datetime(2026, 12, 11)},
+    )
+    user.subscription_token = None
+    assert sub.resolve_subscription_context("legacy-valid", None)[1] is False
+    user.subscription_token = "backfilled"
+    assert sub.resolve_subscription_context("legacy-valid", None)[1] is False
+    user.sub_revoked_at = None
+    assert sub.resolve_subscription_context("old-generation", None)[1] is False
