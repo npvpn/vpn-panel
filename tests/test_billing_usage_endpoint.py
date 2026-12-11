@@ -171,6 +171,23 @@ def test_placeholder_is_not_billed_even_with_stale_rental_mark(db, seeded):
     assert rows[0]["rented_host_remarks"] == []
 
 
+def test_hidden_host_is_not_billed_and_keeps_rental_mark(db, seeded):
+    host = db.query(ProxyHost).filter(ProxyHost.remark == "🇪🇺 [Белый список] #1").one()
+    host.is_hidden = True
+    db.commit()
+
+    row = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))[0]
+    assert (row["rented_hosts"], row["regular_rented_hosts"], row["bs_rented_hosts"]) == (0, 0, 0)
+    assert row["rented_host_remarks"] == []
+    assert db.execute(host_bot_association.select().where(host_bot_association.c.host_id == host.id)).one().rented_at
+
+    host.is_hidden = False
+    source = db.query(ProxyHost).filter(ProxyHost.remark == "Служебный").one()
+    host.host_injection = {"injectHosts": [{"selector": {"type": "ids", "values": [source.id]}, "tagPrefix": "nl"}]}
+    db.commit()
+    assert collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))[0]["rented_hosts"] == 1
+
+
 def test_disabled_host_is_not_billed_while_rental_mark_stays(db, seeded):
     """Хост, выключенный на вкладке «Хосты», пользователям не отдаётся и в счёт не идёт.
 

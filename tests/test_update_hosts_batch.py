@@ -368,6 +368,21 @@ def test_http_get_hosts_keeps_placeholders_for_editor_and_filters_partner_list(a
     }
 
 
+def test_http_get_hosts_excludes_hidden_only_when_requested(api, db, catalog):
+    client, _ = api
+    catalog.moving.is_hidden = True
+    catalog.staying.host_injection = {
+        "injectHosts": [{"selector": {"type": "ids", "values": [catalog.moving.id]}, "tagPrefix": "nl"}]
+    }
+    db.commit()
+    editor = client.get("/api/hosts")
+    partner = client.get("/api/hosts?exclude_placeholders=true&exclude_hidden=true")
+    assert editor.status_code == partner.status_code == 200
+    assert catalog.moving.id in {host["id"] for host in editor.json()["SOURCE"]}
+    assert catalog.moving.id not in {host["id"] for host in partner.json()["SOURCE"]}
+    assert catalog.staying.id in {host["id"] for host in partner.json()["SOURCE"]}
+
+
 @pytest.mark.parametrize("failure", ["duplicate", "unknown", "node", "inbound", "client_config"])
 def test_http_invalid_batch_keeps_database_and_cache(api, db, catalog, failure):
     """HTTP-ошибка не публикует частичное состояние в БД/кэш."""
