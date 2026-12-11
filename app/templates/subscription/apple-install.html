@@ -20,19 +20,38 @@
   </template>
 {%- endmacro %}
 
-{% macro ios_downloads(apps) %}
-  <div class="app-chips">
-    <template x-for="app in {{ apps }}" :key="app.id">
-      <div class="app-chips">
-        <template x-for="link in app.install" :key="link.region + link.url">
-          <a class="app-chip" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(app)">
-            {{ app_icon('app') }}
-            <span x-text="downloadLabel(app.name, link.region)"></span>
-          </a>
-        </template>
-      </div>
-    </template>
-  </div>
+{% macro app_install_list(apps) %}
+  <template x-for="app in {{ apps }}" :key="app.id">
+    <div class="app-chips">
+      <template x-for="link in installButtons(app)" :key="link.region + link.url">
+        <a
+          x-data="{ kind: installLinkKind(link.url) }"
+          class="app-chip app-chip--platform"
+          :href="link.url"
+          target="_blank"
+          rel="noopener noreferrer"
+          @click="selectClient(app)"
+        >
+          {{ app_icon('app') }}
+          <span x-text="installButtonLabel(app, link, kind)"></span>
+          <template x-if="kind === 'file'">{{ download_icon() }}</template>
+          <template x-if="kind === 'site'">{{ external_icon() }}</template>
+        </a>
+      </template>
+      <template x-if="siteLinkAsIcon(app)">
+        <a
+          class="apple-setup__site-link"
+          :href="siteLinkAsIcon(app).url"
+          :aria-label="'Сайт ' + app.name"
+          target="_blank"
+          rel="noopener noreferrer"
+          @click="selectClient(app)"
+        >
+          {{ external_icon() }}
+        </a>
+      </template>
+    </div>
+  </template>
 {% endmacro %}
 
 {% macro ios_install() %}
@@ -108,10 +127,10 @@
         </div>
       </div>
     </div>
-    <div x-show="primaryApps.length">{{ ios_downloads('primaryApps') }}</div>
+    <div x-show="primaryApps.length">{{ app_install_list('primaryApps') }}</div>
     <div x-show="alternativeApps.length" class="setup-card__group" :class="{ 'apple-setup__separator': primaryApps.length }">
       <p class="setup-card__label" x-text="alternativeApps.length === 1 ? 'Также подойдёт' : 'Также подойдут'"></p>
-      {{ ios_downloads('alternativeApps') }}
+      {{ app_install_list('alternativeApps') }}
     </div>
   </div>
 {% endmacro %}

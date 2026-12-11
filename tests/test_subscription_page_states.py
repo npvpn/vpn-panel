@@ -186,7 +186,7 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
     html = _render("index.html")
     ios_start = html.index("""<template x-if="currentPlatform === 'ios'">""")
     mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
-    other_start = html.index('<div class="app-chips" x-show="primaryApps.length &&', mac_start)
+    other_start = html.index('x-if="primaryApps.length &&', mac_start)
     ios, macos = html[ios_start:mac_start], html[mac_start:other_start]
 
     assert 'id="ios-region-guide" x-show="iosRegionOpen"' in ios
@@ -210,7 +210,11 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
         < ios.index("снова войдите в основной")
     )
     assert "happ-instrukciya-720x1280-web.mp4" in ios
-    assert "app.install" in ios
+    assert "installButtonLabel(app, link, kind)" in ios
+    assert "kind === 'site'" in ios
+    assert "siteLinkAsIcon(app)" in ios
+    assert "installButtonLabel" not in macos
+    assert "siteLinkAsIcon" not in macos
 
     assert "Скачайте приложение напрямую" in macos
     assert "happ-desktop/releases/latest/download/Happ.macOS.universal.dmg" in html
@@ -230,6 +234,48 @@ def test_subscription_mac_download_behavior():
     )
     result = subprocess.run(
         [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_mac_downloads_harness.js")],
+        input=controller,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_platform_chips_keep_store_look_and_mark_file_downloads():
+    """NPVPN-2528: название клиента и действие находятся в одной ссылке."""
+    html = _render("index.html")
+    mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
+    chips_start = html.index('x-if="primaryApps.length &&', mac_start)
+    chips_end = html.index("Добавьте ключ", chips_start)
+    chips = html[chips_start:chips_end]
+    alternatives = chips[chips.index("Также подойдут") :]
+    assert 'x-for="link in installButtons(app)"' in alternatives
+    assert 'x-data="{ kind: installLinkKind(link.url) }"' in alternatives
+    assert ':href="link.url"' in alternatives
+    assert ':href="siteLinkAsIcon(app).url"' in alternatives
+
+    link_start = alternatives.index('class="app-chip app-chip--platform"')
+    link = alternatives[link_start : alternatives.index("</a>", link_start)]
+    file_block = link[link.index("kind === 'file'") : link.index("kind === 'site'")]
+    site_block = link[link.index("kind === 'site'") :]
+
+    assert "getAppIcon(app)" in link
+    assert "installButtonLabel(app, link, kind)" in link
+    assert "selectClient(app)" in link
+    assert "M12 3v12" in file_block
+    assert "M12 3v12" not in site_block
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_subscription_file_download_detection():
+    html = _render("index.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_file_download_harness.js")],
         input=controller,
         capture_output=True,
         encoding="utf-8",

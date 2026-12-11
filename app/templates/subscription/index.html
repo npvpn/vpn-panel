@@ -1,7 +1,7 @@
 {# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked.html задают
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
-{% from "apple-install.html" import ios_install, mac_install %}
+{% from "apple-install.html" import app_install_list, ios_install, mac_install %}
 {% macro copy_key_button(label='Копировать ключ') %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url)">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 3H4V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 7H20V19C20 20.1046 19.1046 21 18 21H10C8.89543 21 8 20.1046 8 19V7Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -151,6 +151,55 @@
               return '{{ sub_statics }}assets/v2ray.svg?v={{ static_v }}';
             }
             return null;
+          },
+
+          isFileDownload(url) {
+            let path = '';
+            try {
+              path = new URL(url).pathname.toLowerCase();
+            } catch {
+              return false;
+            }
+            return /\.(apk|appimage|deb|dmg|exe|msi|pkg|rpm|tar\.gz|tgz|zip)$/.test(path);
+          },
+
+          installLinkKind(url) {
+            if (this.isFileDownload(url)) return 'file';
+            let host = '';
+            try {
+              host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+            } catch {
+              return 'site';
+            }
+            if (host === 'play.google.com' || host === 'apps.apple.com' || host === 'itunes.apple.com') return 'store';
+            return 'site';
+          },
+
+          linksWithUrl(app) {
+            return (app?.install || []).filter((link) => link?.url);
+          },
+
+          // Сайт становится значком, только когда рядом уже есть магазин или файл.
+          siteLinkAsIcon(app) {
+            const sites = this.linksWithUrl(app).filter((link) => this.installLinkKind(link.url) === 'site');
+            const actions = this.linksWithUrl(app).filter((link) => this.installLinkKind(link.url) !== 'site');
+            return sites.length === 1 && actions.length > 0 ? sites[0] : null;
+          },
+
+          installButtons(app) {
+            const icon = this.siteLinkAsIcon(app);
+            return this.linksWithUrl(app).filter((link) => link !== icon);
+          },
+
+          installButtonLabel(app, link, kind) {
+            const name = app?.name || '';
+            if (kind === 'file') return `Скачать ${name}`;
+            if (kind === 'site') {
+              const sites = this.linksWithUrl(app).filter((item) => this.installLinkKind(item.url) === 'site');
+              if (sites.length > 1) return `Сайт ${this.downloadLabel(name, link?.region)}`;
+              return `Сайт ${name}`;
+            }
+            return this.downloadLabel(name, link?.region);
           },
 
           openRevokeModal(device) {
@@ -828,22 +877,11 @@ get alternativeApps() {
                     {{ mac_install() }}
                   </template>
 
-                  <div class="app-chips" x-show="primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'">
-                    <template x-for="app in primaryApps" :key="app.id">
-                      <a
-                        :href="app.install?.[0]?.url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="app-chip"
-                        @click="selectedClient = app.id"
-                      >
-                        <template x-if="getAppIcon(app)">
-                          <img class="app-chip__icon" :src="getAppIcon(app)" alt="" width="16" height="16">
-                        </template>
-                        <span x-text="app.name"></span>
-                      </a>
-                    </template>
-                  </div>
+                  <template x-if="primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'">
+                    <div class="app-chips">
+                      {{ app_install_list('primaryApps') }}
+                    </div>
+                  </template>
 
                   {# команда apt — только для .deb: для AppImage, rpm и прочего она ничего не установит #}
                   <template x-if="selectedOs === 'Linux' && linuxDebUrl">
@@ -865,16 +903,7 @@ get alternativeApps() {
                     <div class="setup-card__group">
                       <p class="setup-card__label">Также подойдут</p>
                       <div class="app-chips">
-                        <template x-for="app in alternativeApps" :key="app.id">
-                          <a
-                            :href="app.install[0].url"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="app-chip"
-                            @click="selectedClient = app.id"
-                            x-text="app.name"
-                          ></a>
-                        </template>
+                        {{ app_install_list('alternativeApps') }}
                       </div>
                     </div>
                   </template>
