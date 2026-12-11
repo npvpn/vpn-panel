@@ -87,6 +87,7 @@ class NodeOperationScheduler:
         self._active: dict[int, Intent] = {}
         self._mutating: set[int] = set()
         self._blocked: set[int] = set()
+        self._delivery_blocked: set[int] = set()
         self._metadata_locks: dict[int, Any] = {}
         self._local = threading.local()
         self._closed = False
@@ -142,7 +143,12 @@ class NodeOperationScheduler:
         for node_id in list(self._waiting):
             if len(self._active) >= self.concurrency:
                 break
-            if node_id in self._active or node_id in self._mutating or node_id in self._blocked:
+            if (
+                node_id in self._active
+                or node_id in self._mutating
+                or node_id in self._blocked
+                or node_id in self._delivery_blocked
+            ):
                 continue
             intent = self._waiting.pop(node_id)
             if intent.future.cancelled():
@@ -210,6 +216,26 @@ class NodeOperationScheduler:
             lock = self._metadata_locks.setdefault(node_id, threading.RLock())
         with lock:
             yield
+
+    @contextmanager
+    def delivery(self, node_id: int):
+        """Keep old active config waves and new dispatches outside delivery ACK."""
+        with self._lock:
+            if (
+                self._closed
+                or node_id in self._active
+                or node_id in self._mutating
+                or node_id in self._delivery_blocked
+            ):
+                raise NodeBusyError()
+            self._delivery_blocked.add(node_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._delivery_blocked.discard(node_id)
+                failures = self._dispatch()
+            self._fail(failures)
 
     def is_current(self, node_id: int) -> bool:
         intent = getattr(self._local, "intent", None)

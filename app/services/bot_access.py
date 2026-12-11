@@ -8,18 +8,21 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from threading import BoundedSemaphore, Lock
-from typing import Literal, cast
+from typing import Any, Literal, cast
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import inspect
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import logger, xray
 from app.db import GetDB, crud, get_db
-from app.db.models import Bot, ProxyHost, User, UserDevice
+from app.db.models import Bot, BotAccessRevocation, Node, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
 from app.services.bot_access_recovery import RecoveryQueue
 from app.utils.concurrency import get_xray_executor
@@ -469,6 +472,7 @@ def project_user_access(
     pending_targets=None,
     delivery_started=None,
     observed_failures=None,
+    authoritative_targets=False,
 ):
     """Apply the latest committed state without holding a DB session during RPC."""
     with _delivery_locks[user_id % len(_delivery_locks)]:
@@ -479,6 +483,7 @@ def project_user_access(
         # A continuously changing user must not occupy a delivery worker forever.
         for _ in range(3):
             with session_factory() as db:
+                stale_projection = None
                 user = db.query(User).filter(User.id == user_id, User.bot_id == bot_id).populate_existing().first()
                 if user is None:
                     # Once delivery has started, repair any stale effect using
@@ -495,6 +500,8 @@ def project_user_access(
                     blocked_node_ids = set()
                     state = ("removed",)
                 else:
+                    if email is not None and email != f"{user.id}.{user.username}":
+                        stale_projection = xray.operations.StrictUserProjection.for_removed(bot_id, user_id, email)
                     blocked_node_ids = crud.get_blocked_bs_node_ids(db, user_id)
                     state = (
                         str(user.status),
@@ -505,9 +512,17 @@ def project_user_access(
                         frozenset(blocked_node_ids),
                     )
                     projection = xray.operations.StrictUserProjection(user, previous=None)
+            if stale_projection is not None:
+                stale_failed = stale_projection.apply_available(
+                    targets_only=targets_only,
+                    pending_targets=pending_targets,
+                    authoritative_targets=authoritative_targets,
+                )
+                if stale_failed:
+                    return stale_failed
             if previous_state == state:
                 return failed
-            if previous_state is not None:
+            if previous_state is not None and not authoritative_targets:
                 targets_only = None
                 pending_targets = set(pending_targets or ()) | set(failed or ())
             if delivery_started is not None:
@@ -520,7 +535,12 @@ def project_user_access(
                 else:
                     failed = projection.apply_available(blocked_node_ids=blocked_node_ids)
             else:
-                failed = projection.apply_available(blocked_node_ids=blocked_node_ids, targets_only=targets_only)
+                if authoritative_targets:
+                    failed = projection.apply_available(
+                        blocked_node_ids=blocked_node_ids, targets_only=targets_only, authoritative_targets=True
+                    )
+                else:
+                    failed = projection.apply_available(blocked_node_ids=blocked_node_ids, targets_only=targets_only)
             if observed_failures is not None:
                 observed_failures.clear()
                 observed_failures.update(failed or ())
@@ -550,7 +570,47 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
         dbuser = _lock_owned_user(db, bot_id, username)
         dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
         dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
-        _commit_user(db, dbuser)
+        email = f"{dbuser.id}.{username}"
+        values = [
+            {
+                "id": str(uuid4()),
+                "node_id": node_id,
+                "bot_id": bot_id,
+                "user_id": dbuser.id,
+                "email": email,
+                "created_at": datetime.utcnow(),
+            }
+            for (node_id,) in db.query(Node.id).all()
+        ]
+        if values:
+            table = cast(Any, BotAccessRevocation.__table__)
+            stmt: Any
+            if db.get_bind().dialect.name == "mysql":
+                stmt = mysql_insert(table).values(values)
+                stmt = stmt.on_duplicate_key_update(
+                    id=stmt.inserted.id,
+                    bot_id=stmt.inserted.bot_id,
+                    attempted_at=None,
+                )
+            else:
+                sqlite_stmt = sqlite_insert(table).values(values)
+                stmt = sqlite_stmt.on_conflict_do_update(
+                    index_elements=[table.c.node_id, table.c.user_id, table.c.email],
+                    set_={
+                        "id": sqlite_stmt.excluded.id,
+                        "bot_id": sqlite_stmt.excluded.bot_id,
+                        "attempted_at": None,
+                    },
+                )
+            db.execute(stmt)
+        try:
+            _commit_user(db, dbuser)
+        finally:
+            # A commit may succeed remotely while its acknowledgement is lost.
+            # A separate session will see either committed work or nothing.
+            from app.services.bot_access_delivery import schedule_ready_nodes
+
+            schedule_ready_nodes()
         return dbuser
 
 
@@ -586,7 +646,7 @@ def device_response(dbdevice: UserDevice) -> BotAccessDeviceResponse:
 
 
 def list_host_remarks(db: Session, bot: Bot) -> list[BotAccessHostResponse]:
-    panel_bot_count = crud.count_bots(db)
+    panel_bot_count = crud.count_host_access_bots(db)
     hosts = db.query(ProxyHost).order_by(ProxyHost.order.asc(), ProxyHost.id.asc()).all()
     remarks: list[BotAccessHostResponse] = []
     for host in hosts:

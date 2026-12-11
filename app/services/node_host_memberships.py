@@ -8,7 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 
 from app import logger
-from app.db.models import Bot, CascadeRoute, Node, ProxyHost
+from app.db import crud
+from app.db.models import Bot, CascadeRoute, Node, ProxyHost, User
 from app.models.host_injection import SELECTION_SECONDS
 from app.models.node import NodeHostInventory, NodeHostMembership, NodeHostRole, NodeHostSource, NodeRole
 from app.services.managed_host_routes import publishable
@@ -76,6 +77,7 @@ def _candidate(host, node_id, exits, lookup, incomplete):
         "injection": injection,
         "inbound": tag,
         "bots": host.bot_usernames,
+        "legacy_panel_access": bool(host.legacy_panel_access),
         "blocked": False,  # The configured pool precedes per-user usage limits and pins.
         "endpoints": endpoints,
         "configured": configured,
@@ -83,15 +85,24 @@ def _candidate(host, node_id, exits, lookup, incomplete):
     }
 
 
-def _compose_sources(catalog, usernames, active_inbounds, malformed):
+def _compose_sources(catalog, usernames, active_inbounds, malformed, *, bot_count=None, has_legacy=False):
     sources: dict[int, dict[int, set[NodeHostRole]]] = defaultdict(lambda: defaultdict(set))
     incomplete = set(malformed)
-    for username in usernames or [None]:
+    audiences = [(username, False) for username in usernames]
+    if not audiences or has_legacy:
+        audiences.append((None, has_legacy))
+    for username, legacy_user in audiences:
         allowed = [
             item
             for item in catalog
             if item["inbound"] in active_inbounds
-            and host_allowed_for_bot(item["bots"], username, panel_bot_count=len(usernames))
+            and host_allowed_for_bot(
+                item["bots"],
+                username,
+                panel_bot_count=len(usernames) if bot_count is None else bot_count,
+                legacy_user=legacy_user,
+                legacy_host=item.get("legacy_panel_access", False),
+            )
         ]
         valid = [item for item in allowed if item["host"]["id"] not in malformed]
         invalid = [item["host"] for item in allowed if item["host"]["id"] in malformed]
@@ -139,6 +150,7 @@ def get_node_host_memberships(db: Session, node_id: int, active_inbounds: set[st
                 ProxyHost.host_injection,
                 ProxyHost.client_config_id,
                 ProxyHost.balancer_nodes_source,
+                ProxyHost.legacy_panel_access,
             ),
             joinedload(ProxyHost.managed_route),
             selectinload(ProxyHost.nodes).load_only(Node.id, Node.address, Node.status),
@@ -160,7 +172,10 @@ def get_node_host_memberships(db: Session, node_id: int, active_inbounds: set[st
     malformed: set[int] = set()
     catalog = [_candidate(host, node_id, exits, lookup, malformed) for host in hosts]
     usernames = list(db.scalars(select(Bot.username))) if any(item["injection"] for item in catalog) else []
-    sources, incomplete = _compose_sources(catalog, usernames, active_inbounds, malformed)
+    has_legacy = db.query(User.id).filter(User.bot_id.is_(None), User.legacy_panel_access.is_(True)).first() is not None
+    sources, incomplete = _compose_sources(
+        catalog, usernames, active_inbounds, malformed, bot_count=crud.count_host_access_bots(db), has_legacy=has_legacy
+    )
 
     result = []
     remarks = {host.id: host.remark for host in hosts}

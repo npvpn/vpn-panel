@@ -2039,3 +2039,466 @@ def test_full_recovery_queue_rejects_mutation_before_commit(client, db, monkeypa
     assert error.value.status_code == 503
     assert db.query(User).filter_by(username="own_user").first() is None
     slots.release()
+
+
+def test_revoke_records_durable_node_obligation_in_same_transaction(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    pending = db.query(BotAccessRevocation).filter_by(node_id=101, user_id=user.id).all()
+    assert len(pending) == 1
+    assert pending[0].email == f"{user.id}.{user.username}"
+
+
+def test_pending_revocation_survives_worker_restart_and_clears_after_delivery(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    node_api = ProjectionClient("offline")
+    old = operations.user_projection(user).accounts["default-vless"]
+    node_api.users[("default-vless", old.email)] = old
+    bot_access.revoke_user_sub(db, user)
+    node = SimpleNamespace(
+        api=node_api, _started=True, _session_id="session", inbound_tags=[], _bot_access_runtime_tags={"default-vless"}
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+    assert node_api.users[("default-vless", old.email)].id != old.id
+
+
+def test_failed_recovery_does_not_forget_revocation(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    failed = ProjectionClient("unavailable")
+    failed.fail_add = 1
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            101: SimpleNamespace(
+                api=failed,
+                _started=True,
+                _session_id="session",
+                inbound_tags=[],
+                _bot_access_runtime_tags={"default-vless"},
+            )
+        },
+    )
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is False
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 1
+    assert drain_node(101, sessions) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_old_delivery_cannot_erase_newer_revocation(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    original_id = db.query(BotAccessRevocation.id).scalar()
+    api = ProjectionClient("ready")
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            101: SimpleNamespace(
+                api=api,
+                _started=True,
+                _session_id="session",
+                inbound_tags=[],
+                _bot_access_runtime_tags={"default-vless"},
+            )
+        },
+    )
+    original_project = bot_access.project_user_access
+
+    def concurrent_revocation(*args, **kwargs):
+        monkeypatch.setattr(bot_access, "project_user_access", original_project)
+        bot_access.revoke_user_sub(db, user)
+        return original_project(*args, **kwargs)
+
+    monkeypatch.setattr(bot_access, "project_user_access", concurrent_revocation)
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).filter_by(id=original_id).count() == 0
+    assert db.query(BotAccessRevocation).count() == 1
+    assert drain_node(101, sessions) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_rollback_revoke_does_not_leave_delivery_obligation(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    original_id = user.proxies[0].settings["id"]
+    with monkeypatch.context() as scoped:
+        scoped.setattr(db, "commit", lambda: (_ for _ in ()).throw(RuntimeError("commit failed")))
+        with pytest.raises(bot_access._CommitUncertain):
+            bot_access.revoke_user_sub(db, user)
+    db.rollback()
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+    assert db.query(User).filter_by(id=user.id).one().proxies[0].settings["id"] == original_id
+
+
+def test_recovery_removes_saved_email_when_user_id_was_reused(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    old = operations.user_projection(user).accounts["default-vless"]
+    bot_access.revoke_user_sub(db, user)
+    user.username = "replacement"
+    db.commit()
+    api = ProjectionClient("ready")
+    api.users[("default-vless", old.email)] = old
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            101: SimpleNamespace(
+                api=api,
+                _started=True,
+                _session_id="session",
+                inbound_tags=[],
+                _bot_access_runtime_tags={"default-vless"},
+            )
+        },
+    )
+    assert drain_node(101, sessionmaker(bind=db.get_bind())) is True
+    db.expire_all()
+    assert ("default-vless", old.email) not in api.users
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_failed_revocation_does_not_starve_later_users(client, db, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.flush()
+    now = datetime.utcnow()
+    for i in range(105):
+        db.add(
+            BotAccessRevocation(
+                node_id=101,
+                bot_id=1,
+                user_id=i + 1,
+                email=f"{i + 1}.user",
+                created_at=now + timedelta(microseconds=i),
+            )
+        )
+    db.commit()
+    node = SimpleNamespace(
+        api=ProjectionClient("ready"),
+        _started=True,
+        _session_id="session",
+        inbound_tags=[],
+        _bot_access_runtime_tags={"default-vless"},
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    delivered = []
+
+    def project(_bot_id, user_id, *_args, **_kwargs):
+        if user_id == 1:
+            return {(101, "default-vless")}
+        delivered.append(user_id)
+        return set()
+
+    monkeypatch.setattr(bot_access, "project_user_access", project)
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is False
+    assert drain_node(101, sessions) is False
+    db.expire_all()
+    assert 105 in delivered
+    assert [row.user_id for row in db.query(BotAccessRevocation).all()] == [1]
+
+
+def test_old_runtime_inbound_is_cleaned_even_after_tag_was_removed(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    old = operations.user_projection(user).accounts["default-vless"]
+    bot_access.revoke_user_sub(db, user)
+    api = ProjectionClient("ready")
+    api.users[("retired-tag", old.email)] = old
+    node = SimpleNamespace(
+        api=api,
+        _started=True,
+        _session_id="session",
+        inbound_tags=["default-vless"],
+        _bot_access_runtime_tags={"retired-tag"},
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    assert drain_node(101, sessionmaker(bind=db.get_bind())) is True
+    db.expire_all()
+    assert ("retired-tag", old.email) not in api.users
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_unknown_runtime_requires_full_sync_before_ack(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    node = SimpleNamespace(api=ProjectionClient("ready"), _started=True, _session_id="session", inbound_tags=[])
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    requested = []
+    monkeypatch.setattr(operations, "restart_node", lambda node_id, **kwargs: requested.append(node_id))
+    assert drain_node(101, sessionmaker(bind=db.get_bind())) is False
+    db.expire_all()
+    assert requested == [101] and db.query(BotAccessRevocation).count() == 1
+    node._bot_access_runtime_tags = {"default-vless"}
+    assert drain_node(101, sessionmaker(bind=db.get_bind())) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_unrecognized_config_does_not_repeat_restart_or_ack(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    bot_access.revoke_user_sub(db, user)
+    node = SimpleNamespace(api=ProjectionClient("ready"), _started=True, _session_id="session", inbound_tags=[])
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    requested = []
+
+    def restart(node_id, **_kwargs):
+        requested.append(node_id)
+        operations._remember_applied_inbounds(node, '{"inbounds":["unexpected"]}')
+
+    monkeypatch.setattr(operations, "restart_node", restart)
+    sessions = sessionmaker(bind=db.get_bind())
+    assert drain_node(101, sessions) is False
+    assert drain_node(101, sessions) is False
+    db.expire_all()
+    assert requested == [101] and db.query(BotAccessRevocation).count() == 1
+
+
+def test_soft_reconnect_schedules_durable_revocation_without_restart(client, db, monkeypatch):
+    from threading import Event
+
+    from app.db.models import BotAccessRevocation, Node
+    from app.models.node import NodeStatus
+    from app.services import bot_access_delivery
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051, status=NodeStatus.connecting))
+    db.commit()
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
+    api = ProjectionClient("offline")
+    old = operations.user_projection(user).accounts["default-vless"]
+    api.users[("default-vless", old.email)] = old
+    bot_access.revoke_user_sub(db, user)
+    node = SimpleNamespace(
+        api=api,
+        _started=True,
+        _session_id="session",
+        inbound_tags=[],
+        _bot_access_runtime_tags={"default-vless"},
+        try_restore=lambda: True,
+        get_version=lambda: "test",
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    sessions = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr(operations, "GetDB", sessions)
+    monkeypatch.setattr(operations, "_change_node_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(operations, "_cascade_kwargs", lambda *_args: {"role": "direct"})
+    monkeypatch.setattr(operations, "_blocked_user_ids", lambda *_args: set())
+    done = Event()
+    original_drain = bot_access_delivery.drain_node
+
+    def drain(node_id):
+        result = original_drain(node_id, sessions)
+        if result:
+            done.set()
+        return result
+
+    monkeypatch.setattr(bot_access_delivery, "drain_node", drain)
+    assert operations._connect_node_impl(101) is True
+    assert done.wait(5)
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+    assert api.users[("default-vless", old.email)].id != old.id
+
+
+def test_retired_tag_failure_with_concurrent_update_does_not_lose_debt(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services.bot_access_delivery import drain_node
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    old = operations.user_projection(user).accounts["default-vless"]
+    bot_access.revoke_user_sub(db, user)
+    api = ProjectionClient("ready")
+    api.users[("retired-tag", old.email)] = old
+    original_remove = api.remove_inbound_user
+    calls = []
+
+    def fail_once(**kwargs):
+        calls.append(kwargs["tag"])
+        if len(calls) == 1:
+            user.status = UserStatus.disabled
+            db.commit()
+            raise RuntimeError("network failure")
+        return original_remove(**kwargs)
+
+    monkeypatch.setattr(api, "remove_inbound_user", fail_once)
+    node = SimpleNamespace(
+        api=api,
+        _started=True,
+        _session_id="session",
+        inbound_tags=["default-vless"],
+        _bot_access_runtime_tags={"retired-tag"},
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    assert drain_node(101, sessionmaker(bind=db.get_bind())) is True
+    db.expire_all()
+    assert calls == ["retired-tag", "retired-tag"]
+    assert ("retired-tag", old.email) not in api.users
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_uncertain_commit_starts_durable_delivery(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.services import bot_access_delivery
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    old = operations.user_projection(user).accounts["default-vless"]
+    api = ProjectionClient("ready")
+    api.users[("retired-tag", old.email)] = old
+    node = SimpleNamespace(
+        api=api,
+        _started=True,
+        _session_id="session",
+        inbound_tags=["default-vless"],
+        _bot_access_runtime_tags={"retired-tag"},
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    sessions = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr(
+        bot_access_delivery, "schedule_ready_nodes", lambda: bot_access_delivery.drain_node(101, sessions)
+    )
+    commit = db.commit
+
+    def committed_but_ack_lost():
+        commit()
+        raise RuntimeError("commit acknowledgement lost")
+
+    monkeypatch.setattr(db, "commit", committed_but_ack_lost)
+    with pytest.raises(bot_access._CommitUncertain):
+        bot_access.revoke_user_sub(db, user)
+    db.expire_all()
+    assert ("retired-tag", old.email) not in api.users
+    assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_unknown_runtime_runs_real_restart_before_ack(client, db, monkeypatch):
+    from app.db.models import BotAccessRevocation, Node
+    from app.models.node import NodeStatus
+    from app.services import bot_access_delivery
+    from app.xray.node_operations import NodeOperationScheduler
+    from tests.test_node_operations import Executor
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051, status=NodeStatus.connected))
+    db.commit()
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
+    old = operations.user_projection(user).accounts["default-vless"]
+    bot_access.revoke_user_sub(db, user)
+    api = ProjectionClient("ready")
+    api.users[("retired-tag", old.email)] = old
+    restarted = []
+
+    def restart(*, config_json):
+        restarted.append(config_json)
+        api.users.clear()
+
+    node = SimpleNamespace(
+        api=api, _started=True, _session_id="session", connected=True, inbound_tags=[], restart=restart
+    )
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    sessions = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr(operations, "GetDB", sessions)
+    monkeypatch.setattr(operations, "_cascade_kwargs", lambda *_args: {"role": "direct"})
+    monkeypatch.setattr(operations, "_blocked_user_ids", lambda *_args: set())
+    monkeypatch.setattr(
+        operations, "node_config_json", lambda *_args: '{"inbounds":[{"protocol":"vless","tag":"default-vless"}]}'
+    )
+    executor = Executor()
+    scheduler = NodeOperationScheduler(executor, operations._execute_node_operation, lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: scheduler)
+    scheduled = []
+    monkeypatch.setattr(bot_access_delivery, "schedule_node", lambda node_id: scheduled.append(node_id))
+    assert bot_access_delivery.drain_node(101, sessions) is False
+    assert len(executor.jobs) == 1
+    executor.run()
+    assert len(restarted) == 1 and scheduled == [101]
+    assert node._bot_access_runtime_tags == {"default-vless"}
+    assert bot_access_delivery.drain_node(101, sessions) is True
+    db.expire_all()
+    assert db.query(BotAccessRevocation).count() == 0
+    assert ("retired-tag", old.email) not in api.users
+    assert api.users[("default-vless", old.email)].id != old.id

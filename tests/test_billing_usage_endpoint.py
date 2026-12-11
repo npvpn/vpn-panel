@@ -139,11 +139,14 @@ def test_collects_four_values_for_a_bot(db, seeded):
     assert rows == [
         {
             "bot_username": "AppleGurruBot",
+            "source_bot_id": None,
+            "external_bot": False,
             "rented_hosts": 1,
             "rented_host_remarks": ["🇪🇺 [Белый список] #1"],
             "regular_rented_hosts": 1,
             "bs_rented_hosts": 0,
             "devices_active": 2,
+            "subscriptions_active": 1,
             "bs_bytes": 140,
         }
     ]
@@ -201,15 +204,13 @@ def test_host_with_unset_disabled_flag_is_still_billed(db, seeded):
     assert rows[0]["rented_host_remarks"] == ["🇪🇺 [Белый список] #1"]
 
 
-def test_bot_without_anything_is_absent_from_response(db, seeded):
-    """Бот без данных не приходит с нулями: отличать «ноль» от «нет записи»
-    должен вызывающий, иначе ноль прочтётся как «трафика не было»."""
+def test_bot_without_anything_has_explicit_zero_subscription_count(db, seeded):
     db.add(Bot(username="EmptyBot"))
     db.commit()
 
     rows = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
 
-    assert [r["bot_username"] for r in rows] == ["AppleGurruBot"]
+    assert {r["bot_username"]: r["subscriptions_active"] for r in rows}["EmptyBot"] == 0
 
 
 def test_period_is_half_open(db, seeded):
@@ -333,4 +334,119 @@ def test_bot_with_only_nonbillable_traffic_and_nothing_else_is_absent(db, seeded
 
     rows = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
 
-    assert "LonelyPartnerBot" not in [r["bot_username"] for r in rows]
+    assert next(r for r in rows if r["bot_username"] == "LonelyPartnerBot")["bs_bytes"] == 0
+
+
+def test_active_subscriptions_include_valid_panel_users_and_zero_counts(db):
+    from time import time
+
+    from app.models.user import UserStatus
+
+    bot = Bot(username="external")
+    empty = Bot(username="empty")
+    db.add_all([bot, empty])
+    db.flush()
+    db.add_all(
+        [
+            User(username="active", bot_id=bot.id, status=UserStatus.active, expire=int(time()) + 3600),
+            User(username="unlimited", bot_id=bot.id, status=UserStatus.active, expire=None),
+            User(username="expired", bot_id=bot.id, status=UserStatus.active, expire=int(time()) - 1),
+            User(username="disabled", bot_id=bot.id, status=UserStatus.disabled, expire=None),
+        ]
+    )
+    db.commit()
+    rows = {r["bot_username"]: r for r in collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))}
+    assert rows["external"]["subscriptions_active"] == 2
+    assert rows["empty"]["subscriptions_active"] == 0
+
+
+def test_first_external_bot_preserves_only_existing_legacy_location_access(db):
+    from app.db import crud
+    from app.services import managed_settings
+    from app.xray.host_addresses import host_allowed_for_bot
+
+    inbound = ProxyInbound(tag="legacy")
+    legacy = User(username="legacy")
+    db.add_all([inbound, legacy])
+    db.flush()
+    host = ProxyHost(remark="old", address="1.1.1.1", inbound=inbound)
+    db.add(host)
+    db.commit()
+    managed_settings.apply_managed_bot_push(
+        db,
+        managed_settings.BOT_SETTINGS_KEY,
+        42,
+        data={
+            "username": "outside_bot",
+            "external_bot": True,
+            "bot_url": "",
+            "web_url": "",
+            "sub_support_url": "",
+            "sub_subscription_domain": "",
+        },
+        version="v1",
+        source="admin",
+    )
+    db.refresh(legacy)
+    db.refresh(host)
+    assert legacy.bot_id is None and legacy.legacy_panel_access
+    assert host.legacy_panel_access
+    count = crud.count_host_access_bots(db)
+    assert count == 2
+    assert host_allowed_for_bot(
+        host.bot_usernames,
+        None,
+        panel_bot_count=count,
+        legacy_user=legacy.legacy_panel_access,
+        legacy_host=host.legacy_panel_access,
+    )
+    assert not host_allowed_for_bot(host.bot_usernames, "outside_bot", panel_bot_count=count)
+    assert not host_allowed_for_bot([], None, panel_bot_count=count, legacy_user=True, legacy_host=False)
+
+
+def test_adding_second_bot_does_not_give_external_bot_legacy_hosts(db):
+    from app.services import managed_settings
+
+    inbound = ProxyInbound(tag="legacy")
+    db.add_all([inbound, User(username="legacy")])
+    db.flush()
+    host = ProxyHost(remark="old", address="1.1.1.1", inbound=inbound)
+    db.add(host)
+    db.commit()
+    payload = {"bot_url": "", "web_url": "", "sub_support_url": "", "sub_subscription_domain": ""}
+    managed_settings.apply_managed_bot_push(
+        db,
+        managed_settings.BOT_SETTINGS_KEY,
+        42,
+        data={**payload, "username": "outside_bot", "external_bot": True},
+        version="v1",
+        source="admin",
+    )
+    managed_settings.apply_managed_bot_push(
+        db,
+        managed_settings.BOT_SETTINGS_KEY,
+        43,
+        data={**payload, "username": "second_bot"},
+        version="v1",
+        source="admin",
+    )
+    db.refresh(host)
+    assert "outside_bot" not in host.bot_usernames
+
+
+def test_usage_exposes_source_identity_and_real_bot_type(db):
+    from app.models.billing import BotUsage
+
+    db.add_all(
+        [
+            Bot(username="platform", source_bot_id=42, external_bot=False),
+            Bot(username="external", source_bot_id=43, external_bot=True),
+        ]
+    )
+    db.commit()
+    rows = {
+        r["bot_username"]: BotUsage.model_validate(r).model_dump()
+        for r in collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
+    }
+    assert (rows["platform"]["source_bot_id"], rows["platform"]["external_bot"]) == (42, False)
+    assert (rows["external"]["source_bot_id"], rows["external"]["external_bot"]) == (43, True)

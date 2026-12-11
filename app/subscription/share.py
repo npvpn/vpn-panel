@@ -460,6 +460,7 @@ def setup_format_variables(extra_data: dict) -> dict:
             "STATUS_EMOJI": status_emoji,
             "STATUS_TEXT": status_text,
             "BOT_USERNAME": extra_data.get("bot_username"),
+            "LEGACY_PANEL_ACCESS": extra_data.get("legacy_panel_access", False),
         },
     )
 

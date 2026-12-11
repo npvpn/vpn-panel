@@ -25,7 +25,7 @@ sys.modules.setdefault("app.subscription.share", _share_stub)
 
 from app.db import get_db
 from app.db.base import Base
-from app.db.models import Bot, BotSettings, ManagedSetting, User
+from app.db.models import Bot, BotAccessRevokedSource, BotSettings, ManagedSetting, ProxyHost, User
 from app.services import bot_access
 from app.services import managed_settings as svc
 from app.services.bot_access import require_bot_access
@@ -45,7 +45,14 @@ def db():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(
         engine,
-        tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
+        tables=[
+            Bot.__table__,
+            BotSettings.__table__,
+            ManagedSetting.__table__,
+            User.__table__,
+            ProxyHost.__table__,
+            BotAccessRevokedSource.__table__,
+        ],
     )
     session = sessionmaker(bind=engine)()
     try:
@@ -140,7 +147,14 @@ def test_pending_expires_while_waiting_for_promotion_lock(tmp_path, monkeypatch)
     engine = create_engine(f"sqlite:///{tmp_path / 'lock-expiration.sqlite3'}")
     Base.metadata.create_all(
         engine,
-        tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
+        tables=[
+            Bot.__table__,
+            BotSettings.__table__,
+            ManagedSetting.__table__,
+            User.__table__,
+            ProxyHost.__table__,
+            BotAccessRevokedSource.__table__,
+        ],
     )
     sessions = sessionmaker(bind=engine)
     with sessions() as session:
@@ -340,7 +354,14 @@ def test_concurrent_pending_bearers_both_authenticate_and_promote_once(tmp_path)
     engine = create_engine(f"sqlite:///{tmp_path / 'rotation.sqlite3'}")
     Base.metadata.create_all(
         engine,
-        tables=[Bot.__table__, BotSettings.__table__, ManagedSetting.__table__, User.__table__],
+        tables=[
+            Bot.__table__,
+            BotSettings.__table__,
+            ManagedSetting.__table__,
+            User.__table__,
+            ProxyHost.__table__,
+            BotAccessRevokedSource.__table__,
+        ],
     )
     sessions = sessionmaker(bind=engine)
     with sessions() as session:

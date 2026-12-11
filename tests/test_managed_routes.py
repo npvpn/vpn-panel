@@ -656,3 +656,37 @@ def test_bot_scoped_managed_settings_require_sudo(monkeypatch, method, is_sudo):
             push.assert_called_once_with(db, "bot_settings", 42, **payload)
             read.assert_not_called()
             update_hosts.assert_called_once_with()
+
+
+@pytest.mark.parametrize("is_sudo", [False, True])
+def test_revoke_external_bot_requires_sudo_and_confirms_source_id(monkeypatch, is_sudo):
+    import importlib.util
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.models.admin import Admin, oauth2_scheme
+
+    spec = importlib.util.spec_from_file_location(
+        "managed_revoke_auth", Path(__file__).parents[1] / "app/routers/managed.py"
+    )
+    managed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(managed)
+    app = FastAPI()
+    app.include_router(managed.router)
+    db = object()
+    app.dependency_overrides[managed.get_db] = lambda: db
+    app.dependency_overrides[oauth2_scheme] = lambda: "token"
+    monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=is_sudo))
+    revoke = Mock(return_value=True)
+    monkeypatch.setattr(managed.svc, "revoke_external_bot", revoke)
+    with TestClient(app) as client:
+        response = client.post("/api/managed/bot-settings/bots/42/revoke")
+    if is_sudo:
+        assert response.status_code == 200 and response.json() == {"source_bot_id": 42, "revoked": True}
+        revoke.assert_called_once_with(db, 42)
+    else:
+        assert response.status_code == 403
+        revoke.assert_not_called()

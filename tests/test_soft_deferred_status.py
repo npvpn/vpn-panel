@@ -148,6 +148,7 @@ def test_soft_connect_adopts_saved_session_and_does_not_start_core():
         patch.object(operations, "node_config_json", return_value="{}"),
         patch.object(operations, "_cascade_kwargs", return_value={"role": "direct"}),
         patch.object(operations, "_blocked_user_ids", return_value=set()),
+        patch("app.services.bot_access_delivery.schedule_node") as schedule_delivery,
     ):
         sem.acquire = MagicMock()
         sem.release = MagicMock()
@@ -164,6 +165,7 @@ def test_soft_connect_adopts_saved_session_and_does_not_start_core():
     node.connect.assert_not_called()
     node.start.assert_not_called()
     node.restart.assert_not_called()
+    schedule_delivery.assert_called_once_with(6)
 
 
 def _run_soft_deferred(dbnode, node, status_calls):

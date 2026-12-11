@@ -82,6 +82,8 @@ def prepare_candidates(
                     allowed_bot_usernames,
                     user_bot_username,
                     panel_bot_count=panel_bot_count,
+                    legacy_user=bool(format_variables.get("LEGACY_PANEL_ACCESS")),
+                    legacy_host=bool(host.get("legacy_panel_access")),
                 ):
                     continue
 

@@ -659,6 +659,12 @@ def count_bots(db: Session) -> int:
     return int(db.query(func.count(Bot.id)).scalar() or 0)
 
 
+def count_host_access_bots(db: Session) -> int:
+    """A sole external bot never inherits implicit access to every host."""
+    bots: list[Any] = db.query(Bot.id, Bot.external_bot).limit(2).all()
+    return 2 if len(bots) == 1 and bots[0].external_bot else len(bots)
+
+
 def bind_all_hosts_to_only_bot(db: Session, *, existing_bots: list[Bot] | None = None) -> None:
     """Записать неявный доступ единственного бота, прежде чем появится второй.
 
@@ -667,7 +673,7 @@ def bind_all_hosts_to_only_bot(db: Session, *, existing_bots: list[Bot] | None =
     rented_at не заполняется и уже стоящие отметки не сдвигаются.
     """
     bots = existing_bots if existing_bots is not None else db.query(Bot).all()
-    if len(bots) != 1:
+    if len(bots) != 1 or bots[0].external_bot:
         return
     only = bots[0]
     linked_ids: Query[Row[int]] = db.query(host_bot_association.c.host_id).filter(

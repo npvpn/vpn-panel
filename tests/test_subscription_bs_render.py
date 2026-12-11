@@ -1042,3 +1042,28 @@ for _module_name, _original_module in _original_lightweight_modules.items():
         sys.modules.pop(_module_name, None)
     else:
         sys.modules[_module_name] = _original_module
+
+
+def test_legacy_user_render_keeps_old_location_without_exposing_it_to_external_bot(xray_stub, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "app.models.user", types.SimpleNamespace(UserStatus=types.SimpleNamespace(on_hold="on_hold"))
+    )
+    host = _host("legacy.example", remark="Legacy")
+    host["legacy_panel_access"] = True
+    host["bot_usernames"] = []
+    xray_stub([host])
+    monkeypatch.setattr(share.xray, "panel_bot_count", 2, raising=False)
+    protocol = _Protocol()
+
+    def render(bot_username, legacy):
+        variables = share.setup_format_variables(
+            {"username": "user", "bot_username": bot_username, "legacy_panel_access": legacy, "used_traffic": 0}
+        )
+        conf = _FakeConf()
+        share.process_inbounds_and_tags(
+            inbounds={protocol: [BS_TAG]}, proxies={protocol: _ProxySettings()}, format_variables=variables, conf=conf
+        )
+        return conf.calls
+
+    assert len(render(None, True)) == 1
+    assert not render("outside_bot", False)

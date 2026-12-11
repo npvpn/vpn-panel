@@ -163,7 +163,9 @@ class LocationComposition(BaseModel):
 
 def list_pinnable_hosts(db: Session, dbuser: User) -> list[PinnableHost]:
     blocked = crud.get_blocked_bs_node_ids(db, cast(int, dbuser.id))
-    locations = location_members(db, dbuser.bot_username, _visible_inbound_tags(dbuser), blocked)
+    locations = location_members(
+        db, dbuser.bot_username, _visible_inbound_tags(dbuser), blocked, legacy_user=bool(dbuser.legacy_panel_access)
+    )
     result = []
     for location in locations:
         if not location.node_based and not location.composite:
@@ -202,13 +204,21 @@ def validate_pin_targets(db: Session, dbuser: User, payload: PinCreate) -> None:
 
 
 def location_members(
-    db: Session, bot_username: str | None, tags: set[str], blocked: set[int], *, inspect_host_id: int | None = None
+    db: Session,
+    bot_username: str | None,
+    tags: set[str],
+    blocked: set[int],
+    *,
+    inspect_host_id: int | None = None,
+    legacy_user: bool = False,
 ) -> list[LocationComposition]:
     """Resolve current permissions before selectors, as in subscription rendering.
     The sudo host inspector also compares the saved configuration before bot restrictions.
     """
     catalog = _location_catalog(db, tags)
-    return _audience_locations(catalog, bot_username, blocked, crud.count_bots(db), inspect_host_id)
+    return _audience_locations(
+        catalog, bot_username, blocked, crud.count_host_access_bots(db), inspect_host_id, legacy_user
+    )
 
 
 def _location_catalog(db, tags):
@@ -255,6 +265,7 @@ def _location_catalog(db, tags):
                 "injection": injection,
                 "endpoints": members,
                 "bots": host.bot_usernames,
+                "legacy_panel_access": bool(host.legacy_panel_access),
                 "inbound": host.inbound_tag,
                 "node_based": addresses_from_nodes(host),
                 "nodes": {n.id for n in visible_nodes(host)},
@@ -263,14 +274,20 @@ def _location_catalog(db, tags):
     return candidates
 
 
-def _audience_locations(catalog, bot_username, blocked, bot_count, inspect_host_id=None):
+def _audience_locations(catalog, bot_username, blocked, bot_count, inspect_host_id=None, legacy_user=False):
     from app.subscription.host_candidates import compose_endpoints
     from app.xray.host_injection import InjectionError
 
     candidates = [
         dict(
             item,
-            allowed=host_allowed_for_bot(item["bots"], bot_username, panel_bot_count=bot_count),
+            allowed=host_allowed_for_bot(
+                item["bots"],
+                bot_username,
+                panel_bot_count=bot_count,
+                legacy_user=legacy_user,
+                legacy_host=item.get("legacy_panel_access", False),
+            ),
             blocked=bool(blocked & item["nodes"]),
         )
         for item in catalog
@@ -368,7 +385,7 @@ class _HistoryScope:
 def _build_scope(db: Session, user_id: int, first_day: int, last_day: int) -> _HistoryScope:
     dbuser = db.query(User).filter(User.id == user_id).first()
     user_bot_username = dbuser.bot_username if dbuser else None
-    panel_bot_count = crud.count_bots(db)
+    panel_bot_count = crud.count_host_access_bots(db)
     # reconstruct вызывается только для валидированного юзера (роутер гарантирует
     # существование через get_validated_user) — dbuser is None защитный краевой случай,
     # а не ожидаемый путь. При нём фильтр по инбаундам не применяем вовсе
@@ -389,7 +406,13 @@ def _build_scope(db: Session, user_id: int, first_day: int, last_day: int) -> _H
         host
         for host in all_hosts
         if host_available(host)
-        and host_allowed_for_bot(host.bot_usernames, user_bot_username, panel_bot_count=panel_bot_count)
+        and host_allowed_for_bot(
+            host.bot_usernames,
+            user_bot_username,
+            panel_bot_count=panel_bot_count,
+            legacy_user=bool(dbuser and dbuser.legacy_panel_access),
+            legacy_host=bool(host.legacy_panel_access),
+        )
         and (dbuser is None or host.inbound_tag in visible_tags)
     ]
     classify = composition_classifier(db)
