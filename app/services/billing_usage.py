@@ -69,6 +69,7 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
                 host_bot_association.c.rented_at.isnot(None),
                 ProxyHost.is_placeholder.is_(False),
                 ProxyHost.is_disabled.is_not(True),
+                ProxyHost.is_hidden.is_(False),
             )
             .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes))
         )
