@@ -44,19 +44,37 @@ const kinds = [
 ];
 for (const [url, kind] of kinds) assert.equal(state.installLinkKind(url), kind, url);
 
-const app = {
+const appleStoreAndSite = {
   name: 'Happ Proxy',
   install: [
     { region: 'ru', url: 'https://happ.info/' },
     { region: 'global', url: 'https://apps.apple.com/us/app/happ/id1' },
-    { region: 'default', url: files[0] },
   ],
 };
-assert.equal(state.installButtonLabel(app, app.install[0], 'site'), 'Сайт Happ Proxy');
-assert.equal(state.installButtonLabel(app, app.install[1], 'store'), 'Happ Proxy (другие страны)');
-assert.equal(state.installButtonLabel(app, { region: 'ru', url: files[0] }, 'file'), 'Скачать Happ Proxy');
-assert.equal(state.siteLinkAsIcon(app).url, 'https://happ.info/');
-assert.deepEqual(state.installButtons(app).map((link) => link.url), [app.install[1].url, files[0]]);
+assert.equal(state.installButtonLabel(appleStoreAndSite, appleStoreAndSite.install[0], 'site'), 'Сайт Happ Proxy');
+assert.equal(state.installButtonLabel(appleStoreAndSite, appleStoreAndSite.install[1], 'store'), 'Happ Proxy (другие страны)');
+assert.equal(state.siteLinkAsIcon(appleStoreAndSite).url, 'https://happ.info/');
+assert.deepEqual(
+  state.installButtons(appleStoreAndSite).map((link) => link.url),
+  [appleStoreAndSite.install[1].url],
+);
+
+const appleFileAndSite = {
+  name: 'Happ Proxy',
+  install: [
+    { region: 'ru', url: 'https://happ.info/' },
+    { region: 'global', url: files[0] },
+  ],
+};
+assert.equal(state.installButtonLabel(appleFileAndSite, appleFileAndSite.install[1], 'file'), 'Скачать Happ Proxy');
+assert.equal(state.siteLinkAsIcon(appleFileAndSite).url, 'https://happ.info/');
+
+const windowsFile = {
+  name: 'Happ Proxy',
+  install: [{ region: 'default', url: files[0] }],
+};
+assert.equal(state.siteLinkAsIcon(windowsFile), null);
+assert.equal(state.installButtonLabel(windowsFile, windowsFile.install[0], 'file'), 'Скачать Happ Proxy');
 
 const onlySite = { name: 'Incy', install: [{ region: 'ru', url: 'https://incy.cc/' }] };
 assert.equal(state.siteLinkAsIcon(onlySite), null);

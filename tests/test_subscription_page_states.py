@@ -243,21 +243,14 @@ def test_subscription_mac_download_behavior():
     assert result.returncode == 0, result.stderr
 
 
-def test_platform_chips_keep_store_look_and_mark_file_downloads():
-    """NPVPN-2528: название клиента и действие находятся в одной ссылке."""
-    html = _render("index.html")
-    mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
-    chips_start = html.index('x-if="primaryApps.length &&', mac_start)
-    chips_end = html.index("Добавьте ключ", chips_start)
-    chips = html[chips_start:chips_end]
-    alternatives = chips[chips.index("Также подойдут") :]
-    assert 'x-for="link in installButtons(app)"' in alternatives
-    assert 'x-data="{ kind: installLinkKind(link.url) }"' in alternatives
-    assert ':href="link.url"' in alternatives
-    assert ':href="siteLinkAsIcon(app).url"' in alternatives
+def _assert_install_chip_bindings(html: str) -> None:
+    assert 'x-for="link in installButtons(app)"' in html
+    assert 'x-data="{ kind: installLinkKind(link.url) }"' in html
+    assert ':href="link.url"' in html
+    assert ':href="siteLinkAsIcon(app).url"' in html
 
-    link_start = alternatives.index('class="app-chip app-chip--platform"')
-    link = alternatives[link_start : alternatives.index("</a>", link_start)]
+    link_start = html.index('class="app-chip app-chip--platform"')
+    link = html[link_start : html.index("</a>", link_start)]
     file_block = link[link.index("kind === 'file'") : link.index("kind === 'site'")]
     site_block = link[link.index("kind === 'site'") :]
 
@@ -266,6 +259,20 @@ def test_platform_chips_keep_store_look_and_mark_file_downloads():
     assert "selectClient(app)" in link
     assert "M12 3v12" in file_block
     assert "M12 3v12" not in site_block
+
+
+def test_platform_chips_keep_store_look_and_mark_file_downloads():
+    """NPVPN-2528: название клиента и действие находятся в одной ссылке."""
+    html = _render("index.html")
+    marker = "x-if=\"primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'\""
+    primary_start = html.index(marker)
+    download_card = html.rfind("Скачайте приложение", 0, primary_start)
+    assert download_card != -1
+    section = html[primary_start : html.index("Добавьте ключ", primary_start)]
+    alternatives_at = section.index("Также подойдут")
+
+    _assert_install_chip_bindings(section[:alternatives_at])
+    _assert_install_chip_bindings(section[alternatives_at:])
 
 
 @pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
