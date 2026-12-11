@@ -1,0 +1,79 @@
+"""Aggregated device-limit metrics for Prometheus."""
+
+from datetime import UTC, datetime
+from threading import Lock
+
+from prometheus_client import REGISTRY
+from prometheus_client.core import GaugeMetricFamily
+from sqlalchemy import case, func, select
+
+from app.db.models import User, UserDevice
+
+
+def collect_counts(db):
+    per_user = (
+        select(
+            User.bot_id.label("bot_id"),
+            User.device_limit.label("device_limit"),
+            func.count(UserDevice.id).label("devices"),
+        )
+        .outerjoin(UserDevice, (UserDevice.user_id == User.id) & (UserDevice.status == "active"))
+        .group_by(User.id, User.bot_id, User.device_limit)
+        .subquery()
+    )
+    rows = db.execute(
+        select(
+            per_user.c.bot_id,
+            func.sum(per_user.c.devices),
+            func.sum(
+                case(
+                    (per_user.c.device_limit > 0, case((per_user.c.devices > per_user.c.device_limit, 1), else_=0)),
+                    else_=0,
+                )
+            ),
+        ).group_by(per_user.c.bot_id)
+    ).all()
+    return {
+        str(bot_id) if bot_id is not None else "unassigned": (int(devices), int(exceeded))
+        for bot_id, devices, exceeded in rows
+    }
+
+
+_lock = Lock()
+_snapshot: dict[str, tuple[int, int]] = {}
+_last_success = 0.0
+
+
+def refresh():
+    from app.db import GetDB
+
+    with GetDB() as db:
+        counts = collect_counts(db)
+    global _snapshot, _last_success
+    with _lock:
+        _snapshot = counts
+        _last_success = datetime.now(UTC).timestamp()
+
+
+class DeviceMetricsCollector:
+    def collect(self):
+        with _lock:
+            counts = _snapshot.copy()
+            last_success = _last_success
+        active = GaugeMetricFamily("marzban_devices_active", "Active registered devices", labels=["bot_id"])
+        exceeded = GaugeMetricFamily(
+            "marzban_users_device_limit_exceeded", "Users above their device limit", labels=["bot_id"]
+        )
+        for bot_id, (devices, users) in counts.items():
+            active.add_metric([bot_id], devices)
+            exceeded.add_metric([bot_id], users)
+        yield active
+        yield exceeded
+        yield GaugeMetricFamily(
+            "marzban_device_metrics_last_success_timestamp_seconds",
+            "Last successful device metrics refresh",
+            value=last_success,
+        )
+
+
+REGISTRY.register(DeviceMetricsCollector())
