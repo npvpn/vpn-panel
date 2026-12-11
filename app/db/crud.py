@@ -2363,7 +2363,10 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool =
     if current is None:
         raise NodeNotFoundError()
     dbnode = current
-    check_cascade_transports(modify.cascade_routes)
+    if modify.cascade_routes is None and (modify.role or dbnode.role) == NodeRole.entry:
+        check_cascade_transports(dbnode.cascade_routes)
+    else:
+        check_cascade_transports(modify.cascade_routes)
     prepare_node_apply(dbnode)
     check_node_edit(db, dbnode, modify)
     if any(

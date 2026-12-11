@@ -143,6 +143,23 @@ def test_catalog_edit_cannot_add_tcp_finalmask_to_active_xhttp_cascade(nodes):
         validate_managed_bindings(db, config)
 
 
+def test_reenabling_entry_checks_saved_routes_and_allows_clearing_them(nodes, monkeypatch):
+    db, entry, exit_node = nodes
+    route = CascadeRouteModel(exit_node_id=exit_node.id, entry_inbound_tag="entry", cascade_inbound_tag="exit")
+    crud.update_node(db, entry, NodeModify(role="direct", cascade_routes=[route]))
+    config = {"inbounds": [{"tag": "exit", "streamSettings": {"network": "xhttp", "finalmask": {"tcp": [{}]}}}]}
+    validate_managed_bindings(db, config)
+    monkeypatch.setattr(operations.xray, "config", config, raising=False)
+
+    with pytest.raises(RouteNodeConflict, match="TCP FinalMask.*exit"):
+        crud.update_node(db, entry, NodeModify(role="entry"))
+
+    assert entry.role == "direct"
+    assert len(entry.cascade_routes) == 1
+    crud.update_node(db, entry, NodeModify(role="entry", cascade_routes=[]))
+    assert entry.role == "entry" and not entry.cascade_routes
+
+
 @pytest.mark.parametrize("network,settings_key", [("xhttp", "xhttpSettings"), ("splithttp", "splithttpSettings")])
 def test_xhttp_route_uses_catalog_transport_for_both_sides(nodes, monkeypatch, network, settings_key):
     db, entry, exit_node = nodes
