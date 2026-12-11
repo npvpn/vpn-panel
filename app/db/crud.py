@@ -1222,15 +1222,6 @@ def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | Non
     return False
 
 
-def _hard_mode_blocks_new_device(db: Session, dbuser: User, *, hard_mode: bool) -> bool:
-    if not hard_mode:
-        return False
-    limit = dbuser.device_limit
-    if not limit:
-        return False
-    return count_user_devices(db, dbuser) >= int(limit)
-
-
 def get_user_device(db: Session, dbuser: User, device_id: int) -> UserDevice | None:
     return db.query(UserDevice).filter(UserDevice.user_id == dbuser.id, UserDevice.id == device_id).first()
 
@@ -1354,8 +1345,6 @@ def register_user_device(
                 db.commit()
                 return True, False
             return False, True
-        if _hard_mode_blocks_new_device(db, dbuser, hard_mode=hard_mode):
-            return False, False
         dbdevice = UserDevice(
             user_id=dbuser.id,
             hwid=UNKNOWN_DEVICE_HWID,
@@ -1379,9 +1368,6 @@ def register_user_device(
         _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
         db.commit()
         return True, False
-
-    if _hard_mode_blocks_new_device(db, dbuser, hard_mode=hard_mode):
-        return False, False
 
     dbdevice = UserDevice(
         user_id=dbuser.id,
