@@ -279,7 +279,13 @@ def on_shutdown():
 def validation_exception_handler(request: Request, exc: RequestValidationError):
     details = {}
     for error in exc.errors():
-        details[error["loc"][-1]] = error.get("msg")
+        location = error["loc"]
+        if tuple(location[:2]) == ("body", "cascade_routes") and location[-1] == "exit_address":
+            # React Hook Form needs the row index to attach an error to this field.
+            field = ".".join(map(str, location[1:]))
+        else:
+            field = location[-1]
+        details[field] = error.get("msg")
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content=jsonable_encoder({"detail": details}),

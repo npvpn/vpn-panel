@@ -90,6 +90,18 @@ def api_contract():
     invalid = client.post("/api/user", json={"username": "!", "proxies": {}})
     assert invalid.status_code == 422, invalid.text
     assert "username" in invalid.json()["detail"]
+    route = {"entry_inbound_tag": "entry", "exit_node_id": 1, "cascade_inbound_tag": "exit"}
+    invalid_route = client.post(
+        "/api/node",
+        json={
+            "name": "Entry",
+            "address": "192.0.2.1",
+            "role": "entry",
+            "cascade_routes": [route, {**route, "exit_address": "example.org:443"}],
+        },
+    )
+    assert invalid_route.status_code == 422, invalid_route.text
+    assert set(invalid_route.json()["detail"]) == {"cascade_routes.1.exit_address"}
     client.close()
 
 

@@ -26,6 +26,7 @@ dependencies = [
     "grpcio-tools==1.85.3",
     "grpcio==1.85.3",
     "httptools==0.9.0",
+    "idna==3.18",
     "jdatetime==6.1.1",
     "passlib==1.7.4",
     "psutil==7.2.2",

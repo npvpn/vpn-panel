@@ -2,11 +2,50 @@
 
 from sqlalchemy import delete, or_, select, update
 
-from app.db.models import ManagedRoute, ManagedRouteOperation, ProxyHost
+from app import xray
+from app.db.models import CascadeRoute, ManagedRoute, ManagedRouteOperation, Node, ProxyHost
+from app.models.node import NodeRole
+from app.xray.cascade_config import XHTTP_NETWORKS
 
 
 class RouteNodeConflict(ValueError):
     pass
+
+
+def _xhttp_tcp_finalmask_tags(config):
+    tags = set()
+    for inbound in config.get("inbounds") or []:
+        stream = inbound.get("streamSettings") or {}
+        mask = stream.get("finalmask", stream.get("finalMask")) or {}
+        if stream.get("network") in XHTTP_NETWORKS and isinstance(mask, dict) and mask.get("tcp"):
+            tags.add(inbound["tag"])
+    return tags
+
+
+def _reject_masked_cascade_tags(tags):
+    if tags:
+        raise RouteNodeConflict(f"TCP FinalMask несовместим с XHTTP-каскадом на инбаундах {', '.join(sorted(tags))}")
+
+
+def check_cascade_transports(routes):
+    config = getattr(xray, "config", None)
+    if routes and isinstance(config, dict):
+        exit_tags = {route.cascade_inbound_tag for route in routes}
+        _reject_masked_cascade_tags(exit_tags & _xhttp_tcp_finalmask_tags(config))
+
+
+def check_cascade_catalog(db, config):
+    masked_tags = _xhttp_tcp_finalmask_tags(config)
+    if masked_tags:
+        _reject_masked_cascade_tags(
+            set(
+                db.scalars(
+                    select(CascadeRoute.cascade_inbound_tag)
+                    .join(Node, CascadeRoute.entry_node_id == Node.id)
+                    .where(Node.role == NodeRole.entry, CascadeRoute.cascade_inbound_tag.in_(masked_tags))
+                )
+            )
+        )
 
 
 def _dependencies(db, node_id):

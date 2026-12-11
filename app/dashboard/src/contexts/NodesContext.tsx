@@ -77,6 +77,7 @@ export const NodeSchema = z.object({
         exit_node_id: z.number().min(1),
         entry_inbound_tag: z.string().min(1),
         cascade_inbound_tag: z.string().min(1),
+        exit_address: z.string().nullable().optional(),
       })
     )
     .optional(),

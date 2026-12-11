@@ -69,7 +69,8 @@ def add_node(
 ):
     """Add a new node to the database and optionally add it as a host."""
     try:
-        dbnode = crud.create_node(db, new_node)
+        with _node_conflict():
+            dbnode = crud.create_node(db, new_node)
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail=f'Node "{new_node.name}" already exists')
