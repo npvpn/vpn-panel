@@ -156,15 +156,25 @@ def test_new_hwid_at_limit_soft_adds_overlay(db):
     assert get_user_device_by_hwid(db, dbuser, "hwid-new") is not None
 
 
-def test_new_hwid_at_limit_hard_does_not_add(db):
+def test_new_hwid_at_limit_hard_registers_and_blocks(db):
     for i in range(4):
         _add_device(db, f"hwid-{i}", minutes=i)
     dbuser = _user(db)
     user, limited, hard, unsupported = _resolve(db, dbuser, "hwid-new", hard_mode=True)
     assert (limited, hard, unsupported) == (True, True, False)
     assert user.proxies == {}
-    assert count_user_devices(db, dbuser) == 4
-    assert get_user_device_by_hwid(db, dbuser, "hwid-new") is None
+    assert count_user_devices(db, dbuser) == 5
+    assert get_user_device_by_hwid(db, dbuser, "hwid-new") is not None
+    user, limited, hard, unsupported = _resolve(db, dbuser, "hwid-new", hard_mode=True)
+    assert (limited, hard, unsupported) == (True, True, False)
+    assert user.proxies == {}
+    assert count_user_devices(db, dbuser) == 5
+    first_device = get_user_device_by_hwid(db, dbuser, "hwid-0")
+    first_device.status = "revoked"
+    db.commit()
+    user, limited, hard, unsupported = _resolve(db, dbuser, "hwid-new", hard_mode=True)
+    assert (limited, hard, unsupported) == (False, False, False)
+    assert user.proxies
 
 
 def test_no_device_limit_adds_and_not_limited(db):
@@ -177,7 +187,7 @@ def test_no_device_limit_adds_and_not_limited(db):
     assert get_user_device_by_hwid(db, dbuser, "hwid-new") is not None
 
 
-def test_register_soft_allows_over_limit_hard_blocks(db):
+def test_register_soft_and_hard_allow_over_limit(db):
     dbuser = _user(db)
     for i in range(4):
         _add_device(db, f"hwid-{i}", minutes=i)
@@ -187,8 +197,8 @@ def test_register_soft_allows_over_limit_hard_blocks(db):
     assert get_user_device_by_hwid(db, dbuser, "soft-new") is not None
 
     registered, unsupported = register_user_device(db, dbuser, "hard-new", None, None, None, "Happ", hard_mode=True)
-    assert (registered, unsupported) == (False, False)
-    assert get_user_device_by_hwid(db, dbuser, "hard-new") is None
+    assert (registered, unsupported) == (True, False)
+    assert get_user_device_by_hwid(db, dbuser, "hard-new") is not None
 
 
 def test_unknown_hwid_constant_used_for_empty_header(db):
@@ -259,13 +269,12 @@ def test_rejected_unknown_device_keeps_ip(db):
     assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID).last_ip == "8.8.8.8"
 
 
-def test_hard_mode_blocked_device_is_not_created(db):
-    # hard-mode отклонил новое устройство — строки с IP нет.
+def test_hard_mode_over_limit_device_stores_ip(db):
     for i in range(4):
         _add_device(db, f"hwid-{i}", minutes=i)
     registered, _ = _register(db, "hwid-blocked", "8.8.8.8", hard_mode=True)
-    assert registered is False
-    assert get_user_device_by_hwid(db, _user(db), "hwid-blocked") is None
+    assert registered is True
+    assert get_user_device_by_hwid(db, _user(db), "hwid-blocked").last_ip == "8.8.8.8"
 
 
 def _resolve_with_ip(db: Session, hwid: str, client_ip: str | None, *, is_expired: bool = False):
@@ -317,3 +326,12 @@ def test_device_response_exposes_last_ip(db):
     assert UserDeviceResponse.model_validate(old).last_ip is None
     new = get_user_device_by_hwid(db, _user(db), "hwid-new")
     assert UserDeviceResponse.model_validate(new).last_ip == "8.8.8.8"
+
+
+def test_new_unknown_device_at_limit_hard_registers_and_blocks(db):
+    for i in range(4):
+        _add_device(db, f"hwid-{i}", minutes=i)
+    user, limited, hard, unsupported = _resolve(db, _user(db), None, hard_mode=True)
+    assert (limited, hard, unsupported) == (True, True, False)
+    assert user.proxies == {}
+    assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID) is not None
