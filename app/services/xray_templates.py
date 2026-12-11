@@ -9,7 +9,7 @@ from datetime import datetime
 from functools import cache
 from typing import Any, cast
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 
 from app.db import GetDB, Session
 from app.db.models import (
@@ -17,6 +17,7 @@ from app.db.models import (
     ProxyHost,
     XrayTemplate,
     XrayTemplateVersion,
+    host_balancer_nodes_association,
 )
 from app.models.host_injection import (
     InjectionDiagnostic,
@@ -25,7 +26,7 @@ from app.models.host_injection import (
     InjectionPreviewRequest,
 )
 from app.xray.client_configs import parse_json_object
-from app.xray.host_injection import template_injection
+from app.xray.host_injection import template_injection, uses_only_injected_hosts
 
 _SESSION_CACHE_KEY = "_xray_templates"
 
@@ -118,17 +119,78 @@ def _get_template(db: Session, template_id: int) -> XrayTemplate:
     return template
 
 
-def _next_version(db: Session, template_id: int) -> int:
-    current = (
-        db.query(func.max(XrayTemplateVersion.version)).filter(XrayTemplateVersion.template_id == template_id).scalar()
+def _latest_version(db: Session, template_id: int) -> XrayTemplateVersion | None:
+    return (
+        db.query(XrayTemplateVersion)
+        .filter(XrayTemplateVersion.template_id == template_id)
+        .order_by(XrayTemplateVersion.version.desc())
+        .with_for_update()
+        .first()
     )
-    return int(current or 0) + 1
+
+
+def get_active_bodies_for_edit(db: Session) -> dict[str, Any]:
+    """Serialize writes that can change the effective template of an Inject-only host."""
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(XrayTemplate).where(XrayTemplate.slug == DEFAULT_CONFIG_SLUG).values(id=XrayTemplate.id))
+    templates = db.query(XrayTemplate).order_by(XrayTemplate.id).populate_existing().with_for_update().all()
+    configs: dict[int, str] = {}
+    default_id = None
+    for template in templates:
+        if template.archived_at is not None:
+            continue
+        if template.slug == DEFAULT_CONFIG_SLUG:
+            default_id = int(template.id)
+        # A locking read sees versions committed after an earlier MySQL request snapshot.
+        latest = _latest_version(db, int(template.id))
+        if latest is not None and (latest.body or "").strip():
+            configs[int(template.id)] = str(latest.body)
+    return {"configs": configs, "default_id": default_id}
+
+
+def _protect_inject_only_hosts(db: Session, bodies: dict[str, Any], template_id: int, body: str) -> None:
+    current = bodies["configs"]
+    prospective = dict(current)
+    if body.strip():
+        prospective[template_id] = body
+    else:
+        prospective.pop(template_id, None)
+    if prospective == current:
+        return
+
+    before = build_template_lookup(bodies)
+    after = build_template_lookup({**bodies, "configs": prospective})
+    hosts = (
+        db.query(ProxyHost.remark, ProxyHost.client_config_id, ProxyHost.host_injection)
+        .outerjoin(host_balancer_nodes_association, host_balancer_nodes_association.c.host_id == ProxyHost.id)
+        .filter(
+            ProxyHost.balancer_nodes_source == "selected",
+            ProxyHost.is_placeholder.is_(False),
+            host_balancer_nodes_association.c.host_id.is_(None),
+        )
+        .order_by(ProxyHost.id)
+        .with_for_update(read=True)
+    )
+    for remark, config_id, override in hosts:
+        try:
+            depends_on_injection = uses_only_injected_hosts(override, before(config_id))
+        except ValueError:
+            continue  # An already invalid location must not block a repair.
+        if not depends_on_injection:
+            continue
+        try:
+            still_inject_only = uses_only_injected_hosts(override, after(config_id))
+        except ValueError:
+            still_inject_only = False
+        if not still_inject_only:
+            raise XrayTemplateError(f"Локация «{remark}» без собственных нод зависит от Inject в клиентском конфиге")
 
 
 def _append_version(db: Session, template_id: int, body: str, comment: str | None, admin) -> dict[str, Any]:
+    latest = _latest_version(db, template_id)
     row = XrayTemplateVersion(
         template_id=template_id,
-        version=_next_version(db, template_id),
+        version=int(latest.version) + 1 if latest is not None else 1,
         body=body,
         comment=comment,
         author_admin_id=getattr(admin, "id", None),
@@ -237,16 +299,22 @@ def _reject_archived(template: XrayTemplate) -> None:
 
 
 def save_version(db: Session, template_id: int, body: str | None, comment: str | None, admin) -> dict[str, Any]:
+    bodies = get_active_bodies_for_edit(db)
     template = _get_template(db, template_id)
     _reject_archived(template)
-    return _append_version(db, template_id, _validate(body), comment, admin)
+    body = _validate(body)
+    _protect_inject_only_hosts(db, bodies, template_id, body)
+    return _append_version(db, template_id, body, comment, admin)
 
 
 def revert(db: Session, template_id: int, version: int, admin) -> dict[str, Any]:
+    bodies = get_active_bodies_for_edit(db)
     template = _get_template(db, template_id)
     _reject_archived(template)
     source = get_version(db, template_id, version)
-    return _append_version(db, template_id, _validate(str(source.body or "")), f"откат на версию {version}", admin)
+    body = _validate(str(source.body or ""))
+    _protect_inject_only_hosts(db, bodies, template_id, body)
+    return _append_version(db, template_id, body, f"откат на версию {version}", admin)
 
 
 def _default_body(db: Session) -> str:
@@ -310,11 +378,13 @@ def assert_host_config_assignment(db: Session, host_id: int | None, client_confi
 
 
 def archive_config(db: Session, template_id: int, admin) -> None:
+    bodies = get_active_bodies_for_edit(db)
     template = _get_template(db, template_id)
     if template.slug == DEFAULT_CONFIG_SLUG:
         raise XrayTemplateError("the default config cannot be archived")
     if template.archived_at is not None:
         raise XrayTemplateError("config is already archived")
+    _protect_inject_only_hosts(db, bodies, template_id, "")
     template.archived_at = datetime.utcnow()
     template.archived_by = str(getattr(admin, "username", "") or "")
     db.commit()
@@ -322,9 +392,12 @@ def archive_config(db: Session, template_id: int, admin) -> None:
 
 
 def restore_config(db: Session, template_id: int) -> None:
+    bodies = get_active_bodies_for_edit(db)
     template = _get_template(db, template_id)
     if template.archived_at is None:
         raise XrayTemplateError("config is not archived")
+    latest = _latest_version(db, template_id)
+    _protect_inject_only_hosts(db, bodies, template_id, str(latest.body or "") if latest is not None else "")
     # Column() в модели mypy видит как Column[T], и None туда не присваивается.
     setattr(template, "archived_at", None)
     setattr(template, "archived_by", None)

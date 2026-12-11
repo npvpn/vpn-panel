@@ -82,6 +82,45 @@ def test_legacy_update_preserves_new_settings(db):
     assert sorted(h.balancer_node_ids) == [1, 2]
 
 
+def test_convert_balanced_location_to_inject_only_without_own_nodes(db):
+    source = crud.add_host(db, "VLESS", payload(remark="NL Inject 5"))[0]
+    crud.add_host(db, "VLESS", payload())
+    recipient = next(host for host in crud.get_hosts(db, "VLESS") if host.id != source.id)
+    directive = {
+        "injectHosts": [
+            {"selector": {"type": "ids", "values": [source.id]}, "selectFrom": "ALL", "tagPrefix": "proxy"}
+        ],
+    }
+
+    crud.update_hosts(
+        db,
+        "VLESS",
+        [
+            payload(id=source.id, remark=source.remark, is_hidden=True),
+            payload(id=recipient.id, address="", node_ids=[], balancer_node_ids=[], host_injection=directive),
+        ],
+    )
+
+    db.refresh(recipient)
+    assert recipient.address == ""
+    assert recipient.node_ids == recipient.balancer_node_ids == []
+    assert recipient.host_injection["injectHosts"][0]["selector"]["values"] == [source.id]
+    with pytest.raises(ValueError, match="select at least one entry node"):
+        crud.update_hosts(
+            db,
+            "VLESS",
+            [
+                payload(id=source.id, remark=source.remark, is_hidden=True),
+                payload(
+                    id=recipient.id, address="", node_ids=[], balancer_node_ids=[], host_injection={"enabled": False}
+                ),
+            ],
+        )
+    db.refresh(recipient)
+    assert recipient.host_injection["enabled"] is True
+    assert not db.dirty
+
+
 def test_explicit_reset_preserves_linked_nodes(db):
     h = crud.add_host(db, "VLESS", payload())[0]
     crud.update_hosts(

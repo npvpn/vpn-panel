@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -122,10 +122,21 @@ class StrictUserProjection:
     def __init__(self, dbuser: "DBUser", previous: UserProjection | None, configured_nodes=()):
         self.current = user_projection(dbuser)
         self.previous = previous
-        self.bot_id = dbuser.bot_id
-        self.user_id = dbuser.id
+        self.bot_id = cast(int, dbuser.bot_id)
+        self.user_id = cast(int, dbuser.id)
         self.configured_nodes = [(node.id, [inbound.tag for inbound in node.inbounds]) for node in configured_nodes]
         self.attempted: list[tuple[int | str, XRayNode | ReSTXRayNode | None, str]] = []
+
+    @classmethod
+    def for_removed(cls, bot_id: int, user_id: int, email: str):
+        projection = cls.__new__(cls)
+        projection.current = UserProjection(email=email, accounts={})
+        projection.previous = None
+        projection.bot_id = bot_id
+        projection.user_id = user_id
+        projection.configured_nodes = []
+        projection.attempted = []
+        return projection
 
     def apply(self):
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
@@ -169,6 +180,45 @@ class StrictUserProjection:
                         type(exc).__name__,
                     )
                     raise
+
+    def apply_available(self, *, blocked_node_ids: set[int] | None = None, targets_only=None, pending_targets=None):
+        """Apply the current snapshot to ready endpoints independently."""
+        tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
+        ready = {id(node) for node in _get_ready_nodes()}
+        targets = [("master", None)] + [
+            (node_id, node) for node_id, node in list(xray.nodes.items()) if id(node) in ready
+        ]
+        failures = set()
+        retained = set(targets_only or ()) | set(pending_targets or ())
+        if retained:
+            for node_id, tag in retained:
+                node = xray.nodes.get(node_id)
+                if node is not None and id(node) not in ready and _node_has_inbound(node, tag):
+                    failures.add((node_id, tag))
+        for node_id, node in targets:
+            for tag in sorted(tags):
+                if targets_only is not None and (node_id, tag) not in targets_only:
+                    continue
+                if node is None:
+                    if not node_has_inbound(xray.master_inbound_tags, tag):
+                        continue
+                elif not _node_has_inbound(node, tag):
+                    continue
+                try:
+                    api = xray.api if node is None else getattr(node, "api")
+                    account = None if node_id in (blocked_node_ids or ()) else self.current.accounts.get(tag)
+                    _project_inbound_strict(api, tag, self.current.email, account)
+                except Exception as exc:
+                    failures.add((node_id, tag))
+                    logger.error(
+                        "[bot_access.projection] failed bot=%s user=%s node=%s inbound=%s error_type=%s",
+                        self.bot_id,
+                        self.user_id,
+                        node_id,
+                        tag,
+                        type(exc).__name__,
+                    )
+        return failures
 
     def compensate(self):
         for node_id, node, tag in reversed(self.attempted):

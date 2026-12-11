@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -384,11 +385,15 @@ def test_per_tunnel_retains_source_transport_and_fragment(monkeypatch):
             ("http", "127.0.0.1", 10809),
         ]
         assert profile["inbounds"][0]["settings"]["udp"] is True
-        assert "routing" not in profile
+        assert profile["routing"]["rules"] == [
+            *FILE_TEMPLATE["routing"]["rules"],
+            {"type": "field", "network": "tcp,udp", "outboundTag": profile["outbounds"][0]["tag"]},
+        ]
     first, second = profiles
     assert first["remarks"] != second["remarks"]
-    assert len(first["outbounds"]) == 1
-    proxy, helper = second["outbounds"]
+    assert first["outbounds"][1:] == FILE_TEMPLATE["outbounds"]
+    proxy, helper, *auxiliary = second["outbounds"]
+    assert auxiliary == FILE_TEMPLATE["outbounds"]
     assert proxy["streamSettings"]["realitySettings"]["serverName"] == "au2.example"
     assert proxy["streamSettings"]["sockopt"]["dialerProxy"] == helper["tag"]
     assert helper["settings"]["fragment"]["length"] == "10-20"
@@ -435,6 +440,162 @@ def test_probe_includes_every_own_address_and_only_allowed_injected_sources(monk
     addresses = [entry["outbounds"][0]["settings"]["vnext"][0]["address"] for entry in conf.config]
     assert addresses == ["nl04.test", "nl05.test", "same.example"]
     assert len({entry["remarks"] for entry in conf.config}) == 3
+
+
+def test_inject_only_location_uses_panel_names_in_probe_subscription(monkeypatch):
+    kwargs = {
+        "recipient_changes": {"address": [], "node_ids": [], "remark": "Нидерланды"},
+        "source_changes": {
+            1: {"remark": "Нидерланды Inject 1"},
+            2: {"remark": "Нидерланды Inject 2", "address": ["same.example", "other.example"]},
+        },
+    }
+    ordinary, _ = scenario(monkeypatch, **kwargs)
+    probe, _ = scenario(monkeypatch, per_tunnel=True, **kwargs)
+
+    assert [profile["remarks"] for profile in ordinary.config] == ["Нидерланды"]
+    assert [profile["remarks"] for profile in probe.config] == [
+        "Нидерланды Inject 1",
+        "Нидерланды Inject 2 · same.example",
+        "Нидерланды Inject 2 · other.example",
+    ]
+
+
+@pytest.mark.parametrize("balancing", [None, {}])
+def test_inject_only_without_explicit_strategy_routes_proxy_in_both_subscriptions(monkeypatch, balancing):
+    directive = injection()
+    directive["injectHosts"][0].update(tagPrefix="edge", selectFrom="HIDDEN")
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {"rules": [{"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"}]}
+    kwargs = {
+        "directive": directive,
+        "template": template,
+        "recipient_changes": {
+            "address": [],
+            "node_ids": [],
+            "balancer_nodes_source": "selected",
+            "balancing": balancing,
+        },
+    }
+
+    ordinary, _ = scenario(monkeypatch, **kwargs)
+    probe, _ = scenario(monkeypatch, per_tunnel=True, **kwargs)
+
+    assert len(ordinary.config) == 1
+    ordinary_routing = ordinary.config[0]["routing"]
+    assert ordinary_routing["rules"][0]["balancerTag"] == ordinary_routing["balancers"][0]["tag"]
+    assert len(probe.config) == 2
+    for profile in probe.config:
+        rule = profile["routing"]["rules"][0]
+        assert rule["domain"] == ["domain:example.org"]
+        assert rule["outboundTag"] == profile["outbounds"][0]["tag"]
+        assert rule["outboundTag"].startswith("edge")
+        assert "balancers" not in profile["routing"]
+
+
+def test_probe_inherits_location_document_and_routes_to_one_tunnel(monkeypatch):
+    directive = injection((1,))
+    directive["injectHosts"].append(
+        {"selector": {"type": "ids", "values": [2]}, "selectFrom": "ALL", "tagPrefix": "backup"}
+    )
+    location = {
+        **deepcopy(FILE_TEMPLATE),
+        "dns": {"servers": ["localhost"]},
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "protocol": "socks", "port": 1080, "listen": "127.0.0.2"}],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                {"type": "field", "domain": ["domain:local.example"], "outboundTag": "direct"},
+                {"type": "field", "domain": ["domain:blocked.example"], "outboundTag": "block"},
+                {"type": "field", "domain": ["domain:backup.example"], "outboundTag": "backup"},
+                {"type": "field", "network": "tcp,udp", "balancerTag": "vpn"},
+            ],
+            "balancers": [{"tag": "vpn", "selector": ["proxy"], "fallbackTag": "backup"}],
+        },
+        "observatory": {"subjectSelector": ["backup"], "probeInterval": "41s"},
+    }
+    before = deepcopy(location)
+    conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE), 2: location}, default_id=1)
+
+    scenario(monkeypatch, conf=conf, directive=directive, recipient_changes={"client_config_id": 2}, per_tunnel=True)
+
+    assert len(conf.config) == 2
+    for profile, tag, sni in zip(conf.config, ("proxy", "backup"), ("au1.example", "au2.example")):
+        for key in ("dns", "log", "inbounds"):
+            assert profile[key] == location[key]
+        assert profile["routing"]["domainStrategy"] == "IPIfNonMatch"
+        assert profile["routing"]["rules"] == [
+            *location["routing"]["rules"][:2],
+            {**location["routing"]["rules"][2], "outboundTag": tag},
+            {"type": "field", "network": "tcp,udp", "outboundTag": tag},
+        ]
+        assert not profile["routing"].get("balancers")
+        proxy, *auxiliary = profile["outbounds"]
+        assert proxy["tag"] == tag
+        assert proxy["streamSettings"]["realitySettings"]["serverName"] == sni
+        assert auxiliary == location["outbounds"]
+        assert profile["observatory"] == {"subjectSelector": [tag], "probeInterval": "41s"}
+    assert location == before
+
+
+def test_probe_with_bundled_template_keeps_proxy_listeners_local(monkeypatch):
+    template = json.loads((Path(__file__).parents[1] / "app/templates/v2ray/default.json").read_text())
+    conf, _ = scenario(monkeypatch, template=template, per_tunnel=True)
+
+    for profile in conf.config:
+        assert profile["inbounds"] == [{**inbound, "listen": "127.0.0.1"} for inbound in template["inbounds"]]
+        assert profile["dns"] == template["dns"]
+    assert len(conf.config) == 2
+
+
+def test_probe_avoids_template_and_participant_tag_collisions(monkeypatch):
+    template = deepcopy(FILE_TEMPLATE)
+    template["outbounds"].extend([{"tag": "proxy", "protocol": "freedom"}, {"tag": "_dialer", "protocol": "freedom"}])
+    directive = injection()
+    directive["injectHosts"][0]["tagPrefix"] = "dialer"
+    conf, _ = scenario(
+        monkeypatch,
+        template=template,
+        directive=directive,
+        per_tunnel=True,
+        source_changes={1: {"fragment_setting": "10-20,1-2,tlshello"}},
+    )
+
+    assert len(conf.config) == 2
+    vpn, helper, *auxiliary = conf.config[0]["outbounds"]
+    assert vpn["tag"] == "dialer"
+    assert helper["tag"] not in {"dialer", "dialer-2", "proxy", "_dialer"}
+    assert vpn["streamSettings"]["sockopt"]["dialerProxy"] == helper["tag"]
+    assert auxiliary == template["outbounds"]
+
+
+@pytest.mark.parametrize("broken", [{"routing": {"rules": None}}, {"outbounds": None}])
+def test_probe_isolates_malformed_location_document(monkeypatch, caplog, broken):
+    conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE), 2: broken}, default_id=1)
+    scenario(
+        monkeypatch,
+        conf=conf,
+        recipient_changes={"client_config_id": 2},
+        source_changes={1: {"is_hidden": False}},
+        per_tunnel=True,
+    )
+
+    assert [profile["remarks"] for profile in conf.config] == ["AU-1"]
+    assert "Host 3: invalid_probe_template" in caplog.text
+
+
+def test_probe_remarks_distinguish_reused_sources_and_identical_names(monkeypatch):
+    conf, _ = scenario(
+        monkeypatch,
+        per_tunnel=True,
+        source_changes={1: {"is_hidden": False, "remark": "Inject"}, 2: {"remark": "Inject"}},
+    )
+    names = [profile["remarks"] for profile in conf.config]
+
+    assert len(set(names)) == len(names) == 3
+    assert all(name.startswith("Inject · ") for name in names)
+    assert sum("Auto" in name for name in names) == 2
 
 
 def test_probe_checks_reused_source_once(monkeypatch):
