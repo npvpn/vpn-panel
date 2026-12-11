@@ -1,7 +1,7 @@
 """add cascade route exit address
 
 Revision ID: 91a6737bad8e
-Revises: c2738fd48af8
+Revises: ab2484c00003
 Create Date: 2026-12-09 20:13:32.096892
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "91a6737bad8e"
-down_revision = "c2738fd48af8"
+down_revision = "ab2484c00003"
 branch_labels = None
 depends_on = None
 
