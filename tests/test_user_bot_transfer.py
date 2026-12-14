@@ -8,8 +8,9 @@ from types import ModuleType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
-from sqlalchemy import create_engine
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 share = ModuleType("app.subscription.share")
@@ -17,11 +18,13 @@ share.generate_v2ray_links = lambda *args, **kwargs: []
 sys.modules.setdefault(share.__name__, share)
 
 from app import xray
+from app.db import get_db
 from app.db.base import Base
-from app.db.models import Bot, BotSettings, Proxy, ProxyHost, ProxyInbound, User
+from app.db.models import Admin, Bot, BotSettings, Proxy, ProxyHost, ProxyInbound, User
 from app.models.proxy import ProxySettings, ProxyTypes
 from app.models.user import UserStatus
 from app.subscription.host_candidates import prepare_candidates
+from app.utils import jwt
 
 spec = importlib.util.spec_from_file_location(
     "user_transfer_router", Path(__file__).parents[1] / "app/routers/user_transfer.py"
@@ -32,8 +35,8 @@ spec.loader.exec_module(routes)
 
 
 @pytest.fixture
-def db():
-    engine = create_engine("sqlite://")
+def db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'panel.sqlite'}")
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         source = Bot(username="old_bot", settings=BotSettings(data={"sub_subscription_domain": "old.example.test"}))
@@ -78,6 +81,92 @@ def test_batch_conflict_does_not_change_any_vpn_record(db):
         routes.transfer_user_bot(operation, db, SimpleNamespace(username="sudo"))
     assert exc.value.status_code == 409
     assert db.query(User).filter_by(username="100_1").one().bot.username == "old_bot"
+
+
+@pytest.mark.parametrize("target_admin_username", [None, "target_admin"])
+def test_transfer_replaces_previous_admin_and_preserves_stored_username(db, target_admin_username):
+    user = db.query(User).filter_by(username="100_1").one()
+    user.username = "Alice"
+    user.admin = Admin(username="source_admin", hashed_password="unused")
+    db.add(Admin(username="target_admin", hashed_password="unused"))
+    db.commit()
+    operation = routes.BotUserTransfer(
+        operation_id=uuid4(),
+        source_username="old_bot",
+        target_username="new_bot",
+        target_admin_username=target_admin_username,
+        users={"alice": True},
+    )
+
+    assert routes.transfer_user_bot(operation, db, SimpleNamespace(username="sudo")) == {"usernames": ["Alice"]}
+    assert (user.admin.username if user.admin else None) == target_admin_username
+
+
+def test_transfer_endpoint_requires_sudo(db, monkeypatch):
+    monkeypatch.setattr(jwt, "get_secret_key", lambda: "test-key-with-at-least-thirty-two-bytes")
+    monkeypatch.setattr("app.models.admin.SUDOERS", {"sudo"})
+    db.add(Admin(username="personal", hashed_password="unused"))
+    db.commit()
+    app = FastAPI()
+    app.include_router(routes.router)
+
+    def test_db():
+        with Session(db.get_bind()) as session:
+            yield session
+
+    app.dependency_overrides[get_db] = test_db
+    body = {
+        "operation_id": str(uuid4()),
+        "source_username": "old_bot",
+        "target_username": "new_bot",
+        "users": {"100_1": True},
+    }
+    client = TestClient(app)
+    assert client.post("/api/users/transfer-bot", json=body).status_code == 401
+    for login, is_sudo, expected in [("personal", False, 403), ("sudo", True, 200)]:
+        token = jwt.create_admin_token(login, is_sudo)
+        response = client.post("/api/users/transfer-bot", json=body, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == expected
+
+
+@pytest.mark.parametrize("same_operation", [False, True])
+def test_sqlite_stale_transfer_cannot_overwrite_committed_owner(db, same_operation):
+    db.add(Bot(username="other_bot"))
+    db.commit()
+    engine = db.get_bind()
+    operation_id = uuid4()
+    our_operation = routes.BotUserTransfer(
+        operation_id=operation_id, source_username="old_bot", target_username="new_bot", users={"100_1": True}
+    )
+    other_operation = (
+        our_operation
+        if same_operation
+        else our_operation.model_copy(update={"operation_id": uuid4(), "target_username": "other_bot"})
+    )
+    actor = SimpleNamespace(username="sudo")
+    interleaved = False
+
+    def before_update(connection, cursor, statement, parameters, context, executemany):
+        nonlocal interleaved
+        if statement.startswith("UPDATE users SET") and not interleaved:
+            interleaved = True
+            with Session(engine) as winner:
+                routes.transfer_user_bot(other_operation, winner, actor)
+
+    event.listen(engine, "before_cursor_execute", before_update)
+    try:
+        if same_operation:
+            assert routes.transfer_user_bot(our_operation, db, actor) == {"usernames": ["100_1"]}
+        else:
+            with pytest.raises(HTTPException) as exc:
+                routes.transfer_user_bot(our_operation, db, actor)
+            assert exc.value.status_code == 409
+    finally:
+        event.remove(engine, "before_cursor_execute", before_update)
+    assert interleaved
+    user = db.query(User).filter_by(username="100_1").one()
+    assert user.bot.username == other_operation.target_username
+    assert user.subscription_bot_transfer_id == str(other_operation.operation_id)
 
 
 def test_transfer_keeps_host_assignments_and_uses_target_bot_hosts(db, monkeypatch):
