@@ -4,7 +4,7 @@ from fastapi.responses import HTMLResponse
 from app.templates import render_template
 from config import HOME_PAGE_TEMPLATE
 
-router = APIRouter()
+router: APIRouter = APIRouter()
 
 
 @router.get("/", response_class=HTMLResponse)

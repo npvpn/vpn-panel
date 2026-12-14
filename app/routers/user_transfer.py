@@ -9,17 +9,8 @@ from app.db.models import User as DBUser
 from app.models.admin import Admin
 from app.subscription.bot_settings import resolve_bot_settings
 from app.subscription.subscription_url import resolve_subscription_url_prefix
-from app.xray.host_addresses import resolve_host_addresses
 
 router = APIRouter(tags=["User"], prefix="/api")
-
-
-def _available_inbounds(bot) -> set[str]:
-    return {
-        host.inbound_tag
-        for host in bot.hosts
-        if not host.is_disabled and not host.is_placeholder and any(resolve_host_addresses(host))
-    }
 
 
 class BotUserTransfer(BaseModel):
@@ -60,10 +51,6 @@ def transfer_user_bot(
         if user.bot_id != source.id:
             raise HTTPException(409, "VPN user is assigned to another bot")
         move.append(user)
-    source_inbounds = _available_inbounds(source)
-    target_inbounds = _available_inbounds(target)
-    if move and not source_inbounds <= target_inbounds:
-        raise HTTPException(409, "Destination bot does not provide hosts for all existing VPN inbounds")
     for user in move:
         if target_admin is not None:
             user.admin = target_admin
