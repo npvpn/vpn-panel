@@ -631,6 +631,7 @@
 .app-chips {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 4px;
 }
 
@@ -656,6 +657,23 @@
 
 .app-chip:hover {
     opacity: .7;
+}
+
+.app-chip--platform {
+    max-width: 100%;
+    height: auto;
+    min-height: 44px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.app-chip--platform > svg {
+    flex-shrink: 0;
+}
+
+.app-chip--platform:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
 }
 
 .app-chip__icon {
