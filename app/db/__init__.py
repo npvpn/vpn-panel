@@ -8,7 +8,7 @@ from app import logger
 from app.utils.db_metrics import db_checkout_slow_total, db_checkout_timeout_total
 from app.utils.request_context import request_handler_var, request_id_var
 
-from .base import Base, SessionLocal, engine  # noqa
+from .base import Base, SessionLocal, engine, pool_diagnostics  # noqa
 
 
 class GetDB:  # Context Manager
@@ -23,6 +23,8 @@ class GetDB:  # Context Manager
             self.db.connection()
         except SATimeoutError:
             db_checkout_timeout_total.inc()
+            if pool_diagnostics is not None:
+                pool_diagnostics.record_timeout()
             raise
         finally:
             waited_ms = int((time.monotonic() - _t0) * 1000)
