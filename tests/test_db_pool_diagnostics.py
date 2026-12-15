@@ -1,7 +1,9 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from json import loads
-from threading import Event
+from threading import Event, get_ident
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -110,6 +112,65 @@ def test_pool_snapshot_keeps_only_live_checkouts_after_sql_error_and_detach(capl
                     assert all(owner["active_sql"] is None for owner in snapshot["oldest_owners"])
         diagnostics.record_timeout()
         assert _snapshots(caplog)[-1]["oldest_owners"] == []
+    finally:
+        engine.dispose()
+
+
+def test_snapshot_prioritizes_active_sql_beyond_the_owner_limit(caplog, monkeypatch):
+    """Стек активного запроса виден, даже если его владельца нет среди 50 старейших."""
+    engine = create_engine(
+        "sqlite://",
+        poolclass=QueuePool,
+        pool_size=51,
+        max_overflow=0,
+        pool_timeout=0.01,
+        connect_args={"check_same_thread": False},
+    )
+    diagnostics = PoolDiagnostics(engine, capacity=51)
+    entered_sql = Event()
+    release_sql = Event()
+    caller_thread = get_ident()
+
+    def frames_with_caller_first():
+        frames = sys._current_frames()
+        return {caller_thread: frames.pop(caller_thread), **frames}
+
+    monkeypatch.setattr(
+        db_pool_diagnostics, "sys", SimpleNamespace(_getframe=sys._getframe, _current_frames=frames_with_caller_first)
+    )
+    monkeypatch.setattr(db_pool_diagnostics, "_MAX_STACK_GROUPS", 1)
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def block_sql(*_args):
+        entered_sql.set()
+        assert release_sql.wait(timeout=5)
+
+    def run_query():
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        return get_ident()
+
+    try:
+        with ExitStack() as idle, ThreadPoolExecutor(max_workers=1) as threads:
+            for _ in range(50):
+                idle.enter_context(engine.connect())
+            query = threads.submit(run_query)
+            try:
+                assert entered_sql.wait(timeout=5)
+                with pytest.raises(TimeoutError):
+                    engine.connect()
+                diagnostics.record_timeout()
+                snapshot = _snapshots(caplog)[-1]
+            finally:
+                release_sql.set()
+            query_thread = query.result(timeout=5)
+
+        assert snapshot["reason"] == "checkout_timeout"
+        assert len(snapshot["oldest_owners"]) == 50
+        assert all(owner["active_sql"] is None for owner in snapshot["oldest_owners"])
+        (group,) = snapshot["stack_groups"]
+        assert query_thread in group["thread_ids"]
+        assert any(frame.endswith(":block_sql") for frame in group["frames"])
     finally:
         engine.dispose()
 

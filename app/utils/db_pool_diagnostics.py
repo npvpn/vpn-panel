@@ -161,11 +161,11 @@ class PoolDiagnostics:
                     return
                 self._next_snapshot[reason] = now + _SNAPSHOT_INTERVAL
                 count = len(self._leases)
+                sql_threads = {sql[2] for lease in self._leases.values() if (sql := lease.active_sql) is not None}
                 oldest = nsmallest(_MAX_OWNERS, self._leases.values(), key=attrgetter("checked_out_at"))
                 owners = [_lease_snapshot(lease, now) for lease in oldest]
 
             frames_by_thread = sys._current_frames()
-            sql_threads = {owner["sql_thread"] for owner in owners if owner["sql_thread"] is not None}
             stacks: dict[tuple[str, ...], list[int]] = defaultdict(list)
             for thread_id in sorted(frames_by_thread, key=lambda thread_id: thread_id not in sql_threads):
                 stacks[_thread_stack(frames_by_thread[thread_id])].append(thread_id)
