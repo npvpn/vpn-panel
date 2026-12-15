@@ -244,6 +244,8 @@ class User(Base):
     sub_updated_at = Column(DateTime, nullable=True, default=None)
     sub_last_user_agent = Column(String(512), nullable=True, default=None)
     subscription_token = Column(String(256), nullable=True, default=None)
+    subscription_url_prefix_override: Mapped[str | None] = mapped_column(String(512))
+    subscription_bot_transfer_id: Mapped[str | None] = mapped_column(String(36))
     bot_id = Column(Integer, ForeignKey("bots.id"), nullable=True, index=True)
     legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     bot = relationship("Bot", back_populates="users")
@@ -416,6 +418,7 @@ class User(Base):
 
         return build_subscription_url(
             cast(str | None, self.subscription_token),
+            prefix=self.subscription_url_prefix_override,
             bot_settings=resolve_bot_settings(self),
         )
 

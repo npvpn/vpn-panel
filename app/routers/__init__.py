@@ -21,6 +21,7 @@ from . import (
     user,
     user_activity,
     user_template,
+    user_transfer,
     xray_templates,
 )
 
@@ -40,6 +41,7 @@ routers: list[APIRouter] = [
     system.router,
     user_template.router,
     user.router,
+    user_transfer.router,
     user_activity.router,
     haproxy_pilot.router,
     managed_routes.router,

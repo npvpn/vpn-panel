@@ -423,7 +423,8 @@ def remove_user(
         )
     bg.add_task(xray.operations.remove_user, dbuser=dbuser)
 
-    bg.add_task(report.user_deleted, username=dbuser.username, user_admin=Admin.model_validate(dbuser.admin), by=admin)
+    user_admin = Admin.model_validate(dbuser.admin) if dbuser.admin else None
+    bg.add_task(report.user_deleted, username=dbuser.username, user_admin=user_admin, by=admin)
 
     logger.info(f'User "{dbuser.username}" deleted')
     return {"detail": "User successfully deleted"}
