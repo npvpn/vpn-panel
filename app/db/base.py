@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app import logger
-from app.utils.db_pool_diagnostics import PoolDiagnostics
+from app.utils.db_pool_diagnostics import DiagnosticQueuePool, PoolDiagnostics
 from app.utils.request_context import snapshot
 from config import (
     SQLALCHEMY_DATABASE_URL,
@@ -21,6 +21,7 @@ if IS_SQLITE:
 else:
     engine = create_engine(
         SQLALCHEMY_DATABASE_URL,
+        poolclass=DiagnosticQueuePool,
         pool_size=SQLALCHEMY_POOL_SIZE,
         max_overflow=SQLIALCHEMY_MAX_OVERFLOW,
         pool_recycle=3600,

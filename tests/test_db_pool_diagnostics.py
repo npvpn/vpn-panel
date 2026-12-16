@@ -8,12 +8,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError, TimeoutError
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
 from app.utils import db_pool_diagnostics
-from app.utils.db_pool_diagnostics import PoolDiagnostics
+from app.utils.db_pool_diagnostics import DiagnosticQueuePool, PoolDiagnostics
 from app.utils.request_context import request_scope_var
 
 
@@ -191,4 +192,56 @@ def test_detach_keeps_the_new_owner_if_the_slot_was_already_reused(caplog):
                 diagnostics.record_timeout()
                 assert _snapshots(caplog)[-1]["checked_out"] == 1
     finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_timeout_after_commit_and_direct_checkout_are_recorded(caplog, direct):
+    """Повторное получение соединения и прямой checkout фиксируют тайм-аут."""
+    engine = create_engine("sqlite://", poolclass=DiagnosticQueuePool, pool_size=1, max_overflow=0, pool_timeout=0.01)
+    PoolDiagnostics(engine, capacity=1)
+    try:
+        with Session(engine) as db:
+            db.execute(text("SELECT 1"))
+            db.commit()
+            with engine.connect():
+                with pytest.raises(TimeoutError):
+                    if direct:
+                        engine.connect()
+                    else:
+                        db.execute(text("SELECT 1"))
+                assert _snapshots(caplog)[-1]["reason"] == "checkout_timeout"
+    finally:
+        engine.dispose()
+
+
+def test_saturation_freezes_owners_before_concurrent_checkin(caplog):
+    """Возврат соединения после обнаружения насыщения не меняет снимок."""
+    engine = create_engine("sqlite://", poolclass=QueuePool, pool_size=2, max_overflow=0)
+    diagnostics = PoolDiagnostics(engine, capacity=2)
+    first = engine.connect()
+    lock = diagnostics._lock
+
+    class ReleaseOnUnlock:
+        released = False
+
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_args):
+            should_release = not self.released and len(diagnostics._leases) == 2
+            if should_release:
+                self.released = True
+            lock.release()
+            if should_release:
+                first.close()
+
+    diagnostics._lock = ReleaseOnUnlock()
+    try:
+        with engine.connect():
+            snapshot = _snapshots(caplog)[-1]
+            assert snapshot["reason"] == "saturated"
+            assert snapshot["checked_out"] == len(snapshot["oldest_owners"]) == 2
+    finally:
+        first.close()
         engine.dispose()

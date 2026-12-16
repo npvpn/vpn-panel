@@ -14,7 +14,8 @@ from types import FrameType
 
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.exc import TimeoutError as SATimeoutError
+from sqlalchemy.pool import ConnectionPoolEntry, QueuePool
 
 from app import logger
 from app.utils.request_context import request_scope_var
@@ -75,8 +76,23 @@ def _lease_snapshot(lease: _Lease, now: float) -> dict[str, object]:
     }
 
 
+class DiagnosticQueuePool(QueuePool):
+    """Record exhaustion at the common pool acquisition boundary."""
+
+    def _do_get(self):
+        try:
+            return super()._do_get()
+        except SATimeoutError:
+            callback = getattr(self, "diagnostic_timeout_callback", None)
+            if callback is not None:
+                callback()
+            raise
+
+
 class PoolDiagnostics:
     def __init__(self, engine: Engine, capacity: int) -> None:
+        if isinstance(engine.pool, DiagnosticQueuePool):
+            engine.pool.diagnostic_timeout_callback = self.record_timeout
         self._capacity = capacity
         self._lock = threading.Lock()
         self._leases: dict[int, _Lease] = {}
@@ -102,11 +118,14 @@ class PoolDiagnostics:
             thread_id() if callable(thread_id) else None,
         )
         record.info[_LEASE_KEY] = lease
-        with self._lock:
-            self._leases[id(record)] = lease
-            saturated = len(self._leases) >= self._capacity
-        if saturated:
-            self._capture("saturated")
+        try:
+            with self._lock:
+                self._leases[id(record)] = lease
+                frozen = self._freeze("saturated") if len(self._leases) >= self._capacity else None
+            if frozen is not None:
+                self._emit("saturated", *frozen)
+        except Exception:
+            logger.exception("[db.pool.snapshot] failed to capture pool diagnostics")
 
     def _release(self, _dbapi_connection, record: ConnectionPoolEntry) -> None:
         record.info.pop(_LEASE_KEY, None)
@@ -153,18 +172,29 @@ class PoolDiagnostics:
     def record_timeout(self) -> None:
         self._capture("checkout_timeout")
 
+    def _freeze(self, reason: str):
+        # Caller holds the lock while deciding to capture and copying the owners.
+        now = time.monotonic()
+        if now < self._next_snapshot.get(reason, 0):
+            return None
+        self._next_snapshot[reason] = now + _SNAPSHOT_INTERVAL
+        count = len(self._leases)
+        sql_threads = {sql[2] for lease in self._leases.values() if (sql := lease.active_sql) is not None}
+        oldest = nsmallest(_MAX_OWNERS, self._leases.values(), key=attrgetter("checked_out_at"))
+        owners = [_lease_snapshot(lease, now) for lease in oldest]
+        return count, sql_threads, owners
+
     def _capture(self, reason: str) -> None:
         try:
             with self._lock:
-                now = time.monotonic()
-                if now < self._next_snapshot.get(reason, 0):
-                    return
-                self._next_snapshot[reason] = now + _SNAPSHOT_INTERVAL
-                count = len(self._leases)
-                sql_threads = {sql[2] for lease in self._leases.values() if (sql := lease.active_sql) is not None}
-                oldest = nsmallest(_MAX_OWNERS, self._leases.values(), key=attrgetter("checked_out_at"))
-                owners = [_lease_snapshot(lease, now) for lease in oldest]
+                frozen = self._freeze(reason)
+            if frozen is not None:
+                self._emit(reason, *frozen)
+        except Exception:
+            logger.exception("[db.pool.snapshot] failed to capture pool diagnostics")
 
+    def _emit(self, reason, count, sql_threads, owners) -> None:
+        try:
             frames_by_thread = sys._current_frames()
             stacks: dict[tuple[str, ...], list[int]] = defaultdict(list)
             for thread_id in sorted(frames_by_thread, key=lambda thread_id: thread_id not in sql_threads):
