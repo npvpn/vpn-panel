@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from heapq import nsmallest
 from operator import attrgetter
@@ -79,11 +80,13 @@ def _lease_snapshot(lease: _Lease, now: float) -> dict[str, object]:
 class DiagnosticQueuePool(QueuePool):
     """Record exhaustion at the common pool acquisition boundary."""
 
+    diagnostic_timeout_callback: Callable[[], None] | None = None
+
     def _do_get(self):
         try:
             return super()._do_get()
         except SATimeoutError:
-            callback = getattr(self, "diagnostic_timeout_callback", None)
+            callback = self.diagnostic_timeout_callback
             if callback is not None:
                 callback()
             raise
