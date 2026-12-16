@@ -11,30 +11,34 @@ from app.utils.request_context import request_handler_var, request_id_var
 from .base import Base, SessionLocal, engine  # noqa
 
 
+def checkout_db_connection(db: Session) -> None:
+    # Measure pool/connection checkout latency (helps detect DB stalls/locks/pool starvation)
+    _t0 = time.monotonic()
+    try:
+        # Force a real connection checkout early, so we can attribute wait time
+        db.connection()
+    except SATimeoutError:
+        db_checkout_timeout_total.inc()
+        raise
+    finally:
+        waited_ms = int((time.monotonic() - _t0) * 1000)
+        # Log only if notable; threshold can be tuned via env later if needed
+        if waited_ms >= 200:
+            db_checkout_slow_total.inc()
+            logger.warning(
+                "[db.checkout.slow] rid=%s handler=%s waited_ms=%d",
+                request_id_var.get() or "-",
+                request_handler_var.get() or "-",
+                waited_ms,
+            )
+
+
 class GetDB:  # Context Manager
     def __init__(self):
         self.db = SessionLocal()
 
     def __enter__(self):
-        # Measure pool/connection checkout latency (helps detect DB stalls/locks/pool starvation)
-        _t0 = time.monotonic()
-        try:
-            # Force a real connection checkout early, so we can attribute wait time
-            self.db.connection()
-        except SATimeoutError:
-            db_checkout_timeout_total.inc()
-            raise
-        finally:
-            waited_ms = int((time.monotonic() - _t0) * 1000)
-            # Log only if notable; threshold can be tuned via env later if needed
-            if waited_ms >= 200:
-                db_checkout_slow_total.inc()
-                logger.warning(
-                    "[db.checkout.slow] rid=%s handler=%s waited_ms=%d",
-                    request_id_var.get() or "-",
-                    request_handler_var.get() or "-",
-                    waited_ms,
-                )
+        checkout_db_connection(self.db)
         # Apply per-session settings to reduce lock contention and long waits
         try:
             # Shorten lock wait to fail fast instead of hanging indefinitely
@@ -57,6 +61,12 @@ class GetDB:  # Context Manager
 
 def get_db():  # Dependency
     with GetDB() as db:
+        yield db
+
+
+def get_db_for_sync_handler():
+    """Prepare a session without reserving a connection before a sync handler runs."""
+    with SessionLocal() as db:
         yield db
 
 
@@ -121,6 +131,8 @@ __all__ = [
     "delete_notification_reminder",
     "GetDB",
     "get_db",
+    "get_db_for_sync_handler",
+    "checkout_db_connection",
     "User",
     "System",
     "JWT",
