@@ -1,6 +1,9 @@
 import contextvars
 from dataclasses import dataclass
 
+from starlette.types import Scope
+
+request_scope_var: contextvars.ContextVar[Scope | None] = contextvars.ContextVar("request_scope", default=None)
 request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id", default=None)
 request_method_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_method", default=None)
 request_path_template_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(

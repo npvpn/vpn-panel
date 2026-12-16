@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app import logger
+from app.utils.db_pool_diagnostics import DiagnosticQueuePool, PoolDiagnostics
 from app.utils.request_context import snapshot
 from config import (
     SQLALCHEMY_DATABASE_URL,
@@ -20,6 +21,7 @@ if IS_SQLITE:
 else:
     engine = create_engine(
         SQLALCHEMY_DATABASE_URL,
+        poolclass=DiagnosticQueuePool,
         pool_size=SQLALCHEMY_POOL_SIZE,
         max_overflow=SQLIALCHEMY_MAX_OVERFLOW,
         pool_recycle=3600,
@@ -27,6 +29,10 @@ else:
     )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+pool_diagnostics = None
+if not IS_SQLITE and SQLALCHEMY_POOL_SIZE > 0 and SQLIALCHEMY_MAX_OVERFLOW >= 0:
+    pool_diagnostics = PoolDiagnostics(engine, SQLALCHEMY_POOL_SIZE + SQLIALCHEMY_MAX_OVERFLOW)
 
 
 _SLOW_SQL_MS = int(os.getenv("SLOW_SQL_MS", "200"))

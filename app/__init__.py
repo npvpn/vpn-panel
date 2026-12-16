@@ -18,6 +18,7 @@ from app.utils.request_context import (
     request_id_var,
     request_method_var,
     request_path_template_var,
+    request_scope_var,
 )
 from app.utils.subscription_noindex import SubscriptionNoindexApp
 from config import ALLOWED_ORIGINS, DOCS, XRAY_SUBSCRIPTION_PATH
@@ -80,6 +81,7 @@ async def log_exceptions_middleware(request: Request, call_next):
     token_method = request_method_var.set(getattr(request, "method", None))
     token_path = request_path_template_var.set(path_template)
     token_handler = request_handler_var.set(handler)
+    token_scope = request_scope_var.set(request.scope)
 
     # Only log start/end for /api/user* to reduce noise
     should_trace = False
@@ -153,6 +155,7 @@ async def log_exceptions_middleware(request: Request, call_next):
             request_method_var.reset(token_method)
             request_path_template_var.reset(token_path)
             request_handler_var.reset(token_handler)
+            request_scope_var.reset(token_scope)
         except Exception:
             pass
 
