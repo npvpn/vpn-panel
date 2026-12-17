@@ -311,11 +311,8 @@ def test_sudo_route_contract(lab, monkeypatch):
     monkeypatch.setattr(route, "ManagedRoutes", lambda *a: lab.svc)
     monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=token == "sudo"))
 
-    def session():
-        with lab.factory() as db:
-            yield db
-
-    app.dependency_overrides[pilot.get_db] = session
+    # Operator auth closes its own session before the RPC starts.
+    monkeypatch.setattr(pilot, "GetDB", lab.factory)
     path = "/api/node/1/routes"
     req = lab.cmd().model_dump(mode="json")
     with TestClient(app) as client:

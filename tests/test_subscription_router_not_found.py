@@ -49,11 +49,12 @@ def sub(monkeypatch):
 
 
 def _app(sub) -> FastAPI:
-    from app.db import get_db
+    from app.db import Session, get_db
 
     app = SubscriptionNoindexApp()
     app.include_router(sub.router)
     app.dependency_overrides[get_db] = lambda: None
+    app.dependency_overrides[sub.get_db_for_sync_handler] = lambda: MagicMock(spec=Session)
     return app
 
 
@@ -145,6 +146,84 @@ def test_known_client_type_with_user_renders_subscription(sub, monkeypatch, clie
     assert (status, body) == (200, b"subscription")
     assert [plan.config_format for plan in rendered] == [client_type]
     assert sub.not_found_calls == []
+
+
+def test_db_dependency_does_not_reserve_connection_before_handler(sub, monkeypatch):
+    """Ожидание запуска sync-хендлера не должно занимать соединение пула."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import QueuePool
+
+    import app.db as database
+
+    engine = create_engine("sqlite://", poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=0.01)
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    dependency = database.get_db_for_sync_handler()
+    try:
+        with engine.connect():
+            db = next(dependency)
+        assert db.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        dependency.close()
+        assert engine.pool.checkedout() == 0
+        engine.dispose()
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_subscription_releases_connection_before_background_update(sub, monkeypatch, suffix):
+    """Фоновый апдейт получает единственный слот после закрытия основной сессии."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import QueuePool
+
+    import app.db as database
+
+    engine = create_engine(
+        "sqlite://",
+        poolclass=QueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.01,
+        connect_args={"check_same_thread": False},
+    )
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    dbuser = MagicMock(id=42, expire=None)
+    background_results = []
+    checkout_counts = []
+    checkout = sub.checkout_db_connection
+
+    def checkout_in_handler(db):
+        before = engine.pool.checkedout()
+        checkout(db)
+        checkout_counts.append((before, engine.pool.checkedout()))
+
+    def resolve_context(token, db):
+        assert db.execute(text("SELECT 1")).scalar_one() == 1
+        return dbuser, False, None
+
+    def update_background(user_id, user_agent):
+        with database.GetDB() as db:
+            background_results.append((user_id, db.execute(text("SELECT 2")).scalar_one()))
+
+    monkeypatch.setattr(sub, "resolve_subscription_context", resolve_context)
+    monkeypatch.setattr(sub, "checkout_db_connection", checkout_in_handler)
+    monkeypatch.setattr(sub, "crud", MagicMock())
+    monkeypatch.setattr(sub, "UserResponse", MagicMock())
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda user: {})
+    monkeypatch.setattr(sub, "get_panel_settings", lambda db: {})
+    monkeypatch.setattr(sub, "build_render_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sub, "render_subscription", lambda db, ctx, plan: Response("subscription"))
+    monkeypatch.setattr(sub, "_update_user_sub_bg", update_background)
+    api = FastAPI()
+    api.include_router(sub.router)
+    try:
+        status, _, body = _request(api, f"/sub/{_TOKEN}{suffix}", checker=True)
+        assert (status, body) == (200, b"subscription")
+        assert checkout_counts == [(0, 1)]
+        assert background_results == [(42, 2)]
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
