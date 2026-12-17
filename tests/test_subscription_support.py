@@ -193,7 +193,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
         proxies={"test": "test"},
     )
     device.user = dbuser
-    monkeypatch.setattr(page.crud, "get_user_active_devices", lambda *_a: [device])
+    monkeypatch.setattr(page.crud, "get_user_registered_devices", lambda *_a: [device])
 
     ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
 

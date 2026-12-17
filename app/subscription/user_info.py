@@ -72,7 +72,7 @@ def resolve_device_limit_subscription_state(
     unsupported_client = False
     hard_mode = bool(bot_settings.get("sub_device_limit_hard_mode"))
     if not is_revoked and not is_expired:
-        registered, unsupported_client = crud.register_user_device(
+        device_limited, unsupported_client = crud.register_subscription_device(
             db,
             dbuser,
             x_hwid,
@@ -83,13 +83,7 @@ def resolve_device_limit_subscription_state(
             hard_mode=hard_mode,
             client_ip=client_ip,
         )
-        dbdevice = None
-        if registered:
-            dbdevice = crud.get_user_device_by_hwid(db, dbuser, x_hwid or crud.UNKNOWN_DEVICE_HWID)
-        within_limit = crud.is_device_within_limit(db, dbuser, dbdevice)
-        over_limit = not unsupported_client and not within_limit
-        device_limited = over_limit
-        device_limited_hard_for_gen = over_limit and hard_mode
+        device_limited_hard_for_gen = device_limited and hard_mode
     unsupported_blocks = unsupported_client
     if is_revoked or is_expired or unsupported_blocks or device_limited_hard_for_gen:
         user = get_empty_subscription_user(user)
