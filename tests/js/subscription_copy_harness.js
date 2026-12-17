@@ -13,6 +13,7 @@ const context = vm.createContext({
   document,
   window: { location: { origin: 'https://panel.example.test' } },
   navigator: { clipboard: { writeText: async (text) => clipboard.push(text) } },
+  DOMException,
   initialDevices: [],
   fetch: async () => ({ headers: new Map() }),
   setTimeout(callback) {
@@ -69,6 +70,34 @@ async function verify() {
   document.activeElement = otherControl;
   onTimeout();
   assert.equal(document.activeElement, otherControl);
+
+  assert.equal(evaluateBinding(scenario.shareVisibility), false);
+  assert.equal(state.shareFeedback, '');
+  const { navigator } = context;
+  navigator.share = async ({ text }) => assert.equal(text, scenario.expectedShareText);
+  navigator.canShare = () => false;
+  assert.equal(evaluateBinding(scenario.shareVisibility), false);
+  navigator.canShare = () => true;
+  assert.equal(evaluateBinding(scenario.shareVisibility), true);
+
+  await evaluateBinding(scenario.shareHandler);
+  assert.equal(state.shareFeedback, '');
+  navigator.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+  await evaluateBinding(scenario.shareHandler);
+  assert.equal(state.shareFeedback, 'hint');
+  evaluateBinding(scenario.closeShareHint);
+  assert.equal(state.shareFeedback, '');
+
+  navigator.share = async () => { throw new DOMException('Canceled', 'AbortError'); };
+  await evaluateBinding(scenario.shareHandler);
+  assert.equal(state.shareFeedback, 'hint');
+  await evaluateBinding(scenario.copyHandlers[0]);
+  assert.equal(clipboard.at(-1), scenario.expectedUrl);
+  assert.equal(state.shareFeedback, '');
+
+  navigator.share = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+  await evaluateBinding(scenario.shareHandler);
+  assert.equal(state.shareFeedback, 'error');
 }
 
 verify().catch((error) => {

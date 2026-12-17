@@ -67,6 +67,7 @@
         fullUrl = `${window.location.origin}${sub}`;
       }
       {% endif %}
+      const serviceName = {{ service_name | default("VPN") | tojson }};
       const userData = {
         username: "{{ user.username }}",
         subscription_url: fullUrl,
@@ -109,6 +110,8 @@
           toastVisible: false,
           toastTimer: null,
           toastReturnFocus: null,
+          isSharing: false,
+          shareFeedback: '',
 
           selectedClient: null,
           iosRegionOpen: false,
@@ -289,6 +292,7 @@
               ));
 
               this.$watch('currentPlatform', () => {
+                  this.shareFeedback = '';
                   this.iosRegionOpen = false;
                   this.macMenu = null;
                   if (this.currentPlatform === 'macos') this.loadIncyMacDownloads();
@@ -587,6 +591,37 @@ get alternativeApps() {
               return app ? app.scheme : null;
           },
 
+          get shareData() {
+            return {
+              text: [
+                `Подключение к ${serviceName}`,
+                'Откройте ссылку на нужном устройстве и следуйте инструкции:',
+                this.user.subscription_url,
+              ].join('\n\n'),
+            };
+          },
+
+          get canShareKey() {
+            return !!this.user.subscription_url
+              && typeof navigator.share === 'function'
+              && (navigator.canShare?.(this.shareData) ?? true);
+          },
+
+          async shareKey() {
+            if (!this.canShareKey || this.isSharing) return;
+            this.shareFeedback = '';
+            this.isSharing = true;
+            try {
+              await navigator.share(this.shareData);
+              // Windows может завершить share() при открытии меню, до выбора или отмены.
+              if (/Windows NT/i.test(navigator.userAgent)) this.shareFeedback = 'hint';
+            } catch (error) {
+              this.shareFeedback = error instanceof DOMException && error.name === 'AbortError' ? 'hint' : 'error';
+            } finally {
+              this.isSharing = false;
+            }
+          },
+
           // Буфер обмена браузер даёт не везде: только по https, а встроенные окна приложений
           // (мессенджеры, VPN-клиенты) иногда его запрещают. Тогда — старый способ через выделение текста,
           // не вышло и так — уведомление об ошибке, а не тишина.
@@ -600,6 +635,7 @@ get alternativeApps() {
               copied = this.copyWithSelection(text);
             }
             if (copied) {
+              if (text === this.user.subscription_url) this.shareFeedback = '';
               this.showToast(message, 'success', returnFocus);
             } else {
               this.showToast('Не удалось скопировать', 'error', returnFocus);
@@ -854,13 +890,38 @@ get alternativeApps() {
             </div>
     
             <div x-show="selectedOs === 'QR'" class="qr-wrapper">
-                <p class="qr-title">Отсканируйте для подключения другого&nbsp;устройства</p>
+                <div class="qr-heading">
+                  <h3 class="qr-title">Подключите другое устройство</h3>
+                  <p class="qr-subtitle">Один ключ для всех устройств</p>
+                </div>
                 {# QR с логотипом «VPN» по центру — одна картинка, рисует scripts/qr-code.js (как
                    реферальный QR бота, src/utils/ref_qr.py) #}
                 <div class="qr-code">
                   <div id="qrcode-main" data-logo-src="{{ sub_statics }}assets/qr-logo.png?v={{ static_v }}"></div>
                 </div>
-                {{ copy_key_button('Скопировать ключ') }}
+                <div class="qr-actions">
+                  {{ copy_key_button('Скопировать ключ') }}
+                  <button type="button" class="text-btn qr-share-btn" x-show="canShareKey" :disabled="isSharing" @click="shareKey()">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                      <path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>
+                    </svg>
+                    <span>Отправить ключ</span>
+                  </button>
+                </div>
+                <div class="setup-notice qr-share-feedback" x-show="shareFeedback">
+                  <svg class="setup-notice__icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>
+                  </svg>
+                  <p class="setup-notice__text" role="status" x-text="shareFeedback === 'hint'
+                    ? 'Не нашли подходящий способ отправки? Скопируйте ключ и отправьте его по почте или через мессенджер.'
+                    : 'Не удалось отправить ключ. Скопируйте его и отправьте вручную.'"></p>
+                  <button type="button" class="qr-share-feedback__close" aria-label="Закрыть подсказку" @click="shareFeedback = ''">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <path d="m7 7 10 10M17 7 7 17"/>
+                    </svg>
+                  </button>
+                </div>
             </div>
     
             {# Вкладки платформ (макет NPVPN-2315): серые карточки «Скачайте приложение» и «Добавьте ключ»,
