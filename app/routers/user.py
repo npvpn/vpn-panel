@@ -275,13 +275,12 @@ def add_user_device(
     db: Session = Depends(get_db),
 ):
     hard_mode = bool(resolve_bot_settings(cast(DBUser, dbuser)).get("sub_device_limit_hard_mode"))
-    if hard_mode and dbuser.device_limit and crud.count_user_devices(db, dbuser) >= dbuser.device_limit:
-        raise HTTPException(status_code=403, detail="Device limit reached")
     try:
-        dbdevice = crud.create_user_device(db, dbuser, device)
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail="Device already exists")
-    return dbdevice
+        return crud.create_user_device(db, dbuser, device, hard_mode=hard_mode)
+    except crud.UserDeviceLimitReachedError as error:
+        raise HTTPException(status_code=403, detail="Device limit reached") from error
+    except crud.UserDeviceAlreadyExistsError as error:
+        raise HTTPException(status_code=409, detail="Device already exists") from error
 
 
 @router.put(
@@ -320,7 +319,7 @@ def delete_user_device(
     dbdevice = crud.get_user_device(db, dbuser, device_id)
     if not dbdevice:
         raise HTTPException(status_code=404, detail="Device not found")
-    crud.delete_user_device(db, dbdevice)
+    crud.revoke_user_device(db, dbdevice)
     return {"detail": "Device successfully deleted"}
 
 

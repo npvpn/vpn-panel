@@ -7,7 +7,6 @@ import importlib.util
 import pathlib
 import sys
 import types
-from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
@@ -15,7 +14,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 _share_stub = types.ModuleType("app.subscription.share")
 _share_stub.generate_v2ray_links = lambda *args, **kwargs: []
@@ -46,11 +44,10 @@ def _hash(token: str) -> str:
 
 
 @pytest.fixture
-def db():
+def db(tmp_path):
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{tmp_path / 'devices.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
@@ -127,8 +124,14 @@ def db():
 def client(db):
     app = FastAPI()
     app.include_router(bot_access_router.router)
-    app.dependency_overrides[get_db] = lambda: db
-    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: lambda: nullcontext(db)
+    factory = sessionmaker(bind=db.get_bind())
+
+    def request_db():
+        with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = request_db
+    app.dependency_overrides[bot_access.mutation_session_factory] = lambda: factory
     return TestClient(app)
 
 
@@ -152,15 +155,29 @@ def test_list_devices_returns_identity_fields(client):
     assert "203.0.113.1" not in response.text
 
 
-def test_delete_device_removes_row_and_repeat_is_404(client, db):
-    device_id = client.get("/api/bot-access/users/own_user/devices", headers=_auth()).json()[0]["id"]
+@pytest.mark.parametrize("device_status", ["active", "limited"])
+def test_delete_device_revokes_and_is_idempotent(client, db, device_status):
+    """Scoped DELETE сохраняет запись в списке и отметку времени при повторе."""
+    device = db.query(UserDevice).filter_by(hwid="phone").one()
+    device.status = device_status
+    db.commit()
+    path = "/api/bot-access/users/own_user/devices"
+    original = client.get(path, headers=_auth()).json()[0]
+    assert original["status"] == device_status
 
-    deleted = client.delete(f"/api/bot-access/users/own_user/devices/{device_id}", headers=_auth())
+    deleted = client.delete(f"{path}/{device.id}", headers=_auth())
     assert deleted.status_code == 200
-    assert db.query(UserDevice).filter(UserDevice.id == device_id).first() is None
+    revoked_devices = client.get(path, headers=_auth()).json()
+    assert len(revoked_devices) == 1
+    revoked = revoked_devices[0]
+    assert revoked == {**original, "status": "revoked", "last_seen": revoked["last_seen"]}
+    assert revoked["last_seen"] != original["last_seen"]
+    with sessionmaker(bind=db.get_bind())() as fresh:
+        assert fresh.query(UserDevice).filter_by(hwid="phone").one().status == "revoked"
 
-    again = client.delete(f"/api/bot-access/users/own_user/devices/{device_id}", headers=_auth())
-    assert again.status_code == 404
+    again = client.delete(f"{path}/{device.id}", headers=_auth())
+    assert again.status_code == 200
+    assert client.get(path, headers=_auth()).json() == [revoked]
 
 
 def test_foreign_device_is_404(client, db):

@@ -2,17 +2,18 @@
 Functions for managing proxy hosts, users, user templates, nodes, and administrative tasks.
 """
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from threading import Lock
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 from uuid import UUID
 
 from sqlalchemy import Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Query, Session, joinedload, selectinload
 from sqlalchemy.sql.functions import coalesce
 
@@ -1214,41 +1215,32 @@ def get_user_devices(db: Session, dbuser: User) -> list[UserDevice]:
 UNKNOWN_DEVICE_HWID = "Неизвестное устройство"
 
 
-def get_user_active_devices(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.last_seen.desc())
-        .all()
+def _registered_devices(db: Session, dbuser: User) -> Query[UserDevice]:
+    return db.query(UserDevice).filter(
+        UserDevice.user_id == dbuser.id,
+        UserDevice.status.in_(("active", "limited")),
     )
 
 
-def get_user_active_devices_by_first_seen(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.first_seen.asc(), UserDevice.id.asc())
-        .all()
-    )
+def get_user_registered_devices(db: Session, dbuser: User) -> list[UserDevice]:
+    return _registered_devices(db, dbuser).order_by(UserDevice.last_seen.desc()).all()
 
 
 def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | None) -> bool:
-    """True if the device is among the first N active by first_seen (then id)."""
+    """True if the device is among the first N registered by first_seen (then id)."""
     limit = dbuser.device_limit
     if not limit:
         return True
     if dbdevice is None:
         return False
-    for index, device in enumerate(get_user_active_devices_by_first_seen(db, dbuser)):
-        if device.id == dbdevice.id:
-            return index < int(limit)
-    return False
+    allowed_devices = (
+        _registered_devices(db, dbuser)
+        .with_entities(UserDevice.id)
+        .order_by(UserDevice.first_seen, UserDevice.id)
+        .limit(max(0, int(limit)))
+        .all()
+    )
+    return any(device_id == dbdevice.id for (device_id,) in allowed_devices)
 
 
 def get_user_device(db: Session, dbuser: User, device_id: int) -> UserDevice | None:
@@ -1272,7 +1264,7 @@ def count_user_devices(db: Session, dbuser: User) -> int:
 
 
 def is_device_limit_reached(db: Session, dbuser: User) -> bool:
-    """True when active devices are at or over the limit (e.g. 10/10, 11/10)."""
+    """True when registered devices are at or over the limit (e.g. 10/10, 11/10)."""
     limit = dbuser.device_limit
     if not limit:
         return False
@@ -1280,28 +1272,99 @@ def is_device_limit_reached(db: Session, dbuser: User) -> bool:
 
 
 def is_device_limit_exceeded(db: Session, dbuser: User) -> bool:
-    """True when active devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
+    """True when registered devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
     limit = dbuser.device_limit
     if not limit:
         return False
     return count_user_devices(db, dbuser) > int(limit)
 
 
-def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate) -> UserDevice:
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=device.hwid,
-        device_os=device.device_os,
-        ver_os=device.ver_os,
-        device_model=device.device_model,
-        user_agent=device.user_agent,
-        status="active",
+class UserDeviceAlreadyExistsError(Exception):
+    pass
+
+
+class UserDeviceLimitReachedError(Exception):
+    pass
+
+
+def _is_device_hwid_conflict(error: IntegrityError) -> bool:
+    original = error.orig
+    if original is not None and len(original.args) >= 2 and original.args[0] == 1062:  # MySQL ER_DUP_ENTRY
+        key = str(original.args[1]).rsplit(" for key ", 1)[-1].strip("'\x60").rsplit(".", 1)[-1]
+        return key == "uq_user_devices_user_id_hwid"
+    return str(original) == "UNIQUE constraint failed: user_devices.user_id, user_devices.hwid"
+
+
+def _lock_device_owner(db: Session, dbuser: User) -> None:
+    # Locking reads bypass an earlier REPEATABLE READ snapshot from authentication.
+    db.query(User).filter(User.id == dbuser.id).populate_existing().with_for_update().one()
+
+
+def _locked_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice | None:
+    return (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == dbuser.id, UserDevice.hwid == hwid)
+        .populate_existing()
+        .with_for_update()
+        .first()
     )
-    db.add(dbdevice)
+
+
+_DeviceResult = TypeVar("_DeviceResult")
+
+
+def _run_device_transaction(db: Session, operation: Callable[[], _DeviceResult]) -> _DeviceResult:
+    for attempt in range(3):
+        try:
+            return operation()
+        except OperationalError as error:
+            if not error.orig.args or error.orig.args[0] != 1213:
+                raise
+            db.rollback()
+            if attempt == 2:
+                raise
+    raise AssertionError("unreachable")
+
+
+def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool = False) -> UserDevice:
+    return _run_device_transaction(db, lambda: _create_user_device(db, dbuser, device, hard_mode=hard_mode))
+
+
+def _create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool) -> UserDevice:
+    _lock_device_owner(db, dbuser)
+    dbdevice = _locked_device_by_hwid(db, dbuser, device.hwid)
+    if dbdevice is not None and dbdevice.status != "revoked":
+        raise UserDeviceAlreadyExistsError
+    if hard_mode and dbuser.device_limit:
+        occupied = (
+            db.query(UserDevice.id)
+            .filter(UserDevice.user_id == dbuser.id, or_(UserDevice.status.is_(None), UserDevice.status != "revoked"))
+            .with_for_update()
+            .all()
+        )
+        if len(occupied) >= int(dbuser.device_limit):
+            raise UserDeviceLimitReachedError
+
+    metadata = device.model_dump(exclude={"hwid", "status"}, exclude_none=True)
+    if dbdevice is None:
+        dbdevice = UserDevice(user_id=dbuser.id, hwid=device.hwid, status="active", **metadata)
+        db.add(dbdevice)
+    else:
+        reactivated = (
+            db.query(UserDevice)
+            .filter(UserDevice.id == dbdevice.id, UserDevice.status == "revoked")
+            .update({**metadata, "status": "active"}, synchronize_session=False)
+        )
+        if not reactivated:
+            db.rollback()
+            raise UserDeviceAlreadyExistsError
+
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as error:
         db.rollback()
+        if _is_device_hwid_conflict(error):
+            raise UserDeviceAlreadyExistsError from error
         raise
     db.refresh(dbdevice)
     return dbdevice
@@ -1323,17 +1386,13 @@ def update_user_device(db: Session, dbdevice: UserDevice, device: UserDeviceUpda
     return dbdevice
 
 
-def delete_user_device(db: Session, dbdevice: UserDevice) -> None:
-    db.delete(dbdevice)
+def revoke_user_device(db: Session, dbdevice: UserDevice) -> None:
+    (
+        db.query(UserDevice)
+        .filter(UserDevice.id == dbdevice.id, UserDevice.status != "revoked")
+        .update({"status": "revoked", "last_seen": datetime.utcnow()}, synchronize_session=False)
+    )
     db.commit()
-
-
-def revoke_user_device(db: Session, dbdevice: UserDevice) -> UserDevice:
-    dbdevice.status = "revoked"
-    dbdevice.last_seen = datetime.utcnow()
-    db.commit()
-    db.refresh(dbdevice)
-    return dbdevice
 
 
 def _update_device_metadata(
@@ -1349,8 +1408,6 @@ def _update_device_metadata(
     dbdevice.device_model = device_model or dbdevice.device_model
     dbdevice.user_agent = user_agent or dbdevice.user_agent
     dbdevice.last_ip = client_ip or dbdevice.last_ip
-    if dbdevice.status == "revoked":
-        dbdevice.status = "active"
     dbdevice.last_seen = datetime.utcnow()
 
 
@@ -1366,17 +1423,54 @@ def register_user_device(
     hard_mode: bool = False,
     client_ip: str | None = None,
 ) -> tuple[bool, bool]:
-    if not hwid:
-        dbdevice = get_user_device_by_hwid(db, dbuser, UNKNOWN_DEVICE_HWID)
-        if dbdevice:
-            if _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent):
-                _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-                db.commit()
-                return True, False
-            return False, True
+    """Return whether registration succeeded and whether the client is unsupported."""
+    _, unsupported = register_subscription_device(
+        db, dbuser, hwid, device_os, ver_os, device_model, user_agent, hard_mode=hard_mode, client_ip=client_ip
+    )
+    return not unsupported, unsupported
+
+
+def register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None = None,
+) -> tuple[bool, bool]:
+    """Register a device and return (over_limit, unsupported_client)."""
+    return _run_device_transaction(
+        db,
+        lambda: _register_subscription_device(
+            db, dbuser, hwid, device_os, ver_os, device_model, user_agent, hard_mode=hard_mode, client_ip=client_ip
+        ),
+    )
+
+
+def _register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None,
+) -> tuple[bool, bool]:
+    lookup_hwid = hwid or UNKNOWN_DEVICE_HWID
+    _lock_device_owner(db, dbuser)
+    dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+    inserted = False
+    if dbdevice is None:
         dbdevice = UserDevice(
             user_id=dbuser.id,
-            hwid=UNKNOWN_DEVICE_HWID,
+            hwid=lookup_hwid,
             device_os=device_os,
             ver_os=ver_os,
             device_model=device_model,
@@ -1386,35 +1480,44 @@ def register_user_device(
         )
         db.add(dbdevice)
         try:
-            db.commit()
-        except IntegrityError:
+            # SessionLocal disables autoflush. The new row must take its place in the ranking.
+            db.flush()
+        except IntegrityError as error:
             db.rollback()
-            return True, False
-        return True, False
+            if not _is_device_hwid_conflict(error):
+                raise
+            _lock_device_owner(db, dbuser)
+            dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+            if dbdevice is None:
+                raise
+        else:
+            inserted = True
 
-    dbdevice = get_user_device_by_hwid(db, dbuser, hwid)
-    if dbdevice:
+    if not inserted:
+        if not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent):
+            db.commit()
+            return False, True
         _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-        db.commit()
-        return True, False
 
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=hwid,
-        device_os=device_os,
-        ver_os=ver_os,
-        device_model=device_model,
-        user_agent=user_agent,
-        last_ip=client_ip,
-        status="active",
+    if dbdevice.status == "revoked":
+        dbdevice.status = "active"
+        db.flush()
+
+    limit = dbuser.device_limit
+    allowed = (
+        _registered_devices(db, dbuser)
+        .with_entities(UserDevice.id)
+        .order_by(UserDevice.first_seen, UserDevice.id)
+        .limit(max(0, int(limit)))
+        .with_for_update()
+        .all()
+        if limit
+        else []
     )
-    db.add(dbdevice)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        return True, False
-    return True, False
+    over_limit = bool(limit) and not any(device_id == dbdevice.id for (device_id,) in allowed)
+    dbdevice.status = "limited" if hard_mode and over_limit else "active"
+    db.commit()
+    return over_limit, False
 
 
 def reset_user_data_usage(db: Session, dbuser: User) -> User:

@@ -385,8 +385,8 @@ def revoke_subscription_device(
         raise HTTPException(status_code=403, detail="Subscription is not active")
 
     dbdevice = crud.get_user_device(db, dbuser, device_id)
-    if not dbdevice or dbdevice.status != "active":
-        raise HTTPException(status_code=404, detail="Active device not found")
+    if not dbdevice:
+        raise HTTPException(status_code=404, detail="Device not found")
 
     crud.revoke_user_device(db, dbdevice)
 
