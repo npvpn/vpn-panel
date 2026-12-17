@@ -1,5 +1,6 @@
 import time
 
+from fastapi import Depends
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import Session
@@ -9,6 +10,7 @@ from app.utils.db_metrics import db_checkout_slow_total, db_checkout_timeout_tot
 from app.utils.request_context import request_handler_var, request_id_var
 
 from .base import Base, SessionLocal, engine  # noqa
+from .request_admission import request_db_admission
 
 
 def checkout_db_connection(db: Session) -> None:
@@ -59,12 +61,12 @@ class GetDB:  # Context Manager
         self.db.close()
 
 
-def get_db():  # Dependency
+def get_db(_admission: None = Depends(request_db_admission, scope="request")):  # Dependency
     with GetDB() as db:
         yield db
 
 
-def get_db_for_sync_handler():
+def get_db_for_sync_handler(_admission: None = Depends(request_db_admission, scope="request")):
     """Prepare a session without reserving a connection before a sync handler runs."""
     with SessionLocal() as db:
         yield db
