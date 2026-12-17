@@ -7,6 +7,7 @@ const document = {};
 const clipboard = [];
 const close = {};
 let state;
+let createState;
 let onTimeout;
 
 const context = vm.createContext({
@@ -23,17 +24,23 @@ const context = vm.createContext({
   clearTimeout() {
     onTimeout = undefined;
   },
-  Alpine: { data: (_, factory) => { state = factory(); } },
+  Alpine: { data: (_, factory) => { createState = factory; } },
 });
 document.addEventListener = (event, callback) => {
   assert.equal(event, 'alpine:init');
   callback();
 };
 vm.runInContext(scenario.controller, context);
+state = createState();
 state.$refs = { [scenario.closeRef]: close };
 context.state = state;
 
 const evaluateBinding = (expression) => vm.runInContext(`with (state) { (${expression}) }`, context);
+const assertShareFeedback = (feedback) => {
+  assert.equal(state.shareFeedback, feedback);
+  assert.equal(Boolean(evaluateBinding(scenario.descriptionVisibility)), !feedback);
+  assert.equal(Boolean(evaluateBinding(scenario.feedbackVisibility)), Boolean(feedback));
+};
 
 async function verify() {
   assert.equal(evaluateBinding(scenario.inertBinding), '');
@@ -72,7 +79,7 @@ async function verify() {
   assert.equal(document.activeElement, otherControl);
 
   assert.equal(evaluateBinding(scenario.shareVisibility), false);
-  assert.equal(state.shareFeedback, '');
+  assertShareFeedback('');
   const { navigator } = context;
   navigator.share = async ({ text }) => assert.equal(text, scenario.expectedShareText);
   navigator.canShare = () => false;
@@ -81,23 +88,31 @@ async function verify() {
   assert.equal(evaluateBinding(scenario.shareVisibility), true);
 
   await evaluateBinding(scenario.shareHandler);
-  assert.equal(state.shareFeedback, '');
+  assertShareFeedback('');
   navigator.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
   await evaluateBinding(scenario.shareHandler);
-  assert.equal(state.shareFeedback, 'hint');
+  assertShareFeedback('hint');
   evaluateBinding(scenario.closeShareHint);
-  assert.equal(state.shareFeedback, '');
+  assertShareFeedback('');
+  await evaluateBinding(scenario.shareHandler);
+  assertShareFeedback('');
 
+  state = createState();
+  state.$refs = { [scenario.closeRef]: close };
+  context.state = state;
+  navigator.userAgent = 'Mozilla/5.0 (Android 15)';
   navigator.share = async () => { throw new DOMException('Canceled', 'AbortError'); };
   await evaluateBinding(scenario.shareHandler);
-  assert.equal(state.shareFeedback, 'hint');
+  assertShareFeedback('hint');
   await evaluateBinding(scenario.copyHandlers[0]);
   assert.equal(clipboard.at(-1), scenario.expectedUrl);
-  assert.equal(state.shareFeedback, '');
+  assertShareFeedback('');
+  await evaluateBinding(scenario.shareHandler);
+  assertShareFeedback('');
 
   navigator.share = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
   await evaluateBinding(scenario.shareHandler);
-  assert.equal(state.shareFeedback, 'error');
+  assertShareFeedback('error');
 }
 
 verify().catch((error) => {

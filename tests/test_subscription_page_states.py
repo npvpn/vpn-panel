@@ -146,16 +146,26 @@ def test_subscription_copy_and_toast_controls_render():
     assert 'aria-label="Закрыть"' in close[0]
 
 
-def _qr_share_controls(html: str) -> tuple[re.Match[str], re.Match[str]]:
+def _qr_share_controls(html: str) -> dict[str, str]:
     qr, platform_content = html.split('class="qr-wrapper"', 1)[1].split('class="setup-steps"', 1)
     assert "Подключите другое устройство" in qr
     assert "Один ключ для всех устройств" in qr
     assert "Отправить ключ" in qr
     assert "Отправить ключ" not in platform_content
+    assert "Отправьте ключ на другое устройство, чтобы подключить VPN без Telegram" in qr
+    assert "Вы также можете скопировать ключ и отправить его по почте или через мессенджер" in qr
     share = re.search(r'<button[^>]*class="text-btn qr-share-btn"[^>]*x-show="([^"]+)"[^>]*@click="([^"]+)"', qr)
+    description = re.search(r'<p class="qr-transfer__description" x-show="([^"]+)"', qr)
+    feedback = re.search(r'<div class="setup-notice qr-share-feedback" x-show="([^"]+)"', qr)
     close_hint = re.search(r'<button[^>]*class="qr-share-feedback__close"[^>]*@click="([^"]+)"', qr)
-    assert share and close_hint
-    return share, close_hint
+    assert share and description and feedback and close_hint
+    return {
+        "shareVisibility": share[1],
+        "shareHandler": share[2],
+        "descriptionVisibility": description[1],
+        "feedbackVisibility": feedback[1],
+        "closeShareHint": close_hint[1],
+    }
 
 
 @pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
@@ -174,7 +184,6 @@ def test_subscription_copy_share_and_feedback(subscription_url, expected_url):
     close = re.search(r'<button[^>]*class="toast__close"[^>]*\bx-ref="([^"]+)"[^>]*@click="([^"]+)"', html)
     inert = re.search(r'<div class="toast"[^>]*:inert="([^"]+)"', html)
     assert close and inert
-    share, close_hint = _qr_share_controls(html)
     scenario = {
         "controller": controller,
         "copyHandlers": [
@@ -185,9 +194,7 @@ def test_subscription_copy_share_and_feedback(subscription_url, expected_url):
         "closeHandler": close[2],
         "inertBinding": inert[1],
         "expectedUrl": expected_url,
-        "shareVisibility": share[1],
-        "shareHandler": share[2],
-        "closeShareHint": close_hint[1],
+        **_qr_share_controls(html),
         "expectedShareText": (
             f"Подключение к {_SERVICE_NAME}\n\n"
             "Откройте ссылку на нужном устройстве и следуйте инструкции:\n\n"
