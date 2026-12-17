@@ -1138,6 +1138,7 @@
 
 .qr-share-feedback.setup-notice {
     flex-direction: row;
+    gap: 8px;
     background: var(--surface-2);
 }
 
@@ -1148,6 +1149,8 @@
 .qr-share-feedback .setup-notice__text {
     flex: 1;
     font-weight: 400;
+    line-height: 150%;
+    text-wrap: balance;
 }
 
 .qr-share-feedback__close {
