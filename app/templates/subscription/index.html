@@ -2,8 +2,8 @@
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
 {% from "apple-install.html" import app_install_list, ios_install, mac_install %}
-{% macro copy_key_button(label='Копировать ключ') %}
-  <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url)">
+{% macro copy_key_button(label='Копировать ключ', show_manual_copy=false) %}
+  <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url{% if show_manual_copy %}, undefined, true{% endif %})">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 3H4V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 7H20V19C20 20.1046 19.1046 21 18 21H10C8.89543 21 8 20.1046 8 19V7Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     <span>{{ label }}</span>
   </button>
@@ -67,6 +67,7 @@
         fullUrl = `${window.location.origin}${sub}`;
       }
       {% endif %}
+      const serviceName = {{ service_name | default("VPN") | tojson }};
       const userData = {
         username: "{{ user.username }}",
         subscription_url: fullUrl,
@@ -109,6 +110,9 @@
           toastVisible: false,
           toastTimer: null,
           toastReturnFocus: null,
+          isSharing: false,
+          shareFeedback: '',
+          hasShownShareHint: false,
 
           selectedClient: null,
           iosRegionOpen: false,
@@ -289,6 +293,7 @@
               ));
 
               this.$watch('currentPlatform', () => {
+                  this.shareFeedback = '';
                   this.iosRegionOpen = false;
                   this.macMenu = null;
                   if (this.currentPlatform === 'macos') this.loadIncyMacDownloads();
@@ -587,10 +592,51 @@ get alternativeApps() {
               return app ? app.scheme : null;
           },
 
+          get shareData() {
+            return {
+              text: [
+                `Подключение к ${serviceName}`,
+                'Откройте ссылку на нужном устройстве и следуйте инструкции:',
+                this.user.subscription_url,
+              ].join('\n\n'),
+            };
+          },
+
+          get canShareKey() {
+            return !!this.user.subscription_url
+              && typeof navigator.share === 'function'
+              && (navigator.canShare?.(this.shareData) ?? true);
+          },
+
+          showShareHintOnce() {
+            if (this.hasShownShareHint) return;
+            this.hasShownShareHint = true;
+            this.shareFeedback = 'hint';
+          },
+
+          async shareKey() {
+            if (!this.canShareKey || this.isSharing) return;
+            this.shareFeedback = '';
+            this.isSharing = true;
+            try {
+              await navigator.share(this.shareData);
+              // Windows может завершить share() при открытии меню, до выбора или отмены.
+              if (/Windows NT/i.test(navigator.userAgent)) this.showShareHintOnce();
+            } catch (error) {
+              if (error instanceof DOMException && error.name === 'AbortError') {
+                this.showShareHintOnce();
+              } else {
+                this.shareFeedback = 'error';
+              }
+            } finally {
+              this.isSharing = false;
+            }
+          },
+
           // Буфер обмена браузер даёт не везде: только по https, а встроенные окна приложений
           // (мессенджеры, VPN-клиенты) иногда его запрещают. Тогда — старый способ через выделение текста,
           // не вышло и так — уведомление об ошибке, а не тишина.
-          async copyToClipboard(text, message = 'Ключ скопирован') {
+          async copyToClipboard(text, message = 'Ключ скопирован', showManualCopy = false) {
             const returnFocus = document.activeElement;
             let copied = false;
             try {
@@ -600,7 +646,10 @@ get alternativeApps() {
               copied = this.copyWithSelection(text);
             }
             if (copied) {
+              if (text === this.user.subscription_url) this.shareFeedback = '';
               this.showToast(message, 'success', returnFocus);
+            } else if (showManualCopy && text) {
+              this.shareFeedback = 'copy-error';
             } else {
               this.showToast('Не удалось скопировать', 'error', returnFocus);
             }
@@ -854,13 +903,57 @@ get alternativeApps() {
             </div>
     
             <div x-show="selectedOs === 'QR'" class="qr-wrapper">
-                <p class="qr-title">Отсканируйте для подключения другого&nbsp;устройства</p>
+                <div class="qr-heading">
+                  <h3 class="qr-title">Подключите другое устройство</h3>
+                  <p class="qr-subtitle">Один ключ для всех устройств с учётом лимита тарифа</p>
+                </div>
                 {# QR с логотипом «VPN» по центру — одна картинка, рисует scripts/qr-code.js (как
                    реферальный QR бота, src/utils/ref_qr.py) #}
                 <div class="qr-code">
                   <div id="qrcode-main" data-logo-src="{{ sub_statics }}assets/qr-logo.png?v={{ static_v }}"></div>
                 </div>
-                {{ copy_key_button('Скопировать ключ') }}
+                <div class="qr-transfer">
+                  <div class="qr-actions">
+                    {{ copy_key_button('Скопировать ключ', show_manual_copy=true) }}
+                    <button type="button" class="text-btn qr-share-btn" x-show="canShareKey" :disabled="isSharing" @click="shareKey()">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                        <path d="m8.6 10.5 6.8-4m-6.8 7 6.8 4"/>
+                      </svg>
+                      <span>Отправить ключ</span>
+                    </button>
+                  </div>
+                  <p class="qr-transfer__description" x-show="!shareFeedback && user.subscription_url" x-text="canShareKey
+                    ? 'Отправьте ключ на другое устройство, чтобы подключить VPN без Telegram'
+                    : 'Скопируйте ключ и отправьте его по почте или через мессенджер. Telegram не нужен.'"></p>
+                  <div class="setup-notice qr-share-feedback" x-show="shareFeedback">
+                    <svg class="setup-notice__icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>
+                    </svg>
+                    <div class="qr-share-feedback__body">
+                      <p class="setup-notice__text" role="status" x-show="shareFeedback !== 'copy-error'">
+                        <span x-show="shareFeedback === 'hint'">Вы также можете скопировать ключ и отправить его по почте или через мессенджер</span>
+                        <span x-show="shareFeedback === 'error'">
+                          <strong class="qr-share-feedback__title">Не удалось отправить ключ</strong>
+                          Скопируйте его и отправьте вручную.
+                        </span>
+                      </p>
+                      <div x-show="shareFeedback === 'copy-error'">
+                        <p class="setup-notice__text" role="alert">
+                          <strong class="qr-share-feedback__title">Не удалось скопировать ключ</strong>
+                          Выделите и скопируйте его вручную.
+                        </p>
+                        <input type="text" class="qr-share-feedback__link" aria-label="Ссылка подписки"
+                          :value="user.subscription_url" readonly @focus="$event.target.select()">
+                      </div>
+                    </div>
+                    <button type="button" class="qr-share-feedback__close" aria-label="Закрыть подсказку" @click="shareFeedback = ''">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                        <path d="m7 7 10 10M17 7 7 17"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
             </div>
     
             {# Вкладки платформ (макет NPVPN-2315): серые карточки «Скачайте приложение» и «Добавьте ключ»,

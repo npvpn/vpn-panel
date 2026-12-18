@@ -19,6 +19,7 @@ import pytest
 _ROOT = pathlib.Path(__file__).parent.parent
 _DIR = _ROOT / "app" / "templates" / "subscription"
 _CABINET = "https://cab.example.com"
+_SERVICE_NAME = 'Тестовый VPN "Плюс"'
 _NODE = shutil.which("node")
 
 
@@ -34,6 +35,7 @@ def _render(template: str, *, web_url: str = _CABINET, pay_url: str = "", subscr
         "sub_path": "sub",
         "web_url": web_url,
         "bot_url": "",
+        "service_name": _SERVICE_NAME,
         "show_ads": True,
         "sub_statics": "/statics/subscription/",
         "support": {"mode": "none"},
@@ -93,6 +95,7 @@ def test_settings_replaced_by_fallback_in_states(template, title, button):
     # QR и инструкции в состояниях не сработают — вместо них заглушка с действием
     html = _render(template, pay_url="https://pay.example")
     assert 'id="qrcode-main"' not in html
+    assert "Отправить ключ" not in html
     fallback = _fallback(html)
     assert f">{title}<" in fallback
     assert button in fallback
@@ -143,6 +146,38 @@ def test_subscription_copy_and_toast_controls_render():
     assert 'aria-label="Закрыть"' in close[0]
 
 
+def _qr_share_controls(html: str) -> dict[str, str]:
+    qr, platform_content = html.split('class="qr-wrapper"', 1)[1].split('class="setup-steps"', 1)
+    assert "Подключите другое устройство" in qr
+    assert "Один ключ для всех устройств с учётом лимита тарифа" in qr
+    assert "Отправить ключ" in qr
+    assert "Отправить ключ" not in platform_content
+    assert "Отправьте ключ на другое устройство, чтобы подключить VPN без Telegram" in qr
+    assert "Вы также можете скопировать ключ и отправить его по почте или через мессенджер" in qr
+    assert "Не удалось скопировать ключ</strong>" in qr
+    assert "Не удалось отправить ключ</strong>" in qr
+    assert "Скопируйте его и отправьте вручную." in qr
+    assert "Выделите и скопируйте его вручную." in qr
+    assert re.search(r'<input[^>]*aria-label="Ссылка подписки"[^>]*:value="user.subscription_url"[^>]*readonly', qr)
+    share = re.search(
+        r'<button[^>]*class="text-btn qr-share-btn"[^>]*x-show="([^"]+)"[^>]*:disabled="([^"]+)"[^>]*@click="([^"]+)"',
+        qr,
+    )
+    description = re.search(r'<p class="qr-transfer__description" x-show="([^"]+)" x-text="([^"]+)"', qr)
+    feedback = re.search(r'<div class="setup-notice qr-share-feedback" x-show="([^"]+)"', qr)
+    close_hint = re.search(r'<button[^>]*class="qr-share-feedback__close"[^>]*@click="([^"]+)"', qr)
+    assert share and description and feedback and close_hint
+    return {
+        "shareVisibility": share[1],
+        "shareDisabled": share[2],
+        "shareHandler": share[3],
+        "descriptionVisibility": description[1],
+        "descriptionText": description[2],
+        "feedbackVisibility": feedback[1],
+        "closeShareHint": close_hint[1],
+    }
+
+
 @pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
 @pytest.mark.parametrize(
     ("subscription_url", "expected_url"),
@@ -151,7 +186,7 @@ def test_subscription_copy_and_toast_controls_render():
         ("/sub/TOKEN", "https://panel.example.test/sub/TOKEN"),
     ],
 )
-def test_subscription_copy_and_toast_behavior(subscription_url, expected_url):
+def test_subscription_copy_share_and_feedback(subscription_url, expected_url):
     html = _render("index.html", subscription_url=subscription_url)
     controller = next(
         script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
@@ -169,6 +204,12 @@ def test_subscription_copy_and_toast_behavior(subscription_url, expected_url):
         "closeHandler": close[2],
         "inertBinding": inert[1],
         "expectedUrl": expected_url,
+        **_qr_share_controls(html),
+        "expectedShareText": (
+            f"Подключение к {_SERVICE_NAME}\n\n"
+            "Откройте ссылку на нужном устройстве и следуйте инструкции:\n\n"
+            f"{expected_url}"
+        ),
     }
     result = subprocess.run(
         [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_copy_harness.js")],
