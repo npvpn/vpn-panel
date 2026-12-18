@@ -79,14 +79,41 @@ async function verify() {
   assert.equal(document.activeElement, otherControl);
 
   assert.equal(evaluateBinding(scenario.shareVisibility), false);
+  const manualDescription = 'Скопируйте ключ и отправьте его по почте или через мессенджер. Telegram не нужен.';
+  assert.equal(evaluateBinding(scenario.descriptionText), manualDescription);
   assertShareFeedback('');
   const { navigator } = context;
   navigator.share = async ({ text }) => assert.equal(text, scenario.expectedShareText);
   navigator.canShare = () => false;
   assert.equal(evaluateBinding(scenario.shareVisibility), false);
+  assert.equal(evaluateBinding(scenario.descriptionText), manualDescription);
   navigator.canShare = () => true;
   assert.equal(evaluateBinding(scenario.shareVisibility), true);
+  assert.equal(evaluateBinding(scenario.descriptionText), 'Отправьте ключ на другое устройство, чтобы подключить VPN без Telegram');
 
+  delete navigator.canShare;
+  assert.equal(evaluateBinding(scenario.shareVisibility), true);
+  const subscriptionUrl = state.user.subscription_url;
+  state.user.subscription_url = '';
+  assert.equal(evaluateBinding(scenario.shareVisibility), false);
+  state.user.subscription_url = subscriptionUrl;
+
+  let finishShare;
+  let shares = 0;
+  navigator.share = ({ text }) => {
+    assert.equal(text, scenario.expectedShareText);
+    shares += 1;
+    return new Promise(resolve => { finishShare = resolve; });
+  };
+  const pendingShare = evaluateBinding(scenario.shareHandler);
+  assert.equal(evaluateBinding(scenario.shareDisabled), true);
+  await evaluateBinding(scenario.shareHandler);
+  assert.equal(shares, 1);
+  finishShare();
+  await pendingShare;
+  assert.equal(evaluateBinding(scenario.shareDisabled), false);
+
+  navigator.share = async ({ text }) => assert.equal(text, scenario.expectedShareText);
   await evaluateBinding(scenario.shareHandler);
   assertShareFeedback('');
   navigator.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
@@ -113,6 +140,27 @@ async function verify() {
   navigator.share = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
   await evaluateBinding(scenario.shareHandler);
   assertShareFeedback('error');
+
+  evaluateBinding(scenario.closeHandler);
+  const writeText = navigator.clipboard.writeText;
+  navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+  state.copyWithSelection = () => false;
+  await evaluateBinding(scenario.copyHandlers[0]);
+  assertShareFeedback('copy-error');
+  assert.equal(evaluateBinding(scenario.inertBinding), '');
+
+  state.copyWithSelection = () => true;
+  await evaluateBinding(scenario.copyHandlers[0]);
+  assertShareFeedback('');
+  assert.equal(state.toast, 'Ключ скопирован');
+  evaluateBinding(scenario.closeHandler);
+
+  state.copyWithSelection = () => false;
+  await evaluateBinding(scenario.copyHandlers[1]);
+  assertShareFeedback('');
+  assert.equal(state.toast, 'Не удалось скопировать');
+  assert.equal(state.toastKind, 'error');
+  navigator.clipboard.writeText = writeText;
 }
 
 verify().catch((error) => {
