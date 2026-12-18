@@ -15,6 +15,7 @@ from dataclasses import dataclass
 class TorrentContext:
     blocked_node_ids: frozenset[int]
     stub_text: str
+    host_ids: frozenset[int] = frozenset()
 
     @classmethod
     def empty(cls) -> TorrentContext:
@@ -22,9 +23,11 @@ class TorrentContext:
 
     @property
     def has_blocks(self) -> bool:
-        return bool(self.blocked_node_ids)
+        return bool(self.blocked_node_ids or self.host_ids)
 
     def affects(self, host: Mapping) -> bool:
+        if host.get("id") in self.host_ids:
+            return True
         if not self.blocked_node_ids:
             return False
         host_node_ids: Iterable[int] = host.get("node_ids") or ()

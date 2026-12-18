@@ -209,3 +209,397 @@ def test_empty_webhook_token_closes_the_route(client, db, monkeypatch):
     )
     assert response.status_code == 503
     assert db.query(TorrentUserBlock).count() == 0
+
+
+def test_location_event_repeat_release_and_replay(db):
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_events import ingest, release
+    from app.services.torrent_projection import project
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.commit()
+    now = datetime(2026, 12, 15)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    assert ingest(db, 1, event, now, 60) == "pending"
+    db.commit()
+    row = db.get(TorrentRestriction, (1, 3))
+    assert row.blocked_until == now + timedelta(hours=1)
+    assert ingest(db, 1, event, now + timedelta(minutes=1), 60) == "duplicate"
+    release(row, now + timedelta(minutes=2))
+    db.commit()
+    assert (
+        ingest(db, 1, {**event, "event_id": "246d929a-7aa4-476d-a4b1-10cd97c5bd14"}, now + timedelta(minutes=3), 60)
+        == "stale"
+    )
+    assert row.blocked_until == now + timedelta(minutes=2)
+
+
+def test_restriction_filters_only_affected_tag_and_host(db):
+    from app.db.models import ProxyHost
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="NL", nodes=[db.get(Node, 1)]))
+    from app.db.models import TorrentRestriction
+    from app.services.torrent_projection import exclusions
+    from app.xray.node_config import restrict_inbounds
+
+    now = datetime.now()
+    db.add(
+        TorrentRestriction(
+            user_id=1,
+            host_id=3,
+            revision=1,
+            state="pending",
+            reason="BOTNET",
+            blocked_until=now + timedelta(days=1),
+            targets=[[1, "NL"]],
+        )
+    )
+    db.commit()
+    ctx = build_torrent_context(db, 1, is_revoked=False, is_expired=False, bot_settings={}, now=now)
+    assert ctx.affects({"id": 3}) and not ctx.affects({"id": 4, "node_ids": [1]})
+    cfg = {
+        "inbounds": [
+            {"tag": tag, "settings": {"clients": [{"email": "1.alice"}, {"email": "11.bob"}]}} for tag in ("NL", "DE")
+        ]
+    }
+    copy = restrict_inbounds(cfg, exclusions(db, 1))
+    assert [len(i["settings"]["clients"]) for i in copy["inbounds"]] == [1, 2]
+    assert len(cfg["inbounds"][0]["settings"]["clients"]) == 2
+
+
+def test_enforcement_retries_and_respects_revoked_account(db, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_enforcement import reconcile
+
+    now = datetime.now()
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    row = TorrentRestriction(
+        user_id=1,
+        host_id=3,
+        revision=1,
+        state="pending",
+        reason="BOTNET",
+        blocked_until=now + timedelta(days=1),
+        targets=[[1, "entry"]],
+    )
+    db.add(row)
+    db.commit()
+
+    @contextmanager
+    def session():
+        yield db
+
+    calls = []
+    monkeypatch.setattr(xray, "nodes", {}, raising=False)
+    reconcile(session, now)
+    assert row.state == "pending"
+    api = SimpleNamespace(remove_inbound_user=lambda **kw: calls.append(kw))
+    xray.nodes[1] = SimpleNamespace(api=api, inbound_tags={"entry"})
+    reconcile(session, now)
+    assert row.state == "partial" and calls[0]["email"] == "1.alice"
+    row.state = "pending"
+    db.commit()
+    calls.clear()
+    results = iter([2, 0])
+
+    def request(session_id, path, **params):
+        if path == "/":
+            return {"capabilities": {"torrent_disconnect": 1}}
+        assert session_id == "session" and path == "/torrent-disconnect"
+        if "instance" not in params:
+            return {"instance": "live"}
+        assert calls[-1]["email"] == params["email"] == "1.alice"
+        assert params["instance"] == "live" and params["inbound_tag"] == "entry"
+        return dict(closed=next(results), remaining=0, partial=False)
+
+    xray.nodes[1]._session_id = "session"
+    xray.nodes[1].pilot_request = request
+    reconcile(session, now)
+    assert row.state == "verifying"
+    reconcile(session, now)
+    assert row.state == "applied"
+    db.get(User, 1).status = "disabled"
+    db.commit()
+    reconcile(session, now + timedelta(days=2))
+    assert row.state == "released"
+
+
+def test_delivery_ack_only_after_commit(db):
+    from contextlib import contextmanager
+
+    from app.db.models import TorrentEvent
+    from app.services.torrent_delivery import receive
+
+    now = datetime.now()
+    event = dict(
+        generation="old",
+        email=None,
+        inbound_tag="entry",
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+
+    @contextmanager
+    def session():
+        yield db
+
+    calls = []
+
+    def request(path, **kw):
+        if kw.get("ack"):
+            assert not db.in_transaction()
+            assert db.get(TorrentEvent, (1, event["event_id"])).result == "stale"
+            calls.append(kw["ack"])
+        return dict(events=[event], generation="old")
+
+    receive(session, 1, request, now, 60)
+    assert calls == [[event["event_id"]]]
+
+
+def test_reassigned_tag_only_follows_location(db):
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_projection import exclusions
+
+    db.add_all(
+        [
+            ProxyHost(id=i, remark=tag, address="edge", inbound_tag=tag, nodes=[db.get(Node, 1)])
+            for i, tag in [(3, "new"), (4, "old")]
+        ]
+    )
+    db.add(
+        TorrentRestriction(
+            user_id=1,
+            host_id=3,
+            revision=1,
+            state="applied",
+            reason="TORRENT",
+            blocked_until=datetime.now() + timedelta(days=2),
+            targets=[[1, "old"]],
+        )
+    )
+    db.commit()
+    assert exclusions(db, 1) == {"new": [1]}
+
+
+def test_revoke_during_release_reconciles_again(db, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_enforcement import reconcile
+    from app.xray import operations
+
+    now = datetime.now()
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.add(
+        TorrentRestriction(
+            user_id=1,
+            host_id=3,
+            revision=1,
+            state="pending",
+            reason="BOTNET",
+            blocked_until=now,
+            targets=[[1, "entry"]],
+        )
+    )
+    db.commit()
+
+    @contextmanager
+    def session():
+        yield db
+
+    calls = []
+
+    def add(**kw):
+        db.get(User, 1).status = "disabled"
+        db.commit()
+        calls.append("stale add")
+
+    api = SimpleNamespace(remove_inbound_user=lambda **kw: calls.append("remove"), add_inbound_user=add)
+    monkeypatch.setattr(
+        operations,
+        "user_projection",
+        lambda u: SimpleNamespace(email="1.alice", accounts={"entry": "key"} if u.status == "active" else {}),
+    )
+    monkeypatch.setattr(xray, "nodes", {1: SimpleNamespace(api=api)}, raising=False)
+    reconcile(session, now)
+    assert calls == ["remove", "stale add", "remove"]
+
+
+def test_no_ack_when_commit_fails(db, monkeypatch):
+    from contextlib import nullcontext
+
+    import pytest
+
+    from app.services.torrent_delivery import receive
+
+    def fail():
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(db, "commit", fail)
+
+    def request(path, **kw):
+        assert not kw
+        return dict(
+            events=[
+                dict(
+                    event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+                    observed_at=1,
+                    outbound_tag="TORRENT",
+                    generation="old",
+                )
+            ]
+        )
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        receive(lambda: nullcontext(db), 1, request, datetime.now(), 60)
+
+
+def test_paused_events_do_not_apply_on_reenable(db):
+    from app.services.torrent_events import ingest
+
+    event = dict(
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a", observed_at=100, outbound_tag="TORRENT", generation="old"
+    )
+    assert ingest(db, 1, event, datetime.now(), 60, enabled_since=110) == "ignored"
+
+
+def test_sudo_release_checks_revision_and_legacy_block_is_suppressed(client, db, monkeypatch):
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.models.admin import Admin
+    from app.models.settings import PanelSettingsPayload
+    from app.services.panel_settings import save_panel_settings
+
+    save_panel_settings(db, PanelSettingsPayload(torrent_enabled=True))
+    response = client.post(
+        "/api/torrent-block",
+        json={"username": "1.alice", "action": "block", "duration": 10},
+        headers={"Authorization": "Bearer secret-token", "X-Forwarded-For": "192.0.2.10"},
+    )
+    assert response.status_code == 200 and db.query(TorrentUserBlock).count() == 0
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.add(
+        TorrentRestriction(
+            user_id=1,
+            host_id=3,
+            reason="TORRENT",
+            revision=1,
+            targets=[[1, "entry"]],
+            state="applied",
+            blocked_until=datetime.now() + timedelta(days=2),
+        )
+    )
+    db.commit()
+    path = "/api/torrent-restrictions/1/3/1/release"
+    monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=token == "sudo"))
+    client.headers.update({"Authorization": "Bearer limited"})
+    assert client.get("/api/torrent-restrictions").status_code == 403
+    assert client.post(path).status_code == 403
+    client.headers.update({"Authorization": "Bearer sudo"})
+    assert client.get("/api/torrent-restrictions").json()[0]["location"] == "NL"
+    import time
+
+    row = db.get(TorrentRestriction, (1, 3))
+    row.disconnect_until = int(time.time()) + 5
+    db.commit()
+    assert client.post(path).status_code == 409
+    row.disconnect_until = int(time.time()) - 1
+    db.commit()
+    assert client.post(path).status_code == 200
+    assert client.post(path).status_code == 409
+    assert db.get(TorrentRestriction, (1, 3)).state == "pending"
+
+
+def test_disconnect_retries_mixed_nodes_and_continues_after_timeout(db, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_enforcement import reconcile
+
+    now = datetime.now()
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=db.query(Node).all()))
+    row = TorrentRestriction(
+        user_id=1,
+        host_id=3,
+        reason="TORRENT",
+        revision=1,
+        state="pending",
+        blocked_until=now + timedelta(days=1),
+        targets=[[1, "entry"], [2, "entry"]],
+    )
+    db.add(row)
+    db.commit()
+
+    @contextmanager
+    def session():
+        yield db
+
+    calls = []
+
+    first = {"one", "two"}
+
+    def request(session_id, path, **params):
+        if path == "/" and session_id in first:
+            first.remove(session_id)
+            if session_id == "one":
+                calls.append("offline")
+                raise TimeoutError
+            return {}
+        if path == "/":
+            return {"capabilities": {"torrent_disconnect": 1}}
+        if "instance" not in params:
+            return {"instance": "identity"}
+        assert row.disconnect_until >= params["deadline"]
+        calls.append(session_id)
+        if session_id == "one" and calls.count("one") == 1:
+            raise TimeoutError
+        return dict(closed=0, remaining=0, partial=False)
+
+    api = SimpleNamespace(remove_inbound_user=lambda **kw: None)
+    monkeypatch.setattr(
+        xray,
+        "nodes",
+        {
+            idx: SimpleNamespace(api=api, _session_id=name, pilot_request=request)
+            for idx, name in enumerate(("one", "two"), 1)
+        },
+        raising=False,
+    )
+    reconcile(session, now)
+    assert row.state == "retry"
+    reconcile(session, now)
+    assert row.state == "retry" and calls[-2:] == ["one", "two"]
+    reconcile(session, now)
+    assert row.state == "verifying"
+    reconcile(session, now)
+    assert row.state == "applied"
+
+    row.state = "pending"
+    db.commit()
+    missing = xray.nodes.pop(1)
+    calls.clear()
+    reconcile(session, now)
+    assert row.state == "pending" and calls == ["two"]
+    xray.nodes[1] = missing
+
+    def fail_remove(**kw):
+        raise TimeoutError
+
+    missing.api = SimpleNamespace(remove_inbound_user=fail_remove)
+    reconcile(session, now)
+    assert row.state == "pending" and calls == ["two", "two"]

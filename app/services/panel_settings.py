@@ -18,6 +18,11 @@ from app.models.settings import (
 _SESSION_CACHE_KEY = "_panel_settings"
 
 
+def torrent_enabled_since(db):
+    raw = crud.get_global_setting(db, PANEL_SETTINGS_KEY) or {}
+    return raw.get("_torrent_since", 0)
+
+
 def get_panel_settings(db: Session) -> dict[str, Any]:
     """Текущие настройки панели, дополненные дефолтами. Кэш на сессию — один запрос на запрос."""
     cached = db.info.get(_SESSION_CACHE_KEY)
@@ -100,6 +105,13 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
     row = _panel_settings_row_for_update(db)
     existing = dict(row.data) if row is not None and row.data else {}
     data = payload.model_dump()
+    for key in ("torrent_enabled", "torrent_minutes"):
+        if key not in payload.model_fields_set and key in existing:
+            data[key] = existing[key]
+    if data.get("torrent_enabled"):
+        from time import time
+
+        data["_torrent_since"] = existing.get("_torrent_since") or time()
     if LEGACY_SECRET_KEYS_SETTING not in payload.model_fields_set:
         data[LEGACY_SECRET_KEYS_SETTING] = _stored_legacy_secret_key_records(existing)
     elif payload.subscription_legacy_secret_keys_baseline is not None:

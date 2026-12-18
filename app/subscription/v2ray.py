@@ -548,10 +548,24 @@ class V2rayJsonConfig(str):
 
     def add_composed(self, remark, endpoints, client_config_id=None, balancing=None):
         outbounds = []
-        participants = [tag for tag, _ in endpoints]
+        blocked = {tag for tag, endpoint in endpoints if endpoint.denied}
+        participants = [tag for tag, _ in endpoints if tag not in blocked]
         for index, (tag, endpoint) in enumerate(endpoints):
+            if tag in blocked:
+                continue
             outbounds.extend(self.build_endpoint_outbounds(endpoint, tag, helper_tag=f"__npvpn_dialer_{index}"))
         config = self._assemble_config(remark, outbounds, client_config_id)
+        if blocked:
+            # Do not let a prefix selector include the placeholder.
+            deny = "__npvpn_torrent_denied"
+            routing = config.get("routing", {})
+            for rule in routing.get("rules", []):
+                if rule.get("outboundTag") in blocked:
+                    rule["outboundTag"] = deny
+            for balancer in routing.get("balancers", []):
+                if balancer.get("fallbackTag") in blocked:
+                    balancer["fallbackTag"] = deny
+            config["outbounds"].append({"tag": deny, "protocol": "blackhole"})
         tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")

@@ -12,6 +12,7 @@ cascade_config копирует входной конфиг (base_config.copy() 
 
 from __future__ import annotations
 
+from base64 import urlsafe_b64encode
 from copy import deepcopy
 from hashlib import sha256
 
@@ -20,6 +21,7 @@ from app.xray.route_bindings import binding_conflicts
 CASCADE_CLIENT_FLOW = "xtls-rprx-vision"
 CASCADE_FINGERPRINT = "chrome"
 CASCADE_OUTBOUND_PREFIX = "CASCADE_OUT_"
+PERSONAL_PREFIX = CASCADE_OUTBOUND_PREFIX + "p_"
 XHTTP_NETWORKS = ("xhttp", "splithttp")
 _XHTTP_NON_CLIENT_SETTINGS = {
     "headers",  # On an inbound these are response headers.
@@ -60,19 +62,52 @@ def _route_outbound_tag(route: dict) -> str:
     return cascade_outbound_tag(route["exit_node_id"], route["cascade_inbound_tag"], route.get("exit_address"))
 
 
-def _inject_cascade_client(inbound: dict, uuid: str) -> dict:
-    """Копия инбаунда с дописанным служебным cascade-клиентом (идемпотентно)."""
-    new_inbound = dict(inbound)
-    settings = dict(new_inbound.get("settings") or {})
+def _inject_cascade_clients(inbound, accounts):
+    settings = dict(inbound.get("settings") or {})
     clients = list(settings.get("clients") or [])
-    if not any(c.get("id") == uuid for c in clients):
-        client = {"id": uuid}
+    existing = {c.get("id"): c.get("email") for c in clients}
+    for account in accounts:
+        uid, email = account["uuid"], account.get("email")
+        if uid in existing:
+            if email and existing[uid] != email:
+                raise ValueError("conflicting cascade identity")
+            continue
+        client = {"id": uid}
+        if email:
+            client["email"] = email
         if (inbound.get("streamSettings") or {}).get("network") not in XHTTP_NETWORKS:
             client["flow"] = CASCADE_CLIENT_FLOW
         clients.append(client)
-    settings["clients"] = clients
-    new_inbound["settings"] = settings
-    return new_inbound
+        existing[uid] = email
+    return {**inbound, "settings": {**settings, "clients": clients}}
+
+
+def _personal_rules(cfg, entry, group, users, strategy):
+    routing = cfg["routing"]
+    rules = []
+    for email, uid in users.items():
+        if not email or not uid:
+            raise ValueError("missing cascade identity")
+        selector = []
+        for route in group:
+            key = (entry, uid, _route_outbound_tag(route))
+            # Keep all 256 bits with fixed-length, prefix-safe tags in RoutingService messages.
+            tag = PERSONAL_PREFIX + urlsafe_b64encode(sha256(repr(key).encode()).digest()).decode().rstrip("=")
+            if tag in selector:
+                continue
+            outbound = build_cascade_outbound({**route, "uuid": uid})
+            cfg["outbounds"].append({**outbound, "tag": tag})
+            selector.append(tag)
+        rule = {"type": "field", "inboundTag": [entry], "user": [email]}
+        if len(selector) > 1:
+            bal = cascade_balancer_tag(selector[0])
+            routing.setdefault("balancers", []).append(build_balancer(bal, selector, strategy))
+            rule["balancerTag"] = bal
+        else:
+            rule["outboundTag"] = selector[0]
+        rules.append(rule)
+    rules.append({"type": "field", "inboundTag": [entry], "outboundTag": "CASCADE_DENY"})
+    return rules
 
 
 def build_cascade_outbound(route: dict) -> dict:
@@ -181,6 +216,8 @@ def cascade_config(
     excluded_tags=(),
     managed_entry_tags=(),
     managed_bindings=(),
+    personal=None,
+    torrent_generation=None,
 ):
     """Добавить каскадную часть конфига по роли ноды.
 
@@ -198,14 +235,11 @@ def cascade_config(
 
     if role in ("entry", "exit") and cascade_clients:
         cfg = base_config.copy()
-        # Один служебный uuid на выходную ноду (конфиг строится per-node), поэтому
-        # дубликат inbound_tag отображается на тот же uuid — first-wins безопасно.
-        uuid_by_tag = {}
+        by_tag = {}
         for c in cascade_clients:
-            uuid_by_tag.setdefault(c["inbound_tag"], c["uuid"])
+            by_tag.setdefault(c["inbound_tag"], []).append(c)
         cfg["inbounds"] = [
-            _inject_cascade_client(ib, uuid_by_tag[ib.get("tag")]) if ib.get("tag") in uuid_by_tag else ib
-            for ib in cfg["inbounds"]
+            _inject_cascade_clients(ib, by_tag[ib["tag"]]) if ib.get("tag") in by_tag else ib for ib in cfg["inbounds"]
         ]
         base_config = cfg
 
@@ -213,8 +247,15 @@ def cascade_config(
         cfg = base_config.copy()
 
         # 1) outbounds: по одному на каждую комбинацию ноды, инбаунда и адреса.
+        personal = personal or {}
+        if personal:
+            if any(ob.get("tag") == "CASCADE_DENY" for ob in cfg["outbounds"]):
+                raise ValueError("reserved cascade tag")
+            cfg["outbounds"] = cfg["outbounds"] + [{"tag": "CASCADE_DENY", "protocol": "blackhole"}]
         seen_outbounds = set()
         for route in entry_routes:
+            if route["entry_inbound_tag"] in personal:
+                continue
             tag = _route_outbound_tag(route)
             if tag not in seen_outbounds:
                 cfg["outbounds"] = cfg["outbounds"] + [build_cascade_outbound(route)]
@@ -227,9 +268,15 @@ def cascade_config(
 
         routing = cfg.setdefault("routing", {})
         has_balancer = False
-        managed = set(managed_entry_tags)
+        managed = set(managed_entry_tags) | set(personal)
         managed_rules = []
         for entry_tag, group in groups.items():
+            if entry_tag in personal:
+                rules = _personal_rules(cfg, entry_tag, group, personal[entry_tag], strategy)
+                managed_rules.extend(rules)
+                # Observatory cannot be added by RoutingService when the first user arrives.
+                has_balancer |= len({_route_outbound_tag(route) for route in group}) > 1
+                continue
             # уникальные outbound-теги группы, сохраняя порядок.
             selector = []
             for route in group:

@@ -299,6 +299,8 @@ def record_node_stats(params: dict, node_id: int | None):
 def get_users_stats(api: XRayAPI):
     params = defaultdict(int)
     for stat in filter(attrgetter("value"), api.get_users_stats(reset=True, timeout=30)):
+        if stat.name.startswith("cascade-"):
+            continue
         params[stat.name.split(".", 1)[0]] += stat.value
     return [{"uid": uid, "value": value} for uid, value in params.items()]
 

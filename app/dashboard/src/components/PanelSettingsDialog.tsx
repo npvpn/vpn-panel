@@ -1,3 +1,4 @@
+import { TorrentRestrictions } from "./TorrentRestrictions";
 import {
   Alert,
   AlertDescription,
@@ -66,6 +67,8 @@ const GB_IN_BYTES = 1073741824;
 
 const emptySettings: PanelSettings = {
   sub_custom_headers: "",
+  torrent_enabled: false,
+  torrent_minutes: 1440,
   bs_monthly_limit: 0,
   sub_routing_happ: "",
   sub_routing_v2raytun: "",
@@ -175,6 +178,8 @@ const SUBSCRIPTION_FIELDS = [
   "sub_routing_happ",
   "sub_routing_v2raytun",
   "sub_custom_headers",
+  "torrent_enabled",
+  "torrent_minutes",
   "bs_monthly_limit",
   "sub_device_limit_hard_mode",
   "sub_update_interval",
@@ -790,6 +795,7 @@ export const PanelSettingsDialog: FC = () => {
                         {t("panelSettings.subUpdateIntervalHint")}
                       </FormHelperText>
                     </FormControl>
+                    <TorrentRestrictions settings={settings} update={updateSettings} />
                     <FormControl>
                       <FormLabel>
                         {t("panelSettings.bsMonthlyLimitGb")}

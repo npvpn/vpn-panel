@@ -311,3 +311,56 @@ def test_migration_enum_matches_strategy_values():
             break
     assert enum_args is not None, "sa.Enum(...) not found in migration"
     assert set(enum_args) == _strategy_values_from_source()
+
+
+def test_personal_exit_keeps_both_accounts_and_direct_clients():
+    clients = [dict(inbound_tag="VLESS_TCP", uuid=str(i), email=f"svc{i}") for i in (1, 2)]
+    result = cascade_config(base(), role="exit", cascade_clients=clients)
+    records = result["inbounds"][0]["settings"]["clients"]
+    assert [(c["id"], c.get("email")) for c in records] == [("user-1", None), ("1", "svc1"), ("2", "svc2")]
+
+
+def test_personal_balance_isolates_users_and_routes():
+    routes = [dict(route(i), exit_address=str(i)) for i in (7, 8)] + [route(7, entry="OTHER")]
+    bindings = {tag: {mail: tag + mail for mail in ("1.a", "11.a")} for tag in ("VLESS_TCP", "OTHER")}
+    result = cascade_config(base(), role="entry", entry_routes=routes, personal=bindings)
+    routing = result["routing"]
+    assert routing["rules"][0]["outboundTag"] == "BLOCK"
+    balances = {b["tag"]: b["selector"] for b in routing["balancers"]}
+    for tag, users in bindings.items():
+        rules = [r for r in routing["rules"] if r.get("inboundTag") == [tag]]
+        assert rules[-1].get("user") is None
+        assert rules[-1]["outboundTag"] in {o["tag"] for o in result["outbounds"] if o["protocol"] == "blackhole"}
+        for mail, uid in users.items():
+            (rule,) = [r for r in rules if r.get("user") == [mail]]
+            prefixes = balances[rule["balancerTag"]] if "balancerTag" in rule else [rule["outboundTag"]]
+            selected = [o for o in result["outbounds"] if o["tag"].startswith(tuple(prefixes))]
+            assert len(selected) == (2 if tag == "VLESS_TCP" else 1)
+            assert {o["settings"]["vnext"][0]["users"][0]["id"] for o in selected} == {uid}
+
+
+def test_hot_first_subscriber_preserves_policy_and_balancer():
+    from app.xray.torrent_hot import plan
+
+    routes = [route(7), route(8), route(9, entry="OTHER")]
+    for strategy, observer in [("leastPing", "observatory"), ("leastLoad", "burstObservatory")]:
+        cfg = base()
+        cfg["routing"]["rules"].append(dict(type="field", inboundTag=["other"], outboundTag="DIRECT"))
+        initial = cascade_config(cfg, role="entry", entry_routes=routes, strategy=strategy, personal={"VLESS_TCP": {}})
+        assert observer in initial
+        options = dict(entry_routes=routes, strategy=strategy, personal={"VLESS_TCP": {"1.first": "new"}})
+        data, _ = plan({"routing": initial["routing"], "flows": {}}, options)
+        expected = cascade_config(cfg, role="entry", **options)
+        assert data["routing"] == expected["routing"]
+        assert len(data["outbounds"]) == 2
+
+
+def test_hot_does_not_remove_other_accounts_or_outbounds():
+    import pytest
+
+    from app.xray.torrent_hot import plan
+
+    state = dict(routing={"rules": []}, flows={}, clients=[], outbounds=[])
+    for changed in (dict(clients=[["a", "1.direct"]]), dict(outbounds=["DIRECT"])):
+        with pytest.raises(ValueError):
+            plan({**state, **changed}, {})
