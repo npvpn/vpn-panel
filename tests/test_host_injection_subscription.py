@@ -674,3 +674,19 @@ def test_probe_keeps_reachable_source_when_recipient_is_blocked(monkeypatch):
     )
     assert len(conf.config) == 1
     assert conf.config[0]["outbounds"][0]["streamSettings"]["realitySettings"]["serverName"] == "au2.example"
+
+
+def test_personal_torrent_keeps_other_composite_source(monkeypatch):
+    from app.subscription.torrent_context import TorrentContext
+
+    conf, _ = scenario(monkeypatch, torrent=TorrentContext(frozenset(), "Торрент", frozenset({1})))
+    assert [o["streamSettings"]["realitySettings"]["serverName"] for o in endpoints(conf)] == ["au2.example"]
+
+
+def test_personal_restriction_keeps_explicit_second_tag(monkeypatch):
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"]["rules"].insert(0, dict(type="field", domain=["example.org"], outboundTag="proxy-2"))
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "blocked", frozenset({1})))
+    assert endpoints(conf)[0]["tag"] == "proxy-2"

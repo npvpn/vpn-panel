@@ -25,6 +25,7 @@ from app.db import GetDB, crud, get_db
 from app.db.models import Bot, BotAccessRevocation, Node, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
 from app.services.bot_access_recovery import RecoveryQueue
+from app.services.user_delivery_lock import delivery_lock
 from app.utils.concurrency import get_xray_executor
 from app.xray.host_addresses import host_allowed_for_bot
 from config import XRAY_THREAD_POOL_SIZE
@@ -34,7 +35,6 @@ _VISION_FLOW = "xtls-rprx-vision"
 _strict_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-access-delivery")
-_delivery_locks = [Lock() for _ in range(256)]
 _recovery_slots = BoundedSemaphore(4096)
 _recovery_queue = RecoveryQueue(_recovery_slots.release)
 
@@ -475,7 +475,7 @@ def project_user_access(
     authoritative_targets=False,
 ):
     """Apply the latest committed state without holding a DB session during RPC."""
-    with _delivery_locks[user_id % len(_delivery_locks)]:
+    with delivery_lock(user_id):
         previous = None
         previous_state: tuple[object, ...] | None = None
         failed = None
@@ -512,6 +512,7 @@ def project_user_access(
                         frozenset(blocked_node_ids),
                     )
                     projection = xray.operations.StrictUserProjection(user, previous=None)
+                    state += (frozenset(projection.denied),)
             if stale_projection is not None:
                 stale_failed = stale_projection.apply_available(
                     targets_only=targets_only,

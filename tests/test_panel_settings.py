@@ -423,3 +423,21 @@ def test_overlay_subscription_messages_prefers_panel_texts():
 def test_overlay_empty_announce_falls_back_to_factory():
     merged = overlay_subscription_messages({}, {"sub_client_note": ""})
     assert merged["sub_client_note"] == DEFAULT_PANEL_SETTINGS["sub_client_note"]
+
+
+def test_torrent_opt_in_duration_and_legacy_settings_form():
+    import pytest
+
+    assert not PanelSettingsPayload().torrent_enabled
+    with pytest.raises(ValueError):
+        PanelSettingsPayload(torrent_minutes=0)
+    with Session(_panel_db()) as db:
+        panel_svc.save_panel_settings(db, PanelSettingsPayload(torrent_enabled=True, torrent_minutes=40))
+        saved = panel_svc.save_panel_settings(db, PanelSettingsPayload())
+        assert saved["torrent_minutes"] == 40 and saved["torrent_enabled"]
+        since = panel_svc.torrent_enabled_since(db)
+        assert since > 0
+        panel_svc.save_panel_settings(db, PanelSettingsPayload(torrent_enabled=False))
+        assert not panel_svc.torrent_enabled_since(db)
+        panel_svc.save_panel_settings(db, PanelSettingsPayload(torrent_enabled=True))
+        assert panel_svc.torrent_enabled_since(db) > since

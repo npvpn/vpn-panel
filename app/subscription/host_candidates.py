@@ -6,7 +6,7 @@ import hashlib
 import logging
 import random
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.subscription.address_context import AddressContext, settings_from_host
 from app.subscription.bs_context import ZERO_STUB, BsContext
@@ -24,6 +24,7 @@ class Endpoint:
     inbound: dict
     settings: dict
     node_id: int | None = None
+    denied: bool = False
 
 
 def prepare_candidates(
@@ -184,6 +185,7 @@ def prepare_candidates(
                     "order": host.get("order", 0),
                     "blocked": bs.is_blocked(host),
                     "torrent_blocked": torrent.affects(host),
+                    "torrent_personal": host.get("id") in torrent.host_ids,
                     "host": host,
                     "injection": injection,
                     "host_inbound": host_inbound,
@@ -236,10 +238,13 @@ def compose_endpoints(recipient, candidates, *, targets=None):
     blocked = False
     unavailable = False
     torrent_blocked = False
+    personal_excluded = False
 
     def add_source(item, prefix=None, name=None):
-        nonlocal blocked, has_bs, unavailable, torrent_blocked
-        if item.get("torrent_blocked"):
+        nonlocal blocked, has_bs, unavailable, torrent_blocked, personal_excluded
+        if item.get("torrent_personal"):
+            personal_excluded = True
+        elif item.get("torrent_blocked"):
             torrent_blocked = True
             return
         if item["blocked"]:
@@ -262,6 +267,8 @@ def compose_endpoints(recipient, candidates, *, targets=None):
             if not tag or not tag.strip() or tag in used:
                 raise InjectionError("outbound_tag_collision")
             used.add(tag)
+            if item.get("torrent_personal"):
+                endpoint = replace(endpoint, denied=True)
             selected.append((tag, endpoint))
             if len(selected) > MAX_ENDPOINTS:
                 raise InjectionError("too_many_endpoints")
@@ -284,6 +291,6 @@ def compose_endpoints(recipient, candidates, *, targets=None):
                 continue
             name = host.get("group_tag") if group.useHostTagAsTag else None
             add_source(item, prefix=group.tagPrefix, name=name or host.get("remark"))
-    if torrent_blocked:
+    if torrent_blocked or (personal_excluded and all(ep.denied for _, ep in selected)):
         return [], False, False, True
     return selected, has_bs, blocked and not unavailable, False

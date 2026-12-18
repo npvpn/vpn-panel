@@ -1133,3 +1133,36 @@ class PilotOperation(Base):
     outcome: Mapped[str] = mapped_column(String(24))
     revision: Mapped[int | None] = mapped_column(Integer)
     detail: Mapped[str] = mapped_column(Text)
+
+
+class TorrentIdentity(Base):
+    __tablename__ = "torrent_identities"
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    host_id = Column(Integer, ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    route_key = Column(String(64), primary_key=True)
+    uuid = Column(String(36), nullable=False, unique=True)
+    email = Column(String(48), nullable=False, unique=True)
+
+
+class TorrentEvent(Base):
+    __tablename__ = "torrent_events"
+    node_id = Column(Integer, primary_key=True)
+    event_id = Column(String(36), primary_key=True)
+    generation = Column(String(64), nullable=False)
+    observed_at = Column(DateTime, nullable=False, index=True)
+    reason = Column(String(16), nullable=False)
+    result = Column(String(64), nullable=False)
+    user_id = Column(Integer)
+    host_id = Column(Integer)
+
+
+class TorrentRestriction(Base):
+    __tablename__ = "torrent_restrictions"
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    host_id: Mapped[int] = mapped_column(Integer, ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    blocked_until: Mapped[datetime] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    disconnect_until = Column(BigInteger, nullable=True)
+    revision = Column(Integer, nullable=False)
+    targets = Column(JSON, nullable=False)
+    state = Column(String(24), nullable=False)
+    reason = Column(String(16), nullable=False)
