@@ -20,8 +20,20 @@ def build_torrent_context(
     """Для отозванной и истёкшей подписки заглушка статуса и так заменяет серверы."""
     if is_revoked or is_expired:
         return TorrentContext.empty()
-    blocked_node_ids = frozenset(active_blocked_node_ids(db, user_id, now or datetime.now(UTC).replace(tzinfo=None)))
+    from app.db.models import TorrentRestriction
+
+    now = now or datetime.now(UTC).replace(tzinfo=None)
+    host_ids = frozenset(
+        h
+        for (h,) in db.query(TorrentRestriction.host_id).filter(
+            TorrentRestriction.user_id == user_id, TorrentRestriction.blocked_until > now
+        )
+    )
+    blocked_node_ids = frozenset(active_blocked_node_ids(db, user_id, now))
     return TorrentContext(
         blocked_node_ids=blocked_node_ids,
-        stub_text=bs_stub_remark(bot_settings.get("sub_torrent_block_server_text")) if blocked_node_ids else "",
+        host_ids=host_ids,
+        stub_text=bs_stub_remark(bot_settings.get("sub_torrent_block_server_text"))
+        if blocked_node_ids or host_ids
+        else "",
     )

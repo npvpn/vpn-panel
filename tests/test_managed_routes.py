@@ -687,3 +687,137 @@ def test_revoke_external_bot_requires_sudo_and_confirms_source_id(monkeypatch, i
     else:
         assert response.status_code == 403
         revoke.assert_not_called()
+
+
+def test_personal_ledger_binds_only_confirmed_exit(lab):
+    from app.db.models import ProxyHost, User
+    from app.services.torrent_projection import project, provision
+
+    lab.svc.apply(lab.cmd("ru1", "xray"), "op")
+    with lab.factory.begin() as s:
+        route = s.scalar(select(ManagedRoute))
+        s.add(ProxyHost(id=1, remark="nl", address="test", inbound_tag="ru1", managed_route_id=route.id))
+        s.add(User(id=1, username="alpha"))
+        s.flush()
+        provision(s)
+        s.flush()
+        kwargs = {}
+        project(s, 2, kwargs)
+        (account,) = kwargs["cascade_clients"]
+        assert account["email"].startswith("cascade-")
+        entry = {}
+        project(s, 1, entry)
+        assert not entry.get("personal")
+        project(s, 1, entry, {2: kwargs["torrent_revision"]})
+        assert entry["personal"]["ru1"]["1.alpha"] == account["uuid"]
+
+
+def test_new_subscriber_does_not_discard_earlier_event(lab):
+    from app.db.models import ProxyHost, User
+    from app.services.torrent_projection import project, provision
+
+    lab.svc.apply(lab.cmd("ru1", "xray"), "op")
+    with lab.factory.begin() as s:
+        route = s.scalar(select(ManagedRoute))
+        s.add(ProxyHost(id=1, remark="nl", address="test", inbound_tag="ru1", managed_route_id=route.id))
+        s.add(User(id=1, username="first"))
+        s.flush()
+        provision(s)
+        s.flush()
+        before = project(s, 2, {})
+        s.add(User(id=2, username="second"))
+        s.flush()
+        provision(s)
+        s.flush()
+        assert project(s, 2, {}) == before
+
+
+def test_poll_orders_exit_before_entry(lab, monkeypatch):
+    from app.db.models import ProxyHost, User
+    from app.jobs import torrent_events as job
+
+    lab.svc.apply(lab.cmd("ru1", "xray"), "op")
+    with lab.factory.begin() as s:
+        route = s.scalar(select(ManagedRoute))
+        s.add(ProxyHost(id=1, remark="nl", address="test", inbound_tag="ru1", managed_route_id=route.id))
+        s.add(User(id=1, username="first"))
+    monkeypatch.setattr(job, "GetDB", lab.factory)
+    monkeypatch.setattr(job, "get_panel_settings", lambda db: dict(torrent_enabled=True, torrent_minutes=60))
+    loaded = {}
+    calls = []
+
+    def restart(node_id, **kw):
+        with lab.factory() as db:
+            from app.services.torrent_projection import project
+
+            opts = {}
+            project(db, node_id, opts, loaded)
+            loaded[node_id] = opts["torrent_revision"]
+            calls.append(node_id)
+
+    monkeypatch.setattr(job, "restart_node", restart, raising=False)
+    for i, peer in lab.peers.items():
+        monkeypatch.setattr(
+            peer,
+            "pilot_request",
+            lambda session, path, n=i, **kw: {
+                "capabilities": {"torrent_events": 1, "torrent_hot": 1},
+                "events": [],
+                "revision": loaded.get(n),
+            },
+        )
+    job.poll()
+    assert calls == [2]
+    job.poll()
+    job.poll()
+    assert calls == [2, 1]
+    with lab.factory.begin() as s:
+        s.add(User(id=2, username="second"))
+    hot = []
+
+    def sync(sessions, node_id, peer, session, expected, revision):
+        assert loaded[node_id] == expected
+        hot.append(node_id)
+        loaded[node_id] = revision
+
+    monkeypatch.setattr(job, "sync", sync, raising=False)
+    job.poll()
+    job.poll()
+    job.poll()
+    assert calls == [2, 1]
+    assert hot == [2, 1]
+
+
+def test_exit_only_detection_maps_to_one_entry_and_user(lab):
+    from datetime import UTC, datetime
+
+    from app.db.models import ProxyHost, TorrentRestriction, User
+    from app.services.torrent_events import ingest
+    from app.services.torrent_projection import blocked_pairs, project, provision, rollout_status
+
+    lab.svc.apply(lab.cmd("ru1", "xray"), "op")
+    with lab.factory.begin() as s:
+        route = s.scalar(select(ManagedRoute))
+        s.add(ProxyHost(id=1, remark="nl", address="test", inbound_tag="ru1", managed_route_id=route.id))
+        s.add_all([User(id=1, username="first"), User(id=2, username="second")])
+        s.flush()
+        provision(s)
+        s.flush()
+        opts = {}
+        generation = project(s, 2, opts)
+        account = opts["cascade_clients"][1]
+        now = datetime.now(UTC)
+        event = dict(
+            generation=generation,
+            inbound_tag=account["inbound_tag"],
+            email=account["email"],
+            outbound_tag="TORRENT",
+            observed_at=now.timestamp(),
+            event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        )
+        assert ingest(s, 2, event, now.replace(tzinfo=None), 60) == "pending"
+        s.flush()
+        assert blocked_pairs(s, 2) == {(1, "ru1")}
+        assert not blocked_pairs(s, 1)
+        assert s.query(TorrentRestriction).count() == 1
+        assert {item["node"] for item in rollout_status(s)} == {1, 2}

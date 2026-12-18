@@ -557,6 +557,8 @@ def process_inbounds_and_tags(
                 logger.warning("Host %s: no available probe endpoints", item["host"].get("id"))
             members: dict[tuple[int | None, str], tuple[str, Endpoint]] = {}
             for tag, endpoint in selected:
+                if endpoint.denied:
+                    continue
                 members.setdefault((endpoint.host_id, endpoint.address), (tag, endpoint))
             address_counts = Counter(host_id for host_id, _ in members)
             participants = {tag for tag, _ in selected}

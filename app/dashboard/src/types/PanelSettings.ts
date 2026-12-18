@@ -5,6 +5,8 @@ export type LegacySubscriptionSecretKey = {
 
 export type PanelSettings = {
   sub_custom_headers: string;
+  torrent_enabled: boolean;
+  torrent_minutes: number;
   bs_monthly_limit: number;
   sub_routing_happ: string;
   sub_routing_v2raytun: string;

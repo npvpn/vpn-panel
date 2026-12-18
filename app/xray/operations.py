@@ -139,6 +139,18 @@ def user_projection(dbuser: "DBUser") -> UserProjection:
     return UserProjection(email=f"{dbuser.id}.{dbuser.username}", accounts=accounts)
 
 
+def _torrent_targets(user):
+    from sqlalchemy.orm import object_session
+
+    from app.services.torrent_projection import blocked_pairs
+
+    session = object_session(user) if hasattr(user, "_sa_instance_state") else None
+    if session is not None:
+        return blocked_pairs(session, user.id)
+    with GetDB() as db:
+        return blocked_pairs(db, user.id)
+
+
 def _project_inbound_strict(api, tag: str, email: str, account: Account | None):
     # Absence is the only safe, idempotent removal outcome. All other failures
     # must reach the transaction owner, unlike the legacy threaded helpers.
@@ -155,6 +167,7 @@ class StrictUserProjection:
 
     def __init__(self, dbuser: "DBUser", previous: UserProjection | None, configured_nodes=()):
         self.current = user_projection(dbuser)
+        self.denied = _torrent_targets(dbuser)
         self.previous = previous
         self.bot_id = cast(int, dbuser.bot_id)
         self.user_id = cast(int, dbuser.id)
@@ -164,6 +177,7 @@ class StrictUserProjection:
     @classmethod
     def for_removed(cls, bot_id: int, user_id: int, email: str):
         projection = cls.__new__(cls)
+        projection.denied = set()
         projection.current = UserProjection(email=email, accounts={})
         projection.previous = None
         projection.bot_id = bot_id
@@ -173,6 +187,7 @@ class StrictUserProjection:
         return projection
 
     def apply(self):
+        denied = self.denied
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
         if self.previous is not None:
             tags.update(self.previous.accounts)
@@ -202,7 +217,8 @@ class StrictUserProjection:
                 self.attempted.append((node_id, node, tag))
                 try:
                     api = xray.api if node is None else node.api
-                    _project_inbound_strict(api, tag, self.current.email, self.current.accounts.get(tag))
+                    account = None if (node_id, tag) in denied else self.current.accounts.get(tag)
+                    _project_inbound_strict(api, tag, self.current.email, account)
                 except Exception as exc:
                     logger.error(
                         "[bot_access.projection] failed bot=%s user=%s email=%s node=%s inbound=%s error_type=%s; compensation required",
@@ -224,6 +240,7 @@ class StrictUserProjection:
         authoritative_targets=False,
     ):
         """Apply the current snapshot to ready endpoints independently."""
+        denied = self.denied
         tags = set(xray.config.inbounds_by_tag) | set(self.current.accounts)
         if authoritative_targets:
             tags |= {tag for _, tag in (targets_only or ())}
@@ -251,7 +268,11 @@ class StrictUserProjection:
                     continue
                 try:
                     api = xray.api if node is None else getattr(node, "api")
-                    account = None if node_id in (blocked_node_ids or ()) else self.current.accounts.get(tag)
+                    account = (
+                        None
+                        if node_id in (blocked_node_ids or ()) or (node_id, tag) in denied
+                        else self.current.accounts.get(tag)
+                    )
                     _project_inbound_strict(api, tag, self.current.email, account)
                 except Exception as exc:
                     failures.add((node_id, tag))
@@ -266,11 +287,12 @@ class StrictUserProjection:
         return failures
 
     def compensate(self):
+        denied = self.denied
         for node_id, node, tag in reversed(self.attempted):
             try:
                 api = xray.api if node is None else node.api
                 old_account = self.previous.accounts.get(tag) if self.previous is not None else None
-                _project_inbound_strict(api, tag, self.current.email, old_account)
+                _project_inbound_strict(api, tag, self.current.email, None if (node_id, tag) in denied else old_account)
             except Exception as exc:
                 logger.error(
                     "[bot_access.projection] divergence bot=%s user=%s email=%s node=%s inbound=%s error_type=%s: compensation failed",
@@ -391,6 +413,8 @@ def add_user(dbuser: "DBUser"):
         logger.warning("[xray.add_user] called with dbuser=None; skipping")
         return
     user = UserResponse.model_validate(dbuser)
+    blocked_pairs = _torrent_targets(dbuser)
+    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
     email = f"{dbuser.id}.{dbuser.username}"
 
     t0 = time.monotonic()
@@ -420,7 +444,8 @@ def add_user(dbuser: "DBUser"):
                 if not _node_has_inbound(node, inbound_tag):
                     continue
                 try:
-                    _add_user_to_inbound(node.api, inbound_tag, account)
+                    if (id(node), inbound_tag) not in denied:
+                        _add_user_to_inbound(node.api, inbound_tag, account)
                 except Exception as e:
                     logger.warning(
                         f'[xray.add_user] node call failed user="{dbuser.username}" '
@@ -486,6 +511,8 @@ def update_user(dbuser: "DBUser"):
         logger.warning("[xray.update_user] called with dbuser=None; skipping")
         return
     user = UserResponse.model_validate(dbuser)
+    blocked_pairs = _torrent_targets(dbuser)
+    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
     email = f"{dbuser.id}.{dbuser.username}"
 
     t0 = time.monotonic()
@@ -517,7 +544,8 @@ def update_user(dbuser: "DBUser"):
                 if not _node_has_inbound(node, inbound_tag):
                     continue
                 try:
-                    _alter_inbound_user(node.api, inbound_tag, account)
+                    if (id(node), inbound_tag) not in denied:
+                        _alter_inbound_user(node.api, inbound_tag, account)
                 except Exception as e:
                     logger.warning(
                         f'[xray.update_user] node alter failed user="{dbuser.username}" '
@@ -600,6 +628,8 @@ def add_user_to_node(dbuser: "DBUser", node_id: int):
     node = xray.nodes.get(node_id)
     if node is None:
         return
+    blocked_pairs = _torrent_targets(dbuser)
+    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
     email = f"{dbuser.id}.{dbuser.username}"
     user = UserResponse.model_validate(dbuser)
     for proxy_type, inbound_tags in user.inbounds.items():
@@ -619,7 +649,8 @@ def add_user_to_node(dbuser: "DBUser", node_id: int):
             ):
                 account.flow = XTLSFlows.NONE
             try:
-                _add_user_to_inbound(node.api, inbound_tag, account)
+                if (id(node), inbound_tag) not in denied:
+                    _add_user_to_inbound(node.api, inbound_tag, account)
             except Exception as e:
                 logger.warning(
                     f"[xray.add_user_to_node] node={node_id} "
@@ -654,7 +685,9 @@ def _cascade_kwargs(db, dbnode) -> dict:
     # а top-level импорт CascadeRoute здесь замыкал цикл и ломал инициализацию
     # app.db.models при старте сервера (config.py:db_models становился частичным).
     from app.db.models import CascadeRoute, ManagedRoute
+    from app.services.torrent_projection import options
 
+    protection = options(db, dbnode.id)
     role = dbnode.role.value if dbnode.role else "direct"
 
     managed = db.query(ManagedRoute).filter(ManagedRoute.entry_node_id == dbnode.id).all()
@@ -675,6 +708,9 @@ def _cascade_kwargs(db, dbnode) -> dict:
         clients.extend({"inbound_tag": tag, "uuid": uuid} for (tag,) in exit_tags)
         exclusions["cascade_clients"] = clients
 
+    if "cascade_clients" in protection:
+        exclusions.setdefault("cascade_clients", []).extend(protection.pop("cascade_clients"))
+    exclusions.update(protection)
     managed_cascades = [
         SimpleNamespace(
             entry_inbound_tag=row.entry_inbound_tag,
