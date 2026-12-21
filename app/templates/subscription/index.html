@@ -213,8 +213,8 @@
           },
 
           isPcOs(os) {
-            const lower = (os || '').toLowerCase();
-            return lower.includes('windows') || lower.includes('linux') || lower.includes('pc');
+            const lower = (os || '').toLowerCase().trim();
+            return /windows|linux|pc|mac\s*os|macintosh|darwin/.test(lower) || lower === 'mac';
           },
 
           formatUserAgent(userAgent) {
@@ -318,7 +318,19 @@
             return this.devices.length;
           },
           get activeDeviceCount() {
-            return this.devices.filter(device => device.status === 'active').length;
+            return this.activeDevices.length;
+          },
+          get activeDevices() {
+            return this.devices.filter(device => device.status === 'active');
+          },
+          get limitedDevices() {
+            return this.devices.filter(device => device.status === 'limited');
+          },
+          get deviceGroups() {
+            return [
+              { status: 'active', devices: this.activeDevices },
+              { status: 'limited', devices: this.limitedDevices },
+            ].filter(group => group.devices.length > 0);
           },
           get currentOs() {
             return this.osOptions.find(os => os.id === this.selectedOs) || this.osOptions[0];
@@ -753,7 +765,7 @@ get alternativeApps() {
                 {%- elif web_url or bot_url -%}
                   Чтобы подключить больше устройств&nbsp;— войдите в&nbsp;личный кабинет
                 {%- else -%}
-                  Чтобы подключить новое устройство&nbsp;— удалите одно из&nbsp;активных
+                  Чтобы подключить новое устройство&nbsp;— удалите одно из&nbsp;подключённых
                 {%- endif -%}
               </p>
               {% set pay = kind == "expired" and pay_url %}
@@ -800,16 +812,16 @@ get alternativeApps() {
               {{ header_actions }}
             </div>
           </div>
-          <div x-show="currentPage === 'devices' && deviceCount > 0" class="page-header">
+          <div x-show="currentPage === 'devices' && deviceCount > 0" class="page-header page-header--devices">
             <div class="page-header__top">
               <h2 class="page-title">Мои устройства</h2>
               {{ header_actions }}
             </div>
             <p class="device-count">
-              Привязано <span x-text="deviceCount"></span>
-              <span x-show="deviceLimit > 0">· Занято мест
-                <span x-text="activeDeviceCount"></span> из <span x-text="deviceLimit"></span></span>
-              {%- if page_state == "limited" %}&nbsp;— лимит устройств достигнут{% endif %}
+              Подключено <span x-text="activeDeviceCount"></span><span x-show="deviceLimit > 0">
+                из <span x-text="deviceLimit"></span></span><span
+                x-show="deviceLimit > 0 && activeDeviceCount >= deviceLimit"
+              >&nbsp;— лимит устройств достигнут</span>
             </p>
           </div>
     
@@ -835,7 +847,7 @@ get alternativeApps() {
                 {%- elif page_state == "expired" -%}
                   Оплатите подписку, чтобы подключить устройство
                 {%- else -%}
-                  {%- if has_cabinet %}Удалите активное устройство или увеличьте лимит в&nbsp;личном кабинете{% else %}Удалите одно из&nbsp;активных устройств, чтобы подключить новое{% endif -%}
+                  {%- if has_cabinet %}Удалите подключённое устройство или увеличьте лимит в&nbsp;личном кабинете{% else %}Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое{% endif -%}
                 {%- endif -%}
               </p>
               {{ main_action(page_state) }}
@@ -979,61 +991,63 @@ get alternativeApps() {
           </main>
     
           <main x-show="currentPage === 'devices'" :class="{ 'main--centered': deviceCount === 0 }">
-            <div class="devices-list" x-show="devices.length > 0">
-              <template x-for="device in devices" :key="device.id">
-                <div class="device-card">
-                  <div class="device-card__left">
-                    <div class="device-card__icon">
-                      <template x-if="isPcOs(device.device_os)">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                          <rect x="2" y="17" width="20" height="3" rx="1" stroke-width="2"/>
-                          <rect x="3" y="5" width="18" height="12" rx="1" stroke-width="2"/>
-                          <path d="M14 6L10 6" stroke-width="2" stroke-linecap="round"/>
-                        </svg>
-                      </template>
-                      <template x-if="!isPcOs(device.device_os)">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                          <rect x="6" y="2" width="12" height="20" rx="3" stroke-width="2"/>
-                          <path d="M14 3L10 3" stroke-width="2" stroke-linecap="round"/>
-                        </svg>
-                      </template>
-                    </div>
+            <div class="device-groups" x-show="deviceCount > 0">
+              <template x-for="group in deviceGroups" :key="group.status">
+                <section class="device-group">
+                  <template x-if="group.status === 'limited'">
+                    <h3 class="device-group__title">Сверх лимита · <span x-text="group.devices.length"></span></h3>
+                  </template>
+                  <div class="devices-list">
+                    <template x-for="device in group.devices" :key="device.id">
+                      <div class="device-card">
+                        <div class="device-card__left">
+                          <div class="device-card__icon">
+                            <template x-if="isPcOs(device.device_os)">
+                              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                <rect x="2" y="17" width="20" height="3" rx="1" stroke-width="2"/>
+                                <rect x="3" y="5" width="18" height="12" rx="1" stroke-width="2"/>
+                                <path d="M14 6L10 6" stroke-width="2" stroke-linecap="round"/>
+                              </svg>
+                            </template>
+                            <template x-if="!isPcOs(device.device_os)">
+                              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                <rect x="6" y="2" width="12" height="20" rx="3" stroke-width="2"/>
+                                <path d="M14 3L10 3" stroke-width="2" stroke-linecap="round"/>
+                              </svg>
+                            </template>
+                          </div>
 
-                    <div class="device-card__info">
-                      <div class="device-card__name" x-text="device.device_model"></div>
+                          <div class="device-card__info">
+                            <div class="device-card__name" x-text="device.device_model"></div>
 
-                      <div class="device-card__os" x-show="device.status === 'limited'">
-                        Сверх лимита. Серверы не выдаются. Устройство не занимает место.
+                            <div class="device-card__os" :class="{ 'device-card__os--limited': group.status === 'limited' }">
+                              <span x-text="device.device_os"></span>
+                              <span x-show="device.user_agent" x-text="device.user_agent ? ' · ' + formatUserAgent(device.user_agent) : ''"></span>
+                              <span class="device-card__limit-notice" x-show="group.status === 'limited'"> · Без доступа к VPN</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {# ключ устарел / подписка истекла — сервер удаление отклоняет (403), кнопку не показываем #}
+                        {% if page_state not in ("revoked", "expired") %}
+                        <button
+                          type="button"
+                          class="device-card__delete"
+                          title="Удалить устройство"
+                          :aria-label="`Удалить устройство ${device.device_model}`"
+                          :disabled="revokingId === device.id"
+                          @click="openRevokeModal(device)"
+                        >
+                          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                            <path d="M7 7L12 12M12 12L17 17M12 12L7 17M12 12L17 7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" />
+                          </svg>
+                        </button>
+                        {% endif %}
                       </div>
-                      <div class="device-card__os">
-                          <span x-text="device.device_os"></span>
-                          <template x-if="device.user_agent">
-                              <span x-text="' • ' + formatUserAgent(device.user_agent)"></span>
-                          </template>
-                          <template x-if="!device.user_agent">
-                              <span x-text="' • Неизвестно'"></span>
-                          </template>
-                      </div>
-                    </div>
+                    </template>
                   </div>
-    
-                  {# ключ устарел / подписка истекла — сервер удаление отклоняет (403), кнопку не показываем #}
-                  {% if page_state not in ("revoked", "expired") %}
-                  <button
-                    type="button"
-                    class="device-card__delete"
-                    title="Удалить устройство"
-                    :disabled="revokingId === device.id"
-                    @click="openRevokeModal(device)"
-                  >
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                      <path d="M7 7L12 12M12 12L17 17M12 12L7 17M12 12L17 7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" />
-                    </svg>
-                  </button>
-                  {% endif %}
-                </div>
+                </section>
               </template>
-
             </div>
             {% if page_state == "limited" %}{{ state_card }}{% endif %}
     
