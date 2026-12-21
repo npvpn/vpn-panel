@@ -87,3 +87,13 @@ def test_diagnostics_cannot_disconnect(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         check.main()
     assert exc.value.code == 2
+
+
+def test_snapshot_rejects_duplicate_peer_across_local_addresses(monkeypatch):
+    def output(args, **kw):
+        assert "src " not in args[-1]
+        return "0 0 192.0.2.1:443 192.0.2.2:47122\n0 0 192.0.2.3:443 192.0.2.2:47122\n"
+
+    monkeypatch.setattr(check.subprocess, "check_output", output)
+    with pytest.raises(SystemExit, match="Несколько"):
+        check.snapshot(LOCAL, PEER, 47122)

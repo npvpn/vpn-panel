@@ -105,7 +105,8 @@ def ingest_batch(db, source, events, now, minutes, enabled_since=0):
                 row = TorrentRestriction(user_id=uid, host_id=host, revision=0)
                 db.add(row)
             row.revision += 1
-            row.targets = targets[host]
+            previous = set(map(tuple, row.targets or ())) if row.state != "released" else set()
+            row.targets = sorted(previous.union(targets[host]))
             row.blocked_until = record.observed_at + duration
             row.reason = record.reason
             record.result = row.state = "pending"

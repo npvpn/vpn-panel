@@ -320,8 +320,41 @@ def refresh_master_inbounds(db):
     xray.master_inbound_tags[:] = crud.get_master_inbound_tags(db)
 
 
+def _deliver_account(write, api, inbound_tag, account, node_id, uid):
+    """Check current eligibility inside the executor, serializing the check and RPC."""
+    if node_id is None:  # local master
+        write(api, inbound_tag, account)
+        return
+    from app.db.models import NodeUserBlock, User
+    from app.services.torrent_projection import blocked_pairs
+    from app.services.user_delivery_lock import delivery_lock
+
+    try:
+        with _node_operation_lock(node_id), delivery_lock(uid):
+            node = xray.nodes.get(node_id)
+            if not node or node.api is not api or not _node_has_inbound(node, inbound_tag):
+                return
+            with GetDB() as db:
+                user = db.get(User, uid)
+                if not user or db.query(NodeUserBlock.id).filter_by(user_id=uid, node_id=node_id).first():
+                    return
+                if (node_id, inbound_tag) in blocked_pairs(db, uid):
+                    return
+                current = user_projection(user).accounts.get(inbound_tag)
+                if current is None or current.email != account.email:
+                    return
+            write(api, inbound_tag, current)
+    except Exception:
+        logger.exception("Could not verify queued Xray delivery user=%s node=%s inbound=%r", uid, node_id, inbound_tag)
+        raise
+
+
 @threaded_function
-def _add_user_to_inbound(api: XRayAPI, inbound_tag: str, account: Account):
+def _add_user_to_inbound(api: XRayAPI, inbound_tag: str, account: Account, node_id=None, uid=None):
+    _deliver_account(_add_account, api, inbound_tag, account, node_id, uid)
+
+
+def _add_account(api: XRayAPI, inbound_tag: str, account: Account):
     try:
         api.add_inbound_user(tag=inbound_tag, user=account, timeout=10)
     except xray.exc.EmailNotFoundError as e:
@@ -369,7 +402,11 @@ def _remove_user_from_inbound(api: XRayAPI, inbound_tag: str, email: str):
 
 
 @threaded_function
-def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account):
+def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account, node_id=None, uid=None):
+    _deliver_account(_alter_account, api, inbound_tag, account, node_id, uid)
+
+
+def _alter_account(api: XRayAPI, inbound_tag: str, account: Account):
     try:
         api.remove_inbound_user(tag=inbound_tag, email=account.email, timeout=10)
     except xray.exc.EmailNotFoundError as e:
@@ -412,8 +449,7 @@ def add_user(dbuser: "DBUser"):
         logger.warning("[xray.add_user] called with dbuser=None; skipping")
         return
     user = UserResponse.model_validate(dbuser)
-    blocked_pairs = _torrent_targets(dbuser)
-    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
+    node_ids = {id(node): nid for nid, node in list(xray.nodes.items())}
     email = f"{dbuser.id}.{dbuser.username}"
 
     t0 = time.monotonic()
@@ -443,8 +479,7 @@ def add_user(dbuser: "DBUser"):
                 if not _node_has_inbound(node, inbound_tag):
                     continue
                 try:
-                    if (id(node), inbound_tag) not in denied:
-                        _add_user_to_inbound(node.api, inbound_tag, account)
+                    _add_user_to_inbound(node.api, inbound_tag, account, node_ids[id(node)], dbuser.id)
                 except Exception as e:
                     logger.warning(
                         f'[xray.add_user] node call failed user="{dbuser.username}" '
@@ -510,8 +545,7 @@ def update_user(dbuser: "DBUser"):
         logger.warning("[xray.update_user] called with dbuser=None; skipping")
         return
     user = UserResponse.model_validate(dbuser)
-    blocked_pairs = _torrent_targets(dbuser)
-    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
+    node_ids = {id(node): nid for nid, node in list(xray.nodes.items())}
     email = f"{dbuser.id}.{dbuser.username}"
 
     t0 = time.monotonic()
@@ -543,8 +577,7 @@ def update_user(dbuser: "DBUser"):
                 if not _node_has_inbound(node, inbound_tag):
                     continue
                 try:
-                    if (id(node), inbound_tag) not in denied:
-                        _alter_inbound_user(node.api, inbound_tag, account)
+                    _alter_inbound_user(node.api, inbound_tag, account, node_ids[id(node)], dbuser.id)
                 except Exception as e:
                     logger.warning(
                         f'[xray.update_user] node alter failed user="{dbuser.username}" '
@@ -627,8 +660,6 @@ def add_user_to_node(dbuser: "DBUser", node_id: int):
     node = xray.nodes.get(node_id)
     if node is None:
         return
-    blocked_pairs = _torrent_targets(dbuser)
-    denied = {(id(xray.nodes.get(n)), tag) for n, tag in blocked_pairs}
     email = f"{dbuser.id}.{dbuser.username}"
     user = UserResponse.model_validate(dbuser)
     for proxy_type, inbound_tags in user.inbounds.items():
@@ -648,8 +679,7 @@ def add_user_to_node(dbuser: "DBUser", node_id: int):
             ):
                 account.flow = XTLSFlows.NONE
             try:
-                if (id(node), inbound_tag) not in denied:
-                    _add_user_to_inbound(node.api, inbound_tag, account)
+                _add_user_to_inbound(node.api, inbound_tag, account, node_id, dbuser.id)
             except Exception as e:
                 logger.warning(
                     f"[xray.add_user_to_node] node={node_id} "

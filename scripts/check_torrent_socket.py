@@ -20,7 +20,8 @@ DOWNLOAD = re.compile(rb"tcp:[a-zA-Z0-9.-]+\.gvt1\.com:443")
 
 
 def snapshot(local, peer, port):
-    query = f"( src {local} and sport = :443 and dst {peer} and dport = :{port} )"
+    # The log has no local IP. Count candidates across all listening addresses first.
+    query = f"( sport = :443 and dst {peer} and dport = :{port} )"
     rows = subprocess.check_output(
         ["/usr/bin/ss", "-HtnpeiO", "state", "established", query], text=True, timeout=3
     ).splitlines()
@@ -97,7 +98,7 @@ def find_download(log, local, peer, email, xhttp, diagnose=False):
     excluded = set()
     if xhttp:
         rows = subprocess.check_output(
-            ["/usr/bin/ss", "-Htn", "state", "established", f"( src {local} and sport = :443 and dst {peer} )"],
+            ["/usr/bin/ss", "-Htn", "state", "established", f"( sport = :443 and dst {peer} )"],
             text=True,
             timeout=5,
         )

@@ -693,8 +693,12 @@ def test_revoke_external_bot_requires_sudo_and_confirms_source_id(monkeypatch, i
 
 
 def test_personal_ledger_binds_only_confirmed_exit(lab):
+    import json
+
     from app.db.models import ProxyHost, User
     from app.services.torrent_projection import project, provision
+    from app.xray.config import XRayConfig
+    from app.xray.node_config import build_node_config_json
 
     lab.svc.apply(lab.cmd("ru1", "xray"), "op")
     with lab.factory.begin() as s:
@@ -708,9 +712,20 @@ def test_personal_ledger_binds_only_confirmed_exit(lab):
         project(s, 2, kwargs)
         (account,) = kwargs["cascade_clients"]
         assert account["email"].startswith("cascade-")
+
+        s.info["_panel_settings"] = {"torrent_enabled": True}
+        base = XRayConfig(
+            {
+                "inbounds": [{"tag": "ru1", "port": 4001, "protocol": "vless"}],
+                "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+            }
+        )
+        cold = json.loads(build_node_config_json(base, ["ru1"], _cascade_kwargs(s, s.get(Node, 1)), []))
+        (rule,) = [rule for rule in cold["routing"]["rules"] if rule.get("inboundTag") == ["ru1"]]
+        assert rule["outboundTag"] == "CASCADE_DENY"
+        assert {o["tag"] for o in cold["outbounds"]} == {"DIRECT", "CASCADE_DENY"}
+
         entry = {}
-        project(s, 1, entry)
-        assert not entry.get("personal")
         project(s, 1, entry, {2: kwargs["torrent_revision"]})
         assert entry["personal"]["ru1"]["1.alpha"] == account["uuid"]
 

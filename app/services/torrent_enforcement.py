@@ -1,6 +1,7 @@
 """Reconcile confirmed per-inbound access with the persisted restriction."""
 
 import time
+from contextlib import ExitStack
 from datetime import UTC
 
 from app import logger, xray
@@ -25,7 +26,7 @@ def _snapshot(db, uid, host, now):
     commands = {}
     for pair in current | previous:
         node_id, tag = pair
-        if pair in current and resolve_scope(targets, node_id, tag) != host:
+        if block and pair in current and resolve_scope(targets, node_id, tag) != host:
             raise ValueError("route conflict")
         limited = db.query(NodeUserBlock).filter_by(user_id=uid, node_id=node_id).first()
         other = any(
@@ -116,7 +117,7 @@ def _disconnect(probes, snapshot, sessions, uid, host, now):
     return "partial" if partial else "applied"
 
 
-def _apply(sessions, uid, host, now):
+def _apply(sessions, uid, host, now, locked_nodes):
     from app.xray.operations import _project_inbound_strict
 
     for _ in range(3):
@@ -125,6 +126,9 @@ def _apply(sessions, uid, host, now):
             if snapshot is None:
                 return
             revision, email, commands, current, block, generations, _, _ = snapshot
+            if any(node_id not in locked_nodes for node_id, _ in commands):
+                # Topology changed while waiting. Retry with the new lock set next poll.
+                return
         probes = {}
         incomplete = False
         for (node_id, tag), account in commands.items():
@@ -173,21 +177,27 @@ def _apply(sessions, uid, host, now):
 
 
 def reconcile(sessions, now):
+    from app.xray.operations import _node_operation_lock
+
     with sessions() as db:
         rows = db.query(TorrentRestriction).filter(TorrentRestriction.state != "released").all()
         if not rows:
             return
         targets, _ = topology(db)
         keys = [
-            (r.user_id, r.host_id)
+            (r.user_id, r.host_id, {n for n, _ in [*r.targets, *targets.get(r.host_id, [])]})
             for r in rows
             if r.state not in ("applied", "partial")
             or r.blocked_until <= now
             or set(targets.get(r.host_id, [])) != set(map(tuple, r.targets))
         ]
-    for uid, host in keys:
+    for uid, host, nodes in keys:
         try:
-            with delivery_lock(uid):
-                _apply(sessions, uid, host, now)
+            # Same order as bot_access_delivery: node before user, with stable multi-node order.
+            with ExitStack() as locks:
+                for node_id in sorted(nodes):
+                    locks.enter_context(_node_operation_lock(node_id))
+                locks.enter_context(delivery_lock(uid))
+                _apply(sessions, uid, host, now, nodes)
         except Exception:
             logger.exception("Could not reconcile torrent restriction user=%s host=%s", uid, host)

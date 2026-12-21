@@ -1,8 +1,8 @@
 """Какие локации подписки закрыты временной блокировкой торрента.
 
-Чистый модуль, без БД. Хост затронут, если среди его нод есть хотя бы одна
-из активной блокировки. Сборный профиль решает это отдельно: достаточно
-одной затронутой ноды у получателя или у любого источника инжекта.
+Чистый модуль, без БД. Сборный профиль закрывается при блокировке ноды
+получателя или любого источника. Персональное ограничение источника
+оставляет в сборном профиле остальные доступные подключения.
 """
 
 from __future__ import annotations
@@ -26,8 +26,9 @@ class TorrentContext:
         return bool(self.blocked_node_ids or self.host_ids)
 
     def affects(self, host: Mapping) -> bool:
-        if host.get("id") in self.host_ids:
-            return True
+        return host.get("id") in self.host_ids or self.affects_node(host)
+
+    def affects_node(self, host: Mapping) -> bool:
         if not self.blocked_node_ids:
             return False
         host_node_ids: Iterable[int] = host.get("node_ids") or ()

@@ -479,6 +479,24 @@ export const PanelSettingsDialog: FC = () => {
     addText("sub_routing_v2raytun", "panelSettings.subRoutingV2raytun");
     addText("sub_custom_headers", "panelSettings.subCustomHeaders");
     addText("sub_update_interval", "panelSettings.subUpdateInterval");
+    const flag = (value: boolean) =>
+      t(value ? "panelSettings.switchOn" : "panelSettings.switchOff");
+    if (settings.torrent_enabled !== target.torrent_enabled) {
+      rows.push({
+        tab: "subscription",
+        label: t("panelSettings.torrentEnabled"),
+        from: [{ short: flag(settings.torrent_enabled) }],
+        to: [{ short: flag(target.torrent_enabled) }],
+      });
+    }
+    if (settings.torrent_minutes !== target.torrent_minutes) {
+      rows.push({
+        tab: "subscription",
+        label: t("panelSettings.torrentMinutes"),
+        from: [{ short: String(settings.torrent_minutes) }],
+        to: [{ short: String(target.torrent_minutes) }],
+      });
+    }
     const addMessageText = (
       field: (typeof MESSAGE_TEXT_FIELDS)[number],
       labelKey: string
@@ -563,8 +581,6 @@ export const PanelSettingsDialog: FC = () => {
     if (
       settings.sub_device_limit_hard_mode !== target.sub_device_limit_hard_mode
     ) {
-      const flag = (value: boolean) =>
-        t(value ? "panelSettings.switchOn" : "panelSettings.switchOff");
       rows.push({
         tab: "subscription",
         label: t("botSettings.subDeviceLimitHardMode"),

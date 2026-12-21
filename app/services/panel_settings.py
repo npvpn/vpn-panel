@@ -23,6 +23,15 @@ def torrent_enabled_since(db):
     return raw.get("_torrent_since", 0)
 
 
+def lock_torrent_policy(db: Session) -> tuple[int, float]:
+    """Serialize a fetched batch with admin changes, bypassing the request cache."""
+    row = _panel_settings_row_for_update(db)
+    data = dict(row.data) if row is not None and row.data else {}
+    if not data.get("torrent_enabled"):
+        return 0, 0
+    return int(data.get("torrent_minutes", 1440)), float(data.get("_torrent_since", 0))
+
+
 def get_panel_settings(db: Session) -> dict[str, Any]:
     """Текущие настройки панели, дополненные дефолтами. Кэш на сессию — один запрос на запрос."""
     cached = db.info.get(_SESSION_CACHE_KEY)
@@ -90,7 +99,13 @@ def add_legacy_subscription_secret_key(db: Session, secret_key: str, bot_usernam
 
 def _panel_settings_row_for_update(db: Session) -> GlobalSetting | None:
     """Единая точка сериализации всех записей JSON-настроек панели."""
-    return db.query(GlobalSetting).filter(GlobalSetting.key == PANEL_SETTINGS_KEY).with_for_update().first()
+    return (
+        db.query(GlobalSetting)
+        .filter(GlobalSetting.key == PANEL_SETTINGS_KEY)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
 
 
 def _stored_legacy_secret_key_records(existing: dict[str, Any]) -> list[dict[str, str]]:

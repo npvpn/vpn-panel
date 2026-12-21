@@ -121,10 +121,12 @@ def test_information_placeholder_is_not_an_injection_source(monkeypatch):
     assert conf.config[0]["outbounds"][0]["settings"]["vnext"][0]["address"] == "198.18.0.1"
 
 
-def test_torrent_on_one_source_stubs_whole_location(monkeypatch):
+@pytest.mark.parametrize("personal_host_ids", [frozenset(), frozenset({1})])
+def test_torrent_on_one_source_stubs_whole_location(monkeypatch, personal_host_ids):
+    """Блокировка ноды закрывает композицию и при персональном ограничении того же источника."""
     from app.subscription.torrent_context import TorrentContext
 
-    torrent = TorrentContext(frozenset({9}), "Торрент")
+    torrent = TorrentContext(frozenset({9}), "Торрент", personal_host_ids)
     conf, _ = scenario(
         monkeypatch,
         torrent=torrent,
@@ -690,3 +692,38 @@ def test_personal_restriction_keeps_explicit_second_tag(monkeypatch):
     template["routing"]["rules"].insert(0, dict(type="field", domain=["example.org"], outboundTag="proxy-2"))
     conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "blocked", frozenset({1})))
     assert endpoints(conf)[0]["tag"] == "proxy-2"
+
+
+@pytest.mark.parametrize("keep_other_balancer", [False, True])
+def test_personal_restriction_denies_routes_to_emptied_manual_balancer(monkeypatch, keep_other_balancer):
+    """Маршруты к опустевшему балансировщику ведут в blackhole, доступный источник остаётся."""
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    remaining = {"tag": "remaining", "selector": ["proxy"], "strategy": {"type": "random"}}
+    allowed_rule = {"type": "field", "network": "tcp", "outboundTag": "proxy"}
+    if keep_other_balancer:
+        allowed_rule.pop("outboundTag")
+        allowed_rule["balancerTag"] = remaining["tag"]
+    blocked_rule = {"type": "field", "domain": ["blocked.example"], "balancerTag": "second-only"}
+    template["routing"] = {
+        "balancers": [
+            {"tag": "second-only", "selector": ["proxy-2"], "fallbackTag": "direct"},
+            *([remaining] if keep_other_balancer else []),
+        ],
+        "rules": [blocked_rule, allowed_rule],
+    }
+
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "blocked", frozenset({2})))
+
+    assert len(conf.config) == 1
+    profile = conf.config[0]
+    assert [o["tag"] for o in endpoints(conf)] == ["proxy"]
+    assert "au2.example" not in json.dumps(profile)
+    rewritten_rule, unchanged_rule = profile["routing"]["rules"]
+    assert unchanged_rule == allowed_rule
+    assert rewritten_rule["domain"] == blocked_rule["domain"]
+    assert "balancerTag" not in rewritten_rule
+    deny = next(o for o in profile["outbounds"] if o["tag"] == rewritten_rule["outboundTag"])
+    assert deny["protocol"] == "blackhole"
+    assert profile["routing"].get("balancers", []) == ([remaining] if keep_other_balancer else [])

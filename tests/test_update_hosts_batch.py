@@ -457,3 +457,27 @@ def test_http_archived_config_assignment(api, db, catalog):
     assert info.is_placeholder is True
     assert info.client_config_id is None
     assert db.get(ProxyHost, catalog.moving.id).client_config_id == archived.id
+
+
+def test_delete_waits_for_torrent_restore(db, catalog):
+    from app.db.models import TorrentRestriction
+
+    row = TorrentRestriction(
+        user_id=catalog.pin.user_id,
+        host_id=catalog.moving.id,
+        revision=1,
+        state="pending",
+        reason="TORRENT",
+        targets=[[catalog.node.id, "SOURCE"]],
+        blocked_until=datetime(2020, 1, 1),
+    )
+    db.add(row)
+    db.commit()
+    request = {"SOURCE": [payload(catalog.staying)]}
+    with pytest.raises(ValueError, match="восстанов"):
+        crud.update_hosts_batch(db, request)
+    assert db.get(ProxyHost, catalog.moving.id)
+    row.state = "released"
+    db.commit()
+    crud.update_hosts_batch(db, request)
+    assert not db.get(ProxyHost, row.host_id)

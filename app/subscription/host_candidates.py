@@ -181,11 +181,14 @@ def prepare_candidates(
                     if config_id is not None:
                         add_kwargs["client_config_id"] = config_id
 
+                torrent_personal = host.get("id") in torrent.host_ids
+                torrent_node_blocked = torrent.affects_node(host)
                 candidate = {
                     "order": host.get("order", 0),
                     "blocked": bs.is_blocked(host),
-                    "torrent_blocked": torrent.affects(host),
-                    "torrent_personal": host.get("id") in torrent.host_ids,
+                    "torrent_blocked": torrent_personal or torrent_node_blocked,
+                    "torrent_personal": torrent_personal,
+                    "torrent_node_blocked": torrent_node_blocked,
                     "host": host,
                     "injection": injection,
                     "host_inbound": host_inbound,
@@ -242,11 +245,11 @@ def compose_endpoints(recipient, candidates, *, targets=None):
 
     def add_source(item, prefix=None, name=None):
         nonlocal blocked, has_bs, unavailable, torrent_blocked, personal_excluded
-        if item.get("torrent_personal"):
-            personal_excluded = True
-        elif item.get("torrent_blocked"):
+        if item["torrent_node_blocked"]:
             torrent_blocked = True
             return
+        personal = item["torrent_personal"]
+        personal_excluded = personal_excluded or personal
         if item["blocked"]:
             blocked = True
             return
@@ -267,7 +270,7 @@ def compose_endpoints(recipient, candidates, *, targets=None):
             if not tag or not tag.strip() or tag in used:
                 raise InjectionError("outbound_tag_collision")
             used.add(tag)
-            if item.get("torrent_personal"):
+            if personal:
                 endpoint = replace(endpoint, denied=True)
             selected.append((tag, endpoint))
             if len(selected) > MAX_ENDPOINTS:
