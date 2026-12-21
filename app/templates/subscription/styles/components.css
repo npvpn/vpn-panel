@@ -307,12 +307,24 @@
     margin-top: 24px;
 }
 
-.device-group__title {
+.device-group__header {
     margin-bottom: 10px;
+}
+
+.device-group__title {
+    margin: 0;
     color: var(--text-primary);
     font-size: 18px;
     font-weight: 600;
     line-height: 1.3;
+}
+
+.device-group__hint {
+    margin: 0;
+    color: color-mix(in srgb, var(--text-secondary) 88%, var(--text-primary));
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 20px;
 }
 
 .devices-list {
@@ -2007,6 +2019,11 @@
 
     .device-group__title {
         font-size: 22px;
+    }
+
+    .device-group__hint {
+        font-size: 16px;
+        line-height: 24px;
     }
 
      footer.floating-nav {

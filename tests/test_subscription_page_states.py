@@ -22,15 +22,22 @@ _CABINET = "https://cab.example.com"
 _NODE = shutil.which("node")
 
 
-def _render(template: str, *, web_url: str = _CABINET, pay_url: str = "", subscription_url: str = "") -> str:
+def _render(
+    template: str,
+    *,
+    web_url: str = _CABINET,
+    pay_url: str = "",
+    subscription_url: str = "",
+    devices: list[dict] | None = None,
+) -> str:
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(_DIR)), undefined=jinja2.ChainableUndefined)
     ctx = {
         "pay_url": pay_url,
         "token": "TOKEN",
-        "devices_json": "[]",
+        "devices_json": json.dumps(devices or []),
         "client_apps": {},
         "user": {"subscription_url": subscription_url},
-        "devices": [],
+        "devices": devices or [],
         "sub_path": "sub",
         "web_url": web_url,
         "bot_url": "",
@@ -73,6 +80,13 @@ def test_regular_page_has_no_state_card():
     html = _render("index.html")
     assert "pageState: ''" in html
     assert "state-card" not in html
+
+
+def test_regular_page_reuses_state_card_when_limited_devices_remain():
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}])
+    assert html.count('class="state-card"') == 1
+    assert "Чтобы вернуть доступ, обновите подписку на устройстве" in html
+    assert "Войти в личный кабинет" in html
 
 
 def _fallback(html: str) -> str:
@@ -485,8 +499,10 @@ def test_revoke_only_hides_device_after_panel_confirmation():
         const assert = require('node:assert/strict');
         const initialDevices = [{id: 42, status: 'active'}, {id: 43, status: 'limited'}];
         let reloads = 0;
-        const window = {location: {reload: () => {reloads++}}};
+        const history = {state: null, replaceState: (state) => {history.state = state;}};
+        const window = {history, location: {reload: () => {reloads++}}};
         let state, errors = 0, status = 200;
+        const toasts = [];
         const Alpine = {data: (_, factory) => {state = factory();}};
         const document = {addEventListener: (_, callback) => callback()};
         const fetch = async () => ({status, ok: true, headers: new Map()});
@@ -495,19 +511,24 @@ def test_revoke_only_hides_device_after_panel_confirmation():
         + controller
         + """
         (async () => {
+            state.showToast = (message, kind) => toasts.push([message, kind]);
             state.deviceLimit = 1;
             await state.revokeDevice(42);
             assert.equal(state.devices.length, 2);
             assert.equal(reloads, 0);
             assert.equal(errors, 1);
+            assert.deepEqual(toasts, []);
             status = 204;
             await state.revokeDevice(43);
             assert.deepEqual(state.devices.map(device => device.id), [42]);
             assert.equal(reloads, 0);
+            assert.equal(history.state, null);
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
             state.devices = initialDevices;
             await state.revokeDevice(42);
             assert.deepEqual(state.devices.map(device => device.id), [43]);
             assert.equal(reloads, 1);
+            assert.deepEqual(history.state.subscriptionDeviceRemoval, {stayOnDevices: true});
             assert.equal(errors, 1);
         })().catch(error => {console.error(error); process.exitCode = 1;});
     """
