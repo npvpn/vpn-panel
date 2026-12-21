@@ -86,6 +86,7 @@ def client(routes, db, monkeypatch):
             yield session
 
     app.dependency_overrides[get_db] = request_db
+    app.dependency_overrides[sub.get_db_for_sync_handler] = request_db
     app.dependency_overrides[Admin.get_current] = lambda: Admin(username="sudo", is_sudo=True)
     return TestClient(app)
 
