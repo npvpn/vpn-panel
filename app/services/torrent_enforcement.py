@@ -151,10 +151,20 @@ def _apply(sessions, uid, host, now):
         with sessions() as db:
             fresh = _snapshot(db, uid, host, now)
             if fresh == snapshot:
-                db.query(TorrentRestriction).filter_by(user_id=uid, host_id=host, revision=revision).update(
-                    {"state": outcome, "targets": sorted(commands) if incomplete else current}
+                changed = (
+                    db.query(TorrentRestriction)
+                    .filter_by(user_id=uid, host_id=host, revision=revision)
+                    .update({"state": outcome, "targets": sorted(commands) if incomplete else current})
                 )
                 db.commit()
+                if changed and outcome != snapshot[-1] and outcome in ("applied", "released", "partial"):
+                    logger.info(
+                        "Torrent restriction %s user=%s host=%s entry_nodes=%s",
+                        outcome,
+                        uid,
+                        host,
+                        sorted({n for n, _ in current}),
+                    )
                 return
         if not fresh or fresh[1] != email:
             for node_id, tag in commands:

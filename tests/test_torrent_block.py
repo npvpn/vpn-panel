@@ -644,3 +644,96 @@ def test_active_repeat_is_informational_and_does_not_extend(db, monkeypatch):
     assert row.blocked_until == now + timedelta(minutes=3) and row.revision == 1
     assert "already_blocked" in str(log.info.call_args_list)
     assert log.warning.call_count == 1 and "stale" in str(log.warning.call_args)
+
+
+def test_burst_commits_once_before_ack_and_preserves_release_boundary(db, monkeypatch):
+    """Даже при выключенном autoflush первое срабатывание одно, после снятия возможен новый бан."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from app.db.models import ProxyHost, TorrentEvent, TorrentRestriction
+    from app.services import torrent_delivery, torrent_events
+    from app.services.torrent_projection import project
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.commit()
+    db.autoflush = False
+    now = datetime(2026, 12, 15)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    events = [dict(event, event_id=str(uuid4())) for _ in range(100)]
+    calls = []
+    commit = Mock(wraps=db.commit)
+    monkeypatch.setattr(db, "commit", commit)
+    topo = Mock(wraps=torrent_events.topology)
+    monkeypatch.setattr(torrent_events, "topology", topo)
+    log = Mock()
+    monkeypatch.setattr(torrent_delivery, "logger", log)
+
+    def request(path, **params):
+        if params:
+            assert not db.in_transaction()
+            calls.append(params["ack"])
+        return dict(events=events)
+
+    torrent_delivery.receive(lambda: nullcontext(db), 1, request, now, 3)
+    assert commit.call_count == topo.call_count == 1
+    assert calls == [[e["event_id"] for e in events]]
+    assert db.query(TorrentEvent).filter_by(result="already_blocked").count() == 99
+    assert log.info.call_count <= 2
+    row = db.get(TorrentRestriction, (1, 3))
+    torrent_events.release(row, now + timedelta(seconds=2))
+    db.commit()
+    burst = dict(event, event_id=str(uuid4()), last_at=1797292804, detections=8)
+    assert torrent_events.ingest(db, 1, burst, now + timedelta(seconds=5), 3) == "pending"
+    db.commit()
+    assert row.blocked_until == now + timedelta(seconds=184)
+
+
+def test_mixed_delivery_isolates_users_locations_and_replayed_ids(db):
+    from uuid import uuid4
+
+    from app.db.models import ProxyHost, TorrentEvent, TorrentRestriction
+    from app.services.torrent_events import ingest_batch
+    from app.services.torrent_projection import project
+
+    db.add(User(id=2, username="bob"))
+    for host, tag in [(3, "nl"), (4, "de")]:
+        db.add(ProxyHost(id=host, remark=tag, address="edge", inbound_tag=tag, nodes=[db.get(Node, 1)]))
+    db.commit()
+    generation = project(db, 1, {})
+    now = datetime(2026, 12, 15)
+    event = dict(
+        generation=generation,
+        email="1.alice",
+        inbound_tag="nl",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+        event_id=str(uuid4()),
+        last_at=1797292804,
+        detections=217,
+    )
+    events = [
+        event,
+        dict(event, event_id=str(uuid4()), email="2.bob"),
+        dict(event, event_id=str(uuid4()), inbound_tag="de", outbound_tag="BOTNET"),
+        event,
+    ]
+    assert ingest_batch(db, 1, events, now + timedelta(seconds=5), 3) == [
+        ("pending", 1, 3),
+        ("pending", 2, 3),
+        ("pending", 1, 4),
+        ("duplicate", None, None),
+    ]
+    db.commit()
+    assert {r[0] for r in ingest_batch(db, 1, events, now + timedelta(seconds=6), 3)} == {"duplicate"}
+    assert db.query(TorrentEvent).count() == 3
+    rows = db.query(TorrentRestriction).all()
+    assert {(r.user_id, r.host_id, r.reason) for r in rows} == {(1, 3, "TORRENT"), (1, 4, "BOTNET"), (2, 3, "TORRENT")}
+    assert all(r.blocked_until == now + timedelta(minutes=3) and r.revision == 1 for r in rows)
