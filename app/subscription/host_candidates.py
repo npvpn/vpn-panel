@@ -245,10 +245,10 @@ def compose_endpoints(recipient, candidates, *, targets=None):
 
     def add_source(item, prefix=None, name=None):
         nonlocal blocked, has_bs, unavailable, torrent_blocked, personal_excluded
-        if item["torrent_node_blocked"]:
+        if item.get("torrent_node_blocked", False):
             torrent_blocked = True
             return
-        personal = item["torrent_personal"]
+        personal = item.get("torrent_personal", False)
         personal_excluded = personal_excluded or personal
         if item["blocked"]:
             blocked = True
