@@ -321,12 +321,13 @@ def test_enforcement_retries_and_respects_revoked_account(db, monkeypatch):
             return {"instance": "live"}
         assert calls[-1]["email"] == params["email"] == "1.alice"
         assert params["instance"] == "live" and params["inbound_tag"] == "entry"
-        return dict(closed=next(results), remaining=0, partial=False)
+        closed = next(results)
+        return dict(closed=closed, remaining=0, partial=bool(closed))
 
     xray.nodes[1]._session_id = "session"
     xray.nodes[1].pilot_request = request
     reconcile(session, now)
-    assert row.state == "verifying"
+    assert row.state == "verify_partial"
     reconcile(session, now)
     assert row.state == "applied"
     db.get(User, 1).status = "disabled"
@@ -603,3 +604,43 @@ def test_disconnect_retries_mixed_nodes_and_continues_after_timeout(db, monkeypa
     missing.api = SimpleNamespace(remove_inbound_user=fail_remove)
     reconcile(session, now)
     assert row.state == "pending" and calls == ["two", "two"]
+
+
+def test_active_repeat_is_informational_and_does_not_extend(db, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from app.db.models import ProxyHost, TorrentEvent, TorrentRestriction
+    from app.services import torrent_delivery
+    from app.services.torrent_projection import project
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.commit()
+    now = datetime(2026, 12, 15)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        event_id=str(uuid4()),
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    repeat = dict(event, event_id=str(uuid4()), observed_at=1797292804)
+    stale = dict(event, event_id=str(uuid4()), generation="old")
+    log = Mock()
+    monkeypatch.setattr(torrent_delivery, "logger", log)
+
+    @contextmanager
+    def session():
+        yield db
+
+    def request(path, **params):
+        return dict(events=[event, repeat, stale])
+
+    torrent_delivery.receive(session, 1, request, now + timedelta(seconds=7), 3)
+    assert db.get(TorrentEvent, (1, repeat["event_id"])).result == "already_blocked"
+    row = db.get(TorrentRestriction, (1, 3))
+    assert row.blocked_until == now + timedelta(minutes=3) and row.revision == 1
+    assert "already_blocked" in str(log.info.call_args_list)
+    assert log.warning.call_count == 1 and "stale" in str(log.warning.call_args)
