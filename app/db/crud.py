@@ -1536,14 +1536,18 @@ def _register_subscription_device(
         else:
             inserted = True
 
-    if not inserted:
-        if not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent):
-            db.commit()
-            return DeviceRegistration(unsupported=True)
-        _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
+    different_client = (
+        not inserted and not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent)
+    )
+    if different_client and (dbdevice.status != "unlinked" or not (user_agent or "").strip()):
+        db.commit()
+        return DeviceRegistration(unsupported=True)
 
     over_limit = not is_device_within_limit(db, dbuser, dbdevice, lock=True)
     keep_unlinked = dbdevice.status == "unlinked" and over_limit
+    # A different app without HWID can claim the shared record only when it gets a slot.
+    if not inserted and not (different_client and keep_unlinked):
+        _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
     full_stub = over_limit and (hard_mode or keep_unlinked)
     if not keep_unlinked:
         if not full_stub and dbdevice.status != "active":

@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from uuid import uuid4
 
@@ -172,8 +173,6 @@ def test_unlinked_and_limited_compete_for_one_vacancy(mysql_engine):
             loaded.wait(timeout=10)
             return crud.register_subscription_device(db, user, name, None, None, None, None, hard_mode=True)
 
-    from concurrent.futures import ThreadPoolExecutor
-
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(refresh, ("limited", "unlinked")))
     with Session(mysql_engine) as db:
@@ -181,3 +180,29 @@ def test_unlinked_and_limited_compete_for_one_vacancy(mysql_engine):
     assert sorted(result.over_limit for result in results) == [False, True]
     for name, result in zip(("limited", "unlinked"), results, strict=True):
         assert statuses[name] == (name if result.over_limit else "active")
+
+
+def test_only_first_client_can_take_unlinked_unknown_device(mysql_engine):
+    """Два разных клиента без HWID видят отвязку, но только первый получает привязку."""
+    with Session(mysql_engine) as db:
+        db.add(UserDevice(user_id=1, hwid=crud.UNKNOWN_DEVICE_HWID, status="unlinked", user_agent="OldApp/1"))
+        db.commit()
+
+    loaded = threading.Barrier(2)
+
+    def refresh(agent):
+        with Session(mysql_engine, autoflush=False) as db:
+            user = db.get(User, 1)
+            device = db.query(UserDevice).one()
+            assert device.status == "unlinked"
+            loaded.wait(timeout=10)
+            result = crud.register_subscription_device(db, user, None, None, None, None, agent, hard_mode=True)
+            return agent, result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(refresh, ("FirstApp/1", "SecondApp/2")))
+    with Session(mysql_engine) as db:
+        current = db.query(UserDevice).one()
+        assert current.status == "active"
+        assert results.pop(current.user_agent) == crud.DeviceRegistration()
+        assert list(results.values()) == [crud.DeviceRegistration(unsupported=True)]

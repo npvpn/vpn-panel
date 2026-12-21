@@ -269,6 +269,75 @@ def test_unknown_device_stores_and_updates_client_ip(db):
     assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID).last_ip == "1.1.1.1"
 
 
+@pytest.mark.parametrize("hard_mode", [False, True])
+@pytest.mark.parametrize("limit", [1, None])
+def test_unlinked_unknown_device_accepts_new_client_when_slot_free(db, hard_mode, limit):
+    """После отвязки другое приложение без HWID может занять место, старое его не перехватит."""
+    owner = _user(db)
+    owner.device_limit = limit
+    db.commit()
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, owner, UNKNOWN_DEVICE_HWID)
+    identity = device.id, device.first_seen
+    crud.unlink_user_device(db, device)
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert not unsupported and not over and not blocked and user.proxies
+    assert (device.id, device.first_seen) == identity
+    assert (device.status, device.user_agent) == ("active", "Happ/1.0/Android")
+    assert count_user_devices(db, owner) == 1
+
+    assert _register(db, None, "1.1.1.1", user_agent="OldApp/1", hard_mode=hard_mode) == (False, True)
+    assert device.user_agent == "Happ/1.0/Android"
+
+
+@pytest.mark.parametrize("hard_mode", [False, True])
+def test_unlinked_unknown_device_cannot_be_replaced_until_a_slot_is_free(db, hard_mode):
+    """При полном лимите новый клиент получает заглушку, но не присваивает запись старого."""
+    owner = _user(db)
+    owner.device_limit = 1
+    db.commit()
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, owner, UNKNOWN_DEVICE_HWID)
+    crud.unlink_user_device(db, device)
+    keeper = _add_device(db, "phone", minutes=0)
+    before = device.user_agent, device.last_ip, device.last_seen, device.linked_at
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert (over, blocked, unsupported) == (True, True, False)
+    assert not user.proxies and device.status == "unlinked" and keeper.status == "active"
+    assert (device.user_agent, device.last_ip, device.last_seen, device.linked_at) == before
+
+    crud.unlink_user_device(db, keeper)
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert not unsupported and not over and not blocked and user.proxies
+    assert (device.status, device.user_agent) == ("active", "Happ/1.0/Android")
+
+
+def test_unlinked_unknown_device_does_not_replace_known_agent_with_empty_value(db):
+    """Пустой заголовок не должен восстановить запись с чужим User-Agent."""
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID)
+    crud.unlink_user_device(db, device)
+
+    assert _register(db, None, "1.1.1.1", user_agent=" ") == (False, True)
+    assert (device.status, device.user_agent) == ("unlinked", "OldApp/1")
+
+
+@pytest.mark.parametrize("status", ["active", "limited", "revoked"])
+def test_other_unknown_status_still_rejects_different_user_agent(db, status):
+    """Освободить привязку для другого приложения без HWID можно только ручной отвязкой."""
+    owner = _user(db)
+    device = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=0, status=status)
+    device.user_agent = "OldApp/1"
+    db.commit()
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=True)
+    assert (over, blocked, unsupported) == (False, False, True)
+    assert not user.proxies
+    assert (device.status, device.user_agent) == (status, "OldApp/1")
+
+
 def test_rejected_unknown_device_keeps_ip(db):
     # unknown-устройство с другим user-agent отклоняется — IP не трогаем.
     _register(db, None, "8.8.8.8", user_agent="Happ/1.0")
