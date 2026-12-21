@@ -276,11 +276,8 @@ def test_sudo_endpoints_and_contract(pilot, monkeypatch):
     app.include_router(route.router)
     monkeypatch.setattr(route, "SessionLocal", factory)
 
-    def db_dep():
-        with factory() as db:
-            yield db
-
-    app.dependency_overrides[route.get_db] = db_dep
+    # Short auth owns its session directly, before entering the node executor.
+    monkeypatch.setattr(route, "GetDB", factory)
     monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=token == "sudo"))
     client = TestClient(app)
     path = "/api/node/1/haproxy-pilot"

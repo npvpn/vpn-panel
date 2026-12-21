@@ -1,10 +1,12 @@
 import asyncio
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
-from app.db import Session, get_db
+from app.db import GetDB
 from app.db.base import SessionLocal
-from app.models.admin import Admin
+from app.db.request_admission import db_request_slot
+from app.models.admin import Admin, oauth2_scheme
 from app.models.haproxy_pilot import PilotCommand, PilotView
 from app.services.haproxy_pilot import PilotService
 from app.utils.concurrency import get_xray_executor
@@ -12,11 +14,16 @@ from app.utils.concurrency import get_xray_executor
 router: APIRouter = APIRouter(tags=["Node"], prefix="/api/node")
 
 
-def pilot_operator(admin: Admin = Depends(Admin.check_sudo_admin), db: Session = Depends(get_db)) -> str:
-    # check_sudo_admin shares this request-scoped session. Release its checkout
-    # before waiting for node RPC, even for environment-defined sudo users.
-    db.close()
-    return admin.username
+def _pilot_operator(token: str) -> str:
+    with GetDB() as db:
+        return Admin.check_sudo_admin(db=db, token=token).username
+
+
+async def pilot_operator(request: Request, token: str = Depends(oauth2_scheme)) -> str:
+    # These async routes use only the operator name during node RPC. Release
+    # both the connection and admission before entering the Xray executor.
+    async with db_request_slot(connection=request):
+        return await run_in_threadpool(_pilot_operator, token)
 
 
 @router.get("/{node_id}/haproxy-pilot", response_model=PilotView)

@@ -11,6 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import xray
 from app.db import Session, crud, get_db
 from app.db.models import CascadeRoute, ManagedRoute, Node
+from app.dependencies import get_websocket_admin
 from app.models.admin import Admin
 from app.models.core import CoreStats, MasterInbounds
 from app.models.node import NodeRole
@@ -54,9 +55,8 @@ def _cascade_dependent_node_ids(db: Session, inbound_tags: frozenset[str]) -> se
 
 
 @router.websocket("/core/logs")
-async def core_logs(websocket: WebSocket, db: Session = Depends(get_db)):
-    token = websocket.query_params.get("token") or websocket.headers.get("Authorization", "").removeprefix("Bearer ")
-    admin = Admin.get_admin(token, db)
+async def core_logs(websocket: WebSocket):
+    admin = await get_websocket_admin(websocket)
     if not admin:
         return await websocket.close(reason="Unauthorized", code=4401)
 

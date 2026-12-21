@@ -9,7 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import logger, xray
 from app.db import Session, crud, get_db
 from app.db.models import Node as DBNode
-from app.dependencies import get_dbnode, validate_dates
+from app.dependencies import get_dbnode, get_websocket_admin, validate_dates
 from app.models.admin import Admin
 from app.models.node import (
     NodeCreate,
@@ -102,9 +102,8 @@ def get_node_hosts(
 
 
 @router.websocket("/node/{node_id}/logs")
-async def node_logs(node_id: int, websocket: WebSocket, db: Session = Depends(get_db)):
-    token = websocket.query_params.get("token") or websocket.headers.get("Authorization", "").removeprefix("Bearer ")
-    admin = Admin.get_admin(token, db)
+async def node_logs(node_id: int, websocket: WebSocket):
+    admin = await get_websocket_admin(websocket)
     if not admin:
         return await websocket.close(reason="Unauthorized", code=4401)
 

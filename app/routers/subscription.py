@@ -10,7 +10,7 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.routing import BaseRoute
 
 from app import logger, xray
-from app.db import GetDB, Session, crud, get_db
+from app.db import GetDB, Session, checkout_db_connection, crud, get_db, get_db_for_sync_handler
 from app.db.models import User
 from app.dependencies import get_validated_sub, validate_dates
 from app.models.settings import overlay_subscription_messages
@@ -303,7 +303,9 @@ def user_subscription(
     request: Request,
     token: str,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    # The background update opens its own session after the response. Release
+    # the rendering session first, including its connection and transaction.
+    db: Session = Depends(get_db_for_sync_handler, scope="function"),
     user_agent: str = Header(default=""),
     x_hwid: str | None = Header(default=None),
     x_device_os: str | None = Header(default=None),
@@ -311,6 +313,8 @@ def user_subscription(
     x_device_model: str | None = Header(default=None),
 ):
     """Provides a subscription link based on the user agent (Clash, V2Ray, etc.)."""
+    # Checkout runs in the handler worker, rather than a separate dependency turn.
+    checkout_db_connection(db)
     # 1) Валидация токена и подготовка user/settings.
     dbuser, is_revoked, _ = resolve_subscription_context(token, db)
     if not dbuser:
