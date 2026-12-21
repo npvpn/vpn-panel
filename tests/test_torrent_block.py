@@ -342,6 +342,7 @@ def test_delivery_ack_only_after_commit(db):
     from app.db.models import TorrentEvent
     from app.services.torrent_delivery import receive
 
+    _enable_torrent(db)
     now = datetime.now()
     event = dict(
         generation="old",
@@ -365,7 +366,7 @@ def test_delivery_ack_only_after_commit(db):
             calls.append(kw["ack"])
         return dict(events=[event], generation="old")
 
-    receive(session, 1, request, now, 60)
+    receive(session, 1, request, now)
     assert calls == [[event["event_id"]]]
 
 
@@ -466,7 +467,7 @@ def test_no_ack_when_commit_fails(db, monkeypatch):
         )
 
     with pytest.raises(RuntimeError, match="commit failed"):
-        receive(lambda: nullcontext(db), 1, request, datetime.now(), 60)
+        receive(lambda: nullcontext(db), 1, request, datetime.now())
 
 
 def test_paused_events_do_not_apply_on_reenable(db):
@@ -617,6 +618,7 @@ def test_active_repeat_is_informational_and_does_not_extend(db, monkeypatch):
 
     db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
     db.commit()
+    _enable_torrent(db)
     now = datetime(2026, 12, 15)
     event = dict(
         generation=project(db, 1, {}),
@@ -638,7 +640,7 @@ def test_active_repeat_is_informational_and_does_not_extend(db, monkeypatch):
     def request(path, **params):
         return dict(events=[event, repeat, stale])
 
-    torrent_delivery.receive(session, 1, request, now + timedelta(seconds=7), 3)
+    torrent_delivery.receive(session, 1, request, now + timedelta(seconds=7))
     assert db.get(TorrentEvent, (1, repeat["event_id"])).result == "already_blocked"
     row = db.get(TorrentRestriction, (1, 3))
     assert row.blocked_until == now + timedelta(minutes=3) and row.revision == 1
@@ -659,6 +661,7 @@ def test_burst_commits_once_before_ack_and_preserves_release_boundary(db, monkey
     db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
     db.commit()
     db.autoflush = False
+    _enable_torrent(db)
     now = datetime(2026, 12, 15)
     event = dict(
         generation=project(db, 1, {}),
@@ -682,7 +685,7 @@ def test_burst_commits_once_before_ack_and_preserves_release_boundary(db, monkey
             calls.append(params["ack"])
         return dict(events=events)
 
-    torrent_delivery.receive(lambda: nullcontext(db), 1, request, now, 3)
+    torrent_delivery.receive(lambda: nullcontext(db), 1, request, now)
     assert commit.call_count == topo.call_count == 1
     assert calls == [[e["event_id"] for e in events]]
     assert db.query(TorrentEvent).filter_by(result="already_blocked").count() == 99
@@ -737,3 +740,186 @@ def test_mixed_delivery_isolates_users_locations_and_replayed_ids(db):
     rows = db.query(TorrentRestriction).all()
     assert {(r.user_id, r.host_id, r.reason) for r in rows} == {(1, 3, "TORRENT"), (1, 4, "BOTNET"), (2, 3, "TORRENT")}
     assert all(r.blocked_until == now + timedelta(minutes=3) and r.revision == 1 for r in rows)
+
+
+def _enable_torrent(db, minutes=3):
+    from app.db.models import GlobalSetting
+    from app.models.settings import PANEL_SETTINGS_KEY
+
+    db.add(GlobalSetting(key=PANEL_SETTINGS_KEY, data={"torrent_enabled": True, "torrent_minutes": minutes}))
+    db.commit()
+
+
+def test_disable_during_fetch_prevents_new_restrictions(db):
+    from contextlib import nullcontext
+    from uuid import uuid4
+
+    from app.db.models import GlobalSetting, ProxyHost, TorrentRestriction
+    from app.models.settings import PANEL_SETTINGS_KEY
+    from app.services.torrent_delivery import receive
+    from app.services.torrent_projection import project
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    _enable_torrent(db)
+    event = dict(
+        event_id=str(uuid4()),
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+
+    def request(path, **kw):
+        if not kw:
+            db.query(GlobalSetting).filter_by(key=PANEL_SETTINGS_KEY).one().data = {"torrent_enabled": False}
+            db.commit()
+        return dict(events=[event])
+
+    receive(lambda: nullcontext(db), 1, request, datetime(2026, 12, 15))
+    assert db.query(TorrentRestriction).count() == 0
+
+
+def test_new_ban_keeps_unfinished_previous_targets(db):
+    from uuid import uuid4
+
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_events import ingest
+    from app.services.torrent_projection import project
+
+    now = datetime(2026, 12, 15)
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    row = TorrentRestriction(
+        user_id=1,
+        host_id=3,
+        revision=1,
+        state="pending",
+        reason="BOTNET",
+        blocked_until=now - timedelta(seconds=1),
+        targets=[[2, "old"]],
+    )
+    db.add(row)
+    db.commit()
+    event = dict(
+        event_id=str(uuid4()),
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    assert ingest(db, 1, event, now, 3) == "pending"
+    db.commit()
+    assert sorted(row.targets) == [[1, "entry"], [2, "old"]]
+
+
+def test_release_on_shared_inbound_serializes_with_restart(db, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_enforcement import reconcile
+    from app.xray import operations
+
+    now = datetime.now()
+    for host in (3, 4):
+        db.add(ProxyHost(id=host, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    row = TorrentRestriction(
+        user_id=1, host_id=3, revision=1, state="pending", reason="BOTNET", blocked_until=now, targets=[[1, "entry"]]
+    )
+    db.add(row)
+    db.commit()
+    calls = []
+
+    def add(**kw):
+        calls.append(operations._node_operation_lock(1)._is_owned())
+
+    monkeypatch.setattr(
+        operations, "user_projection", lambda u: SimpleNamespace(email="1.alice", accounts={"entry": "key"})
+    )
+    api = SimpleNamespace(remove_inbound_user=lambda **kw: None, add_inbound_user=add)
+    monkeypatch.setattr(xray, "nodes", {1: SimpleNamespace(api=api)}, raising=False)
+    reconcile(lambda: nullcontext(db), now)
+    assert calls == [True] and row.state == "released"
+
+
+@pytest.mark.parametrize("alter", [True, False])
+def test_queued_user_projection_rechecks_access_before_rpc(db, monkeypatch, alter):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.db.models import NodeUserBlock, ProxyHost, TorrentRestriction
+    from app.services.torrent_projection import exclusions
+    from app.services.user_delivery_lock import delivery_lock
+    from app.xray import operations
+
+    calls = []
+    fresh = SimpleNamespace(email="1.alice")
+    projection = SimpleNamespace(email="1.alice", accounts={"entry": fresh, "other": fresh})
+    monkeypatch.setattr(operations, "user_projection", lambda u: projection)
+    api = SimpleNamespace(
+        remove_inbound_user=lambda **kw: None,
+        add_inbound_user=lambda **kw: calls.append((delivery_lock(1).locked(), kw["user"] is fresh)),
+    )
+    node = SimpleNamespace(api=api)
+    monkeypatch.setattr(xray, "nodes", {1: node}, raising=False)
+    monkeypatch.setattr(operations, "GetDB", lambda: nullcontext(db))
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.add(
+        TorrentRestriction(
+            user_id=1,
+            host_id=3,
+            revision=1,
+            state="applied",
+            reason="TORRENT",
+            blocked_until=datetime.now() + timedelta(days=2),
+            targets=[[1, "entry"]],
+        )
+    )
+    db.commit()
+    fn = operations._alter_inbound_user if alter else operations._add_user_to_inbound
+    fn.__wrapped__(api, "entry", SimpleNamespace(email="1.alice"), 1, 1)
+    assert not calls
+    db.add(ProxyHost(id=4, remark="DE", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)]))
+    db.commit()
+    assert exclusions(db, 1) == {"entry": [1]}
+    fn.__wrapped__(api, "entry", SimpleNamespace(email="1.alice"), 1, 1)
+    assert not calls
+    fn.__wrapped__(api, "other", SimpleNamespace(email="1.alice"), 1, 1)
+    assert calls == [(True, True)]
+    db.add(NodeUserBlock(user_id=1, node_id=1, period="day"))
+    db.commit()
+    fn.__wrapped__(api, "other", SimpleNamespace(email="1.alice"), 1, 1)
+    assert len(calls) == 1
+
+
+def test_delivery_keeps_invalid_uuid_out_of_ack_and_commits_valid_neighbor(db, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from app.db.models import TorrentEvent
+    from app.services import torrent_delivery
+
+    _enable_torrent(db)
+    events = [
+        dict(event_id="broken"),
+        dict(event_id=10**31),
+        dict(event_id=str(uuid4()), generation="old", outbound_tag="TORRENT", observed_at=1),
+    ]
+    ack = []
+
+    def request(path, **params):
+        if params:
+            assert not db.in_transaction()
+            ack.extend(params["ack"])
+        return dict(events=events, revision="kept")
+
+    log = Mock()
+    monkeypatch.setattr(torrent_delivery, "logger", log)
+    assert torrent_delivery.receive(lambda: nullcontext(db), 1, request, datetime.now()) == "kept"
+    assert ack == [events[-1]["event_id"]]
+    assert db.get(TorrentEvent, (1, ack[0])).result == "stale"
+    assert "invalid event_id" in str(log.warning.call_args_list)

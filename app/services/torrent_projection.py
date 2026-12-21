@@ -5,7 +5,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from app.db.models import CascadeRoute, ProxyHost, TorrentIdentity, TorrentRestriction, User
-from app.services.torrent_scope import location_targets, resolve_scope
+from app.services.torrent_scope import location_targets, resolve_scope, rollout_revision, waiting_for_exits
 
 
 def digest(value):
@@ -81,15 +81,23 @@ def snapshot(db):
     ):
         if account.route_key in routes:
             users.setdefault(account.route_key, []).append((f"{account.user_id}.{name}", account))
-    signatures = {key: digest([(name, account.email) for name, account in group]) for key, group in users.items()}
+    entry_signatures = {key: digest([(name, c.uuid) for name, c in group]) for key, group in users.items()}
+    exit_signatures = {key: digest([(c.email, c.uuid) for _, c in group]) for key, group in users.items()}
     dependencies = {}
-    local = {n: {} for pairs in targets.values() for n, _ in pairs}
+    entries = {n: {} for pairs in targets.values() for n, _ in pairs}
+    clients = {}
     for key, (_, (entry, _), ends) in routes.items():
-        local[entry][key] = signatures.get(key)
+        entries[entry][key] = entry_signatures.get(key)
         for node, _ in ends:
-            local.setdefault(node, {})[key] = signatures.get(key)
-            dependencies.setdefault(entry, set()).add(node)
-    desired = {n: generation_for(n, targets, routes) + "." + digest(entries) for n, entries in local.items()}
+            clients.setdefault(node, {})[key] = exit_signatures.get(key)
+            if entry != node:
+                dependencies.setdefault(entry, set()).add(node)
+    # Keep topology, exit clients, and entry routing independently comparable.
+    # A missing exit digest means this node has no exit clients to stage.
+    desired = {
+        n: f"{generation_for(n, targets, routes)}.{digest(clients[n]) if n in clients else ''}.{digest(entries.get(n, {}))}"
+        for n in sorted(entries.keys() | clients.keys())
+    }
     return targets, routes, users, dependencies, desired
 
 
@@ -97,18 +105,33 @@ def project(db, node_id, kwargs, confirmed=None):
     targets, routes, users, dependencies, desired = snapshot(db)
     confirmed = confirmed or {}
     generation = generation_for(node_id, targets, routes)
-    ready = all(confirmed.get(peer) == desired[peer] for peer in dependencies.get(node_id, ()))
+    revision = rollout_revision(node_id, desired, confirmed, dependencies)
+    ready = revision == desired.get(node_id)
     kwargs["torrent_generation"] = generation
-    kwargs["torrent_revision"] = desired.get(node_id) if ready else None
+    kwargs["torrent_revision"] = revision
     for key, (_, (entry, tag), ends) in routes.items():
         group = users.get(key, [])
         for exit_id, exit_tag in ends:
             if node_id == exit_id:
                 clients = kwargs.setdefault("cascade_clients", [])
                 clients.extend(dict(inbound_tag=exit_tag, uuid=c.uuid, email=c.email) for _, c in group)
-        if entry == node_id and ready:
-            kwargs.setdefault("personal", {})[tag] = {name: c.uuid for name, c in group}
+        if entry == node_id:
+            # Start with a deny rule while waiting for the remote accounts.
+            # Hot exit-only updates keep the running rules intact.
+            kwargs.setdefault("personal", {})[tag] = {name: c.uuid for name, c in group} if ready else {}
     return generation
+
+
+def _denied_pairs(row, targets):
+    # A new overlap must not silently restore a previously blocked credential.
+    retained = set(map(tuple, row.targets))
+    for pair in targets.get(row.host_id, []):
+        if pair not in retained:
+            try:
+                resolve_scope(targets, *pair)
+            except ValueError:
+                continue
+        yield pair
 
 
 def exclusions(db, node_id):
@@ -123,11 +146,7 @@ def exclusions(db, node_id):
         return result
     targets, _ = topology(db)
     for row in rows:
-        for node, tag in targets.get(row.host_id, []):
-            try:
-                resolve_scope(targets, node, tag)
-            except ValueError:
-                continue
+        for node, tag in _denied_pairs(row, targets):
             if node == node_id:
                 result.setdefault(tag, []).append(row.user_id)
     return result
@@ -151,7 +170,7 @@ def blocked_pairs(db, user_id):
     from datetime import UTC, datetime
 
     rows = (
-        db.query(TorrentRestriction.host_id)
+        db.query(TorrentRestriction)
         .filter(
             TorrentRestriction.user_id == user_id,
             TorrentRestriction.blocked_until > datetime.now(UTC).replace(tzinfo=None),
@@ -161,12 +180,7 @@ def blocked_pairs(db, user_id):
     if not rows:
         return set()
     targets, _ = topology(db)
-    return {
-        pair
-        for (host,) in rows
-        for pair in targets.get(host, [])
-        if sum(pair in group for group in targets.values()) == 1
-    }
+    return {pair for row in rows for pair in _denied_pairs(row, targets)}
 
 
 def rollout_status(db):
@@ -177,7 +191,7 @@ def rollout_status(db):
     return [
         {
             "node": nid,
-            "waiting_for": sorted(peer for peer in dependencies.get(nid, ()) if actual.get(peer) != desired[peer]),
+            "waiting_for": sorted(waiting_for_exits(nid, desired, actual, dependencies)),
             "confirmed": bool(actual.get(nid)),
         }
         for nid, revision in desired.items()

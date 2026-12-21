@@ -1,15 +1,30 @@
 from collections import Counter
+from uuid import UUID
 
 from app import logger
+from app.services.panel_settings import lock_torrent_policy
 from app.services.torrent_events import ingest_batch
 
 
-def receive(sessions, source, request, now, minutes, enabled_since=0):
+def receive(sessions, source, request, now):
     response = request("/torrent-events")
-    events = response["events"]
+    events = []
+    for event in response["events"]:
+        if not isinstance(event, dict) or not isinstance(event.get("event_id"), str):
+            continue
+        try:
+            UUID(event["event_id"])
+        except ValueError:
+            continue
+        events.append(event)
+    invalid = len(response["events"]) - len(events)
+    if invalid:
+        # The REST ACK schema accepts UUIDs only. Leave malformed rows for investigation.
+        logger.warning("Torrent invalid event_id node=%s count=%s", source, invalid)
     if not events:
         return response.get("revision")
     with sessions() as db:
+        minutes, enabled_since = lock_torrent_policy(db)
         results = ingest_batch(db, source, events, now, minutes, enabled_since)
         db.commit()
 

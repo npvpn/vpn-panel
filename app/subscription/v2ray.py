@@ -560,21 +560,38 @@ class V2rayJsonConfig(str):
                 continue
             outbounds.extend(self.build_endpoint_outbounds(endpoint, tag, helper_tag=f"__npvpn_dialer_{index}"))
         config = self._assemble_config(remark, outbounds, client_config_id)
+        # A manual template still owns routing if its last balancer is removed below.
+        balancing = self._composed_balancing(config, balancing)
+        tags = [outbound["tag"] for outbound in config["outbounds"] if outbound.get("tag")]
         if blocked:
             # Do not let a prefix selector include the placeholder.
             deny = "__npvpn_torrent_denied"
-            routing = config.get("routing", {})
+            routing = config.get("routing") or {}
+            denied_balancers = set()
+            remaining_balancers = []
+            if balancing is None:
+                for balancer in routing.get("balancers", []):
+                    selectors = tuple(balancer.get("selector", []))
+                    if any(tag.startswith(selectors) for tag in blocked) and not any(
+                        tag.startswith(selectors) for tag in tags
+                    ):
+                        denied_balancers.add(balancer["tag"])
+                        continue
+                    if balancer.get("fallbackTag") in blocked:
+                        balancer["fallbackTag"] = deny
+                    remaining_balancers.append(balancer)
+                if denied_balancers:
+                    routing["balancers"] = remaining_balancers
             for rule in routing.get("rules", []):
-                if rule.get("outboundTag") in blocked:
+                if rule.get("balancerTag") in denied_balancers:
+                    rule.pop("balancerTag")
                     rule["outboundTag"] = deny
-            for balancer in routing.get("balancers", []):
-                if balancer.get("fallbackTag") in blocked:
-                    balancer["fallbackTag"] = deny
+                elif rule.get("outboundTag") in blocked:
+                    rule["outboundTag"] = deny
             config["outbounds"].append({"tag": deny, "protocol": "blackhole"})
-        tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
+            tags.append(deny)
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")
-        balancing = self._composed_balancing(config, balancing)
         if balancing is not None:
             others = set(tags) - set(participants)
             if any(other.startswith(tag) for tag in participants for other in others):

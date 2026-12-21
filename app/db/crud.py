@@ -43,6 +43,7 @@ from app.db.models import (
     ProxyInbound,
     ProxyTypes,
     System,
+    TorrentRestriction,
     User,
     UserDevice,
     UserNodePin,
@@ -514,9 +515,22 @@ def update_hosts(
         if host.id is None:
             db.add(target)
 
-    for host_id, host in existing.items():
-        if host_id not in incoming_id_set:
-            db.delete(host)
+    removed = sorted(set(existing) - incoming_id_set)
+    if removed:
+        # Serialize deletion with the FK insert. Do not cascade away outstanding Xray work.
+        db.query(ProxyHost.id).filter(ProxyHost.id.in_(removed)).order_by(ProxyHost.id).with_for_update().all()
+        pending = (
+            db.query(TorrentRestriction.host_id)
+            .filter(TorrentRestriction.host_id.in_(removed), TorrentRestriction.state != "released")
+            .with_for_update()
+            .first()
+        )
+        if pending:
+            raise ValueError(
+                f"Нельзя удалить локацию №{pending[0]}. Снимите торрент-ограничения и дождитесь восстановления доступа на нодах."
+            )
+        for host_id in removed:
+            db.delete(existing[host_id])
 
     if commit:
         db.commit()

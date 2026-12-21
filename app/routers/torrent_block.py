@@ -1,7 +1,8 @@
 import secrets
 from datetime import UTC, datetime
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm.query import RowReturningQuery
 
 from app import logger
@@ -10,7 +11,7 @@ from app.db.models import ProxyHost, TorrentRestriction, User
 from app.models.admin import Admin
 from app.models.torrent_block import TorrentBlockAccepted, TorrentBlockWebhook
 from app.services.torrent_block import TorrentBlockRejected, apply_torrent_event
-from app.services.torrent_events import release
+from app.services.torrent_restrictions import TorrentRestrictionConflict, release_restriction
 from app.utils.client_ip import get_client_ip
 from config import TORRENT_WEBHOOK_TOKEN
 
@@ -64,11 +65,20 @@ def torrent_block(
 
 
 @router.get("/torrent-restrictions")
-def restrictions(db: Session = Depends(get_db), admin=Depends(Admin.check_sudo_admin)):
+def restrictions(
+    db: Session = Depends(get_db),
+    admin=Depends(Admin.check_sudo_admin),
+    *,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+):
     rows: RowReturningQuery[TorrentRestriction, str, str] = (
         db.query(TorrentRestriction, User.username, ProxyHost.remark)
         .join(User, TorrentRestriction.user_id == User.id)
         .join(ProxyHost, TorrentRestriction.host_id == ProxyHost.id)
+        .order_by(TorrentRestriction.blocked_until.desc(), TorrentRestriction.user_id, TorrentRestriction.host_id)
+        .offset(offset)
+        .limit(limit)
     )
     return [
         {
@@ -81,7 +91,7 @@ def restrictions(db: Session = Depends(get_db), admin=Depends(Admin.check_sudo_a
             "state": r.state,
             "revision": r.revision,
         }
-        for r, name, location in rows.order_by(TorrentRestriction.blocked_until.desc()).limit(100)
+        for r, name, location in rows
     ]
 
 
@@ -89,17 +99,10 @@ def restrictions(db: Session = Depends(get_db), admin=Depends(Admin.check_sudo_a
 def lift_restriction(
     user_id: int, host_id: int, revision: int, db: Session = Depends(get_db), admin=Depends(Admin.check_sudo_admin)
 ):
-    from app.services.user_delivery_lock import delivery_lock
-
-    with delivery_lock(user_id):
-        row = db.get(TorrentRestriction, (user_id, host_id), with_for_update=True)
-        if not row or row.revision != revision:
-            raise HTTPException(409, "Restriction changed")
-        now = datetime.now(UTC)
-        if row.disconnect_until and row.disconnect_until > now.timestamp():
-            raise HTTPException(409, "TCP disconnect in progress, retry in five seconds")
-        release(row, now.replace(tzinfo=None))
-        db.commit()
+    try:
+        release_restriction(db, user_id=user_id, host_id=host_id, revision=revision)
+    except TorrentRestrictionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     logger.info("Torrent restriction released admin=%s user=%s host=%s", admin.username, user_id, host_id)
     return {"ok": True}
 

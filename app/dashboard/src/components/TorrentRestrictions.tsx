@@ -1,5 +1,6 @@
 import { Box, Button, FormControl, FormHelperText, FormLabel, Input, Stack, Switch, Text } from "@chakra-ui/react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { fetch } from "service/http";
 import { PanelSettings } from "types/PanelSettings";
 
@@ -8,20 +9,23 @@ type Restriction = {
   location: string; reason: string; until: string; state: string;
 };
 
+const PAGE_SIZE = 20;
+
 export function TorrentRestrictions({ settings, update }: {
   settings: PanelSettings;
   update: (patch: Partial<PanelSettings>) => void;
 }) {
+  const { t } = useTranslation();
   const [conflicts, setConflicts] = useState<{node: number; inbound: string; locations: string[]}[]>([]);
   const [pending, setPending] = useState<{node: number; waiting_for: number[]; confirmed: boolean}[]>([]);
   const [checkFailed, setCheckFailed] = useState(false);
   useEffect(() => {
     fetch("/torrent-conflicts").then(setConflicts).catch(() => setCheckFailed(true));
   }, []);
-  const [rows, setRows] = useState<Restriction[]>();
+  const [journal, setJournal] = useState<{ page: number; rows: Restriction[]; hasNext: boolean }>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const load = async (item?: Restriction) => {
+  const load = useCallback(async (page: number, item?: Restriction) => {
     setBusy(true);
     setError("");
     let accepted = false;
@@ -32,7 +36,10 @@ export function TorrentRestrictions({ settings, update }: {
       );
       accepted = !!item;
       if (settings.torrent_enabled) setPending(await fetch("/torrent-rollout"));
-      setRows(await fetch("/torrent-restrictions"));
+      const rows = await fetch<Restriction[]>("/torrent-restrictions", {
+        query: { offset: page * PAGE_SIZE, limit: PAGE_SIZE + 1 },
+      });
+      setJournal({ page, rows: rows.slice(0, PAGE_SIZE), hasNext: rows.length > PAGE_SIZE });
     } catch {
       setError(accepted ? "Запрос на снятие принят. Не удалось обновить журнал."
         : item ? "Снятие не подтверждено. Через пять секунд обновите журнал и проверьте состояние."
@@ -40,13 +47,13 @@ export function TorrentRestrictions({ settings, update }: {
     } finally {
       setBusy(false);
     }
-  };
+  }, [settings.torrent_enabled]);
   useEffect(() => {
-    if (busy || error || !rows?.some(row => row.state !== "released" &&
+    if (busy || error || !journal?.rows.some(row => row.state !== "released" &&
       (Date.parse(row.until) <= Date.now() || !["applied", "partial"].includes(row.state)))) return;
-    const timer = window.setTimeout(() => load(), 10000);
+    const timer = window.setTimeout(() => load(journal.page), 10000);
     return () => window.clearTimeout(timer);
-  }, [rows, busy, error, settings.torrent_enabled]);
+  }, [journal, busy, error, load]);
   return <Stack spacing={3}>
     {checkFailed && <Text role="alert">Не удалось проверить маршруты локаций.</Text>}
     {conflicts.map(c => <Text role="alert" key={c.node + "/" + c.inbound}>
@@ -54,7 +61,7 @@ export function TorrentRestrictions({ settings, update }: {
       Для персональных ограничений разделите входы этих локаций.
     </Text>)}
     <FormControl display="flex" alignItems="center">
-      <FormLabel mb={0}>Ограничивать локацию за торренты и ботнет-трафик</FormLabel>
+      <FormLabel mb={0}>{t("panelSettings.torrentEnabled")}</FormLabel>
       <Switch isChecked={settings.torrent_enabled}
         onChange={e => update({torrent_enabled: e.target.checked})}/>
     </FormControl>
@@ -66,15 +73,26 @@ export function TorrentRestrictions({ settings, update }: {
       {item.waiting_for.length > 0 && " · ожидает выходы №" + item.waiting_for.join(", ")}
     </Text>)}
     <FormControl>
-      <FormLabel>Срок ограничения в минутах</FormLabel>
+      <FormLabel>{t("panelSettings.torrentMinutes")}</FormLabel>
       <Input type="number" min={1} max={525600} value={settings.torrent_minutes}
         onChange={e => update({torrent_minutes: Number(e.target.value)})}/>
       <FormHelperText>После выключения действующие ограничения сохранятся до конца срока. Их можно снять вручную.</FormHelperText>
     </FormControl>
-    <Button isLoading={busy} onClick={() => load()}>Обновить журнал и состояние нод</Button>
+    <Button isLoading={busy} onClick={() => load(journal?.page ?? 0)}>Обновить журнал и состояние нод</Button>
     {error && <Text role="alert">{error}</Text>}
-    {rows?.length === 0 && <Text>Ограничений пока нет</Text>}
-    {rows?.map(row => <Box key={row.user_id + "/" + row.host_id}>
+    {journal && (journal.page > 0 || journal.hasNext) && (
+      <Stack direction="row" align="center">
+        <Button size="sm" isDisabled={busy || journal.page === 0} onClick={() => load(journal.page - 1)}>
+          {t("previous")}
+        </Button>
+        <Text aria-live="polite">{t("panelSettings.torrentJournalPage", { page: journal.page + 1 })}</Text>
+        <Button size="sm" isDisabled={busy || !journal.hasNext} onClick={() => load(journal.page + 1)}>
+          {t("next")}
+        </Button>
+      </Stack>
+    )}
+    {journal?.rows.length === 0 && <Text>{journal.page === 0 ? "Ограничений пока нет" : "На этой странице нет записей"}</Text>}
+    {journal?.rows.map(row => <Box key={row.user_id + "/" + row.host_id}>
       <Text>{row.user} · {row.location} · {row.reason} · до {new Date(row.until).toLocaleString()}</Text>
       <Text>{row.state === "released" ? "Снято"
         : Date.parse(row.until) <= Date.now() ? "Снятие ограничения ожидает подтверждения ноды."
@@ -84,7 +102,7 @@ export function TorrentRestrictions({ settings, update }: {
           : row.state === "retry" ? "Ошибка проверки TCP. Панель повторит попытку."
           : "Проверяем оставшиеся TCP-соединения.")}</Text>
       {Date.parse(row.until) > Date.now() && <Button size="sm" isDisabled={busy}
-        onClick={() => load(row)}>Снять ограничение</Button>}
+        onClick={() => load(journal.page, row)}>Снять ограничение</Button>}
     </Box>)}
   </Stack>;
 }
