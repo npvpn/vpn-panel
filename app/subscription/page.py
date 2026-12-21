@@ -59,6 +59,7 @@ def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked:
         "sub_path": XRAY_SUBSCRIPTION_PATH,
         "web_url": (bot_settings.get("web_url") or "").strip(),
         "bot_url": bot_settings["bot_url"],
+        "service_name": ((dbuser.bot.title or "").strip() if dbuser.bot else "") or "VPN",
         "show_ads": bool(bot_settings.get("show_ads", True)),
         "pay_url": resolve_pay_url(bot_settings),
         "client_apps": build_client_apps_view(crud.get_global_setting(db, CLIENT_APPS_KEY)),

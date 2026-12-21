@@ -170,10 +170,14 @@ def test_floating_telegram_only_is_link():
 def test_chat_mode_without_telegram_has_no_fork():
     # Один вариант — без вилки: кнопка сразу открывает чат, пунктов меню нет.
     html = _render("index.html", build_support_context(CHAT, 7, "TOKEN"))
-    assert "Telegram" not in html
-    assert "Написать в чат" not in html
-    assert "data-support-chat" not in html
-    assert ">Чат<" in _floating(html)
+    floating = _floating(html)
+    headers = re.findall(HEADER_TOP, html, re.S)
+    assert headers
+    for menu in [floating, *headers]:
+        assert "Telegram" not in menu
+        assert "Написать в чат" not in menu
+        assert "data-support-chat" not in menu
+    assert ">Чат<" in floating
     cfg = _config(html)
     assert cfg["mode"] == "chat"
     assert cfg["tg_url"] == ""

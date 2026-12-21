@@ -178,7 +178,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
         user_agent=None,
     )
     dbuser = SimpleNamespace(
-        bot=SimpleNamespace(source_bot_id=7),
+        bot=SimpleNamespace(source_bot_id=7, title="  Test VPN  "),
         username="test",
         status="active",
         used_traffic=42,
@@ -198,6 +198,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
 
     ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
 
+    assert ctx["service_name"] == "Test VPN"
     assert ctx["support"]["mode"] == mode
     assert ctx["support"]["token"] == "TOKEN"
     assert (ctx["support"]["chat"] is not None) == has_chat

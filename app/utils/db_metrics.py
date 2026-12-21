@@ -6,7 +6,7 @@ itself was idle (real bottleneck was the starlette threadpool, but the pool
 metric is what visually screams first).
 """
 
-from prometheus_client import REGISTRY, Counter
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 from prometheus_client.core import GaugeMetricFamily
 
 from app import logger
@@ -18,6 +18,16 @@ db_checkout_slow_total = Counter(
 db_checkout_timeout_total = Counter(
     "db_checkout_timeout_total",
     "Number of DB session checkouts that exceeded SQLALCHEMY_POOL_TIMEOUT",
+)
+
+db_admission_active = Gauge("db_admission_active", "Requests admitted to DB-dependent processing")
+db_admission_waiting = Gauge("db_admission_waiting", "Requests waiting before DB-dependent processing")
+db_admission_limit = Gauge("db_admission_limit", "Concurrent DB-dependent request limit")
+db_admission_timeout_total = Counter("db_admission_timeout_total", "Requests rejected after waiting for DB admission")
+db_admission_wait_seconds = Histogram(
+    "db_admission_wait_seconds",
+    "Time waiting for DB request admission, outside synchronous workers",
+    buckets=(0.001, 0.01, 0.1, 0.5, 1, 5, 10, 30, 60),
 )
 
 
