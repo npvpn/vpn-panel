@@ -519,15 +519,25 @@ def update_hosts(
         # Serialize deletion with the FK insert. Do not cascade away outstanding Xray work.
         db.query(ProxyHost.id).filter(ProxyHost.id.in_(removed)).order_by(ProxyHost.id).with_for_update().all()
         pending = (
-            db.query(TorrentRestriction.host_id)
+            db.query(TorrentRestriction.host_id, TorrentRestriction.reason, TorrentRestriction.blocked_until)
             .filter(TorrentRestriction.host_id.in_(removed), TorrentRestriction.state != "released")
+            .order_by(TorrentRestriction.host_id)
             .with_for_update()
-            .first()
+            .all()
         )
         if pending:
-            raise ValueError(
-                f"Нельзя удалить локацию №{pending[0]}. Снимите торрент-ограничения и дождитесь восстановления доступа на нодах."
-            )
+            host_id = pending[0].host_id
+            message = f"Нельзя удалить локацию «{existing[host_id].remark}» (№{host_id})."
+            now = datetime.now(UTC).replace(tzinfo=None)
+            reasons = {row.reason for row in pending if row.host_id == host_id and row.blocked_until > now}
+            if reasons:
+                labels = {"TORRENT": "торренты", "BOTNET": "ботнет-трафик"}
+                cause = " и ".join(labels.get(reason, reason) for reason in sorted(reasons))
+                raise ValueError(
+                    f"{message} У пользователей действуют ограничения за {cause}. "
+                    "Снимите ограничения в журнале настроек панели и дождитесь восстановления доступа."
+                )
+            raise ValueError(f"{message} Ограничения уже сняты. Дождитесь восстановления доступа на нодах.")
         for host_id in removed:
             db.delete(existing[host_id])
 
