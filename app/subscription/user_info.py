@@ -12,6 +12,7 @@ def devices_json(devices) -> str:
         [
             {
                 "id": device.id,
+                "status": device.status,
                 "device_model": device.device_model or "Неизвестная модель",
                 "device_os": device.device_os or "Неизвестно",
                 "ver_os": device.ver_os or "",
@@ -72,7 +73,7 @@ def resolve_device_limit_subscription_state(
     unsupported_client = False
     hard_mode = bool(bot_settings.get("sub_device_limit_hard_mode"))
     if not is_revoked and not is_expired:
-        device_limited, unsupported_client = crud.register_subscription_device(
+        registration = crud.register_subscription_device(
             db,
             dbuser,
             x_hwid,
@@ -83,7 +84,9 @@ def resolve_device_limit_subscription_state(
             hard_mode=hard_mode,
             client_ip=client_ip,
         )
-        device_limited_hard_for_gen = device_limited and hard_mode
+        device_limited = registration.over_limit
+        unsupported_client = registration.unsupported
+        device_limited_hard_for_gen = registration.full_stub
     unsupported_blocks = unsupported_client
     if is_revoked or is_expired or unsupported_blocks or device_limited_hard_for_gen:
         user = get_empty_subscription_user(user)

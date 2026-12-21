@@ -93,9 +93,9 @@ def test_last_place_is_serialized_after_existing_snapshot(mysql_engine, manual):
                         outcomes.append(True)
                 else:
                     outcomes.append(
-                        crud.register_subscription_device(db, user, str(index), None, None, None, None, hard_mode=True)[
-                            0
-                        ]
+                        crud.register_subscription_device(
+                            db, user, str(index), None, None, None, None, hard_mode=True
+                        ).over_limit
                     )
         except Exception as exc:
             failures.append(exc)
@@ -154,7 +154,30 @@ def test_unsupported_client_releases_owner_lock(mysql_engine):
     with Session(mysql_engine, autoflush=False) as first, Session(mysql_engine) as second:
         assert crud.register_subscription_device(
             first, first.get(User, 1), None, None, None, None, "other/1", hard_mode=True
-        ) == (False, True)
+        ).unsupported
         second.execute(text("SET innodb_lock_wait_timeout = 1"))
         second.execute(text("UPDATE users SET device_limit = 2 WHERE id = 1"))
         second.commit()
+
+
+def test_unlinked_and_limited_compete_for_one_vacancy(mysql_engine):
+    with Session(mysql_engine) as db:
+        db.add_all([UserDevice(user_id=1, hwid=name, status=name) for name in ("limited", "unlinked")])
+        db.commit()
+    loaded = threading.Barrier(2)
+
+    def refresh(name):
+        with Session(mysql_engine, autoflush=False) as db:
+            user = db.get(User, 1)
+            loaded.wait(timeout=10)
+            return crud.register_subscription_device(db, user, name, None, None, None, None, hard_mode=True)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(refresh, ("limited", "unlinked")))
+    with Session(mysql_engine) as db:
+        statuses = dict(db.execute(select(UserDevice.hwid, UserDevice.status)).all())
+    assert sorted(result.over_limit for result in results) == [False, True]
+    for name, result in zip(("limited", "unlinked"), results, strict=True):
+        assert statuses[name] == (name if result.over_limit else "active")

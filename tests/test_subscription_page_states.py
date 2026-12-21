@@ -354,8 +354,8 @@ def test_card_without_cabinet_link_has_no_cabinet_button():
             "limited.html",
             ["Чтобы подключить больше устройств&nbsp;— войдите", "увеличьте лимит в&nbsp;личном кабинете"],
             [
-                "удалите одно из&nbsp;подключённых",
-                "Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое",
+                "удалите одно из&nbsp;активных",
+                "Удалите одно из&nbsp;активных устройств, чтобы подключить новое",
             ],
         ),
     ],
@@ -375,10 +375,10 @@ def test_limited_shows_limit_and_hides_add_device():
     html = _render("limited.html")
     assert "&nbsp;— лимит устройств достигнут" in html
     assert "Добавить устройства" not in html
+    assert "Сверх лимита. Серверы не выдаются" in html
+    assert "не занимает место" in html
     assert "Чтобы подключить больше устройств" in html
     assert html.count('class="state-card"') == 1
-    # перезагрузка после удаления — только когда устройств стало меньше лимита (как «cleared» опроса)
-    assert "this.devices.length < this.deviceLimit" in html
 
 
 @pytest.mark.parametrize(
@@ -472,3 +472,46 @@ def test_linux_command_only_for_deb():
     html = _render("index.html")
     assert "selectedOs === 'Linux' && linuxDebUrl" in html
     assert 'x-text="linuxInstallCommand"' in html
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_revoke_only_hides_device_after_panel_confirmation():
+    """Промежуточный сервер может вернуть HTML с HTTP 200 вместо успешного 204."""
+    html = _render("limited.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    script = (
+        """
+        const assert = require('node:assert/strict');
+        const initialDevices = [{id: 42, status: 'active'}, {id: 43, status: 'limited'}];
+        let reloads = 0;
+        const window = {location: {reload: () => {reloads++}}};
+        let state, errors = 0, status = 200;
+        const Alpine = {data: (_, factory) => {state = factory();}};
+        const document = {addEventListener: (_, callback) => callback()};
+        const fetch = async () => ({status, ok: true, headers: new Map()});
+        const alert = () => {errors++};
+    """
+        + controller
+        + """
+        (async () => {
+            state.deviceLimit = 1;
+            await state.revokeDevice(42);
+            assert.equal(state.devices.length, 2);
+            assert.equal(reloads, 0);
+            assert.equal(errors, 1);
+            status = 204;
+            await state.revokeDevice(43);
+            assert.deepEqual(state.devices.map(device => device.id), [42]);
+            assert.equal(reloads, 0);
+            state.devices = initialDevices;
+            await state.revokeDevice(42);
+            assert.deepEqual(state.devices.map(device => device.id), [43]);
+            assert.equal(reloads, 1);
+            assert.equal(errors, 1);
+        })().catch(error => {console.error(error); process.exitCode = 1;});
+    """
+    )
+    result = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr

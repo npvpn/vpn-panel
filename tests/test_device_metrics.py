@@ -66,8 +66,10 @@ def test_counts_keep_over_limit_users_when_devices_become_limited(limited_count)
             ]
             + [
                 UserDevice(user_id=user.id, hwid="revoked", status="revoked"),
+                UserDevice(user_id=user.id, hwid="unlinked", status="unlinked"),
                 UserDevice(user_id=at_limit.id, hwid="at_limit", status="active"),
-                UserDevice(user_id=at_limit.id, hwid="old", status="revoked"),
+                UserDevice(user_id=at_limit.id, hwid="revoked", status="revoked"),
+                UserDevice(user_id=at_limit.id, hwid="unlinked", status="unlinked"),
                 UserDevice(user_id=unassigned.id, hwid="unlimited", status="active"),
             ]
         )
@@ -78,7 +80,7 @@ def test_counts_keep_over_limit_users_when_devices_become_limited(limited_count)
         }
 
 
-def test_counts_exclude_revoked_and_emit_zero_for_user_without_devices():
+def test_counts_exclude_hidden_statuses_and_emit_zero_for_user_without_devices():
     """Бот без живых привязок получает нули, а не теряет свой ряд."""
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -86,10 +88,15 @@ def test_counts_exclude_revoked_and_emit_zero_for_user_without_devices():
         bot = Bot(username="empty")
         db.add(bot)
         db.flush()
-        user = User(username="revoked_only", bot_id=bot.id, device_limit=1)
+        user = User(username="history_only", bot_id=bot.id, device_limit=1)
         db.add(user)
         db.flush()
-        db.add(UserDevice(user_id=user.id, hwid="old", status="revoked"))
+        db.add_all(
+            [
+                UserDevice(user_id=user.id, hwid="revoked", status="revoked"),
+                UserDevice(user_id=user.id, hwid="unlinked", status="unlinked"),
+            ]
+        )
         db.flush()
         assert collect_counts(db) == {str(bot.id): (0, 0, 0)}
 

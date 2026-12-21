@@ -630,7 +630,7 @@ def get_owned_device(db: Session, dbuser: User, device_id: int) -> UserDevice:
 
 
 def delete_device(db: Session, dbdevice: UserDevice) -> None:
-    crud.revoke_user_device(db, dbdevice)
+    crud.unlink_user_device(db, dbdevice)
 
 
 def device_response(dbdevice: UserDevice) -> BotAccessDeviceResponse:

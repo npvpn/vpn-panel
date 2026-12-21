@@ -1,11 +1,11 @@
-"""Отзыв и реактивация HWID через API панели и страницу подписки."""
+"""Отвязка и реактивация HWID через API панели и страницу подписки."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -102,7 +102,7 @@ def _device_response(device):
     return UserDeviceResponse.model_validate(device).model_dump(mode="json")
 
 
-def _revoke_path(channel, device_id):
+def _unlink_path(channel, device_id):
     from app.utils.jwt import create_subscription_token
 
     if channel == "api":
@@ -113,13 +113,13 @@ def _revoke_path(channel, device_id):
 
 @pytest.mark.parametrize("channel", ["api", "GET", "POST"])
 @pytest.mark.parametrize("device_status", ["active", "limited"])
-def test_revoke_preserves_metadata_and_repeat_timestamp(client, db, channel, device_status):
-    """Все каналы сохраняют HWID и метаданные, а повтор сохраняет время отзыва."""
+def test_unlink_preserves_metadata_and_repeat_timestamp(client, db, channel, device_status):
+    """Все каналы сохраняют HWID и метаданные, а повтор сохраняет время отвязки."""
     device = _device(db)
     device.status = device_status
     db.commit()
     original = _device_response(device)
-    method, path, status_code = _revoke_path(channel, device.id)
+    method, path, status_code = _unlink_path(channel, device.id)
 
     response = client.request(method, path)
 
@@ -127,28 +127,34 @@ def test_revoke_preserves_metadata_and_repeat_timestamp(client, db, channel, dev
     if channel == "api":
         assert response.json() == {"detail": "Device successfully deleted"}
     with Session(db.get_bind()) as fresh:
-        revoked = _device_response(_device(fresh))
-    assert revoked == {**original, "status": "revoked", "last_seen": revoked["last_seen"]}
-    assert revoked["last_seen"] != original["last_seen"]
+        unlinked = _device_response(_device(fresh))
+    assert unlinked == {**original, "status": "unlinked", "last_seen": unlinked["last_seen"]}
+    assert unlinked["last_seen"] != original["last_seen"]
     assert client.request(method, path).status_code == status_code
     with Session(db.get_bind()) as fresh:
-        assert _device_response(_device(fresh)) == revoked
+        assert _device_response(_device(fresh)) == unlinked
 
 
 @pytest.mark.parametrize("channel", ["api", "POST"])
-def test_revoke_rejects_another_users_device(client, db, channel):
-    """По ID нельзя отозвать устройство другого пользователя."""
+def test_unlink_rejects_another_users_device(client, db, channel):
+    """По ID нельзя отвязать устройство другого пользователя."""
     device = _device(db, "laptop")
-    method, path, _ = _revoke_path(channel, device.id)
+    method, path, _ = _unlink_path(channel, device.id)
 
     assert client.request(method, path).status_code == 404
     assert device.status == "active"
 
 
-def test_add_reactivates_revoked_hwid_under_limit(client, db):
+@pytest.mark.parametrize("device_status", ["revoked", "unlinked"])
+def test_add_reactivates_hwid_under_limit(client, db, device_status):
     """Ручной POST возвращает ту же запись, меняя только переданные метаданные."""
     device = _device(db)
-    device.status = "revoked"
+    from app.db import crud
+    from app.db.models import UserDevice
+
+    device.status = device_status
+    device.user.device_limit = 2
+    db.add(UserDevice(user_id=device.user_id, hwid="existing", status="active", first_seen=SEEN + timedelta(seconds=1)))
     db.commit()
     original = _device_response(device)
 
@@ -158,7 +164,11 @@ def test_add_reactivates_revoked_hwid_under_limit(client, db):
     restored = response.json()
     assert restored == {**original, "status": "active", "device_model": "Pixel 2", "last_seen": restored["last_seen"]}
     with Session(db.get_bind()) as fresh:
-        assert _device_response(_device(fresh)) == restored
+        phone = _device(fresh)
+        assert _device_response(phone) == restored
+        phone.user.device_limit = 1
+        assert not crud.is_device_within_limit(fresh, phone.user, phone)
+        assert crud.is_device_within_limit(fresh, phone.user, _device(fresh, "existing"))
 
 
 @pytest.mark.parametrize("device_status", ["active", "limited"])
@@ -175,24 +185,27 @@ def test_add_duplicate_at_hard_limit_remains_conflict(client, db, device_status)
     assert _device_response(device) == original
 
 
-def test_add_revoked_device_at_hard_limit_is_forbidden(client, db):
-    """Доступность повторной привязки через POST зависит от свободного места."""
+@pytest.mark.parametrize("device_status", ["revoked", "unlinked"])
+def test_add_hwid_when_other_device_is_limited(client, db, device_status):
+    """Ограниченное устройство оставляет место для повторной привязки."""
     from app.db.models import UserDevice
 
     device = _device(db)
-    device.status = "revoked"
+    device.status = device_status
     db.add(UserDevice(user_id=device.user_id, hwid="other", status="limited"))
     db.commit()
-    original = _device_response(device)
 
     response = client.post("/api/user/owner/devices", json={"hwid": "phone"})
 
-    assert response.status_code == 403
-    assert _device_response(device) == original
+    assert response.status_code == 200
+    assert response.json()["id"] == device.id
+    assert response.json()["status"] == "active"
+    with Session(db.get_bind()) as fresh:
+        assert _device(fresh, "other").status == "limited"
 
 
-def test_page_lists_limited_with_active_and_excludes_revoked(client, db, monkeypatch):
-    """Страница передаёт ограниченное устройство в список управления."""
+def test_page_lists_current_devices_and_api_lists_all_statuses(client, db, monkeypatch):
+    """Страница включает текущие привязки, API также возвращает историю."""
     from app.db.models import UserDevice
     from app.subscription import page
 
@@ -201,22 +214,89 @@ def test_page_lists_limited_with_active_and_excludes_revoked(client, db, monkeyp
     device = _device(db)
     limited = UserDevice(user_id=device.user_id, hwid="other", status="limited")
     revoked = UserDevice(user_id=device.user_id, hwid="past", status="revoked")
-    db.add_all([limited, revoked])
+    unlinked = UserDevice(user_id=device.user_id, hwid="unlinked", status="unlinked")
+    db.add_all([limited, revoked, unlinked])
     db.commit()
 
     context = page.build_subscription_page_context(db, device.user, "token")
 
     assert {item.id for item in context["devices"]} == {device.id, limited.id}
-    assert {item["id"] for item in json.loads(context["devices_json"])} == {device.id, limited.id}
+    assert {item["id"]: item["status"] for item in json.loads(context["devices_json"])} == {
+        device.id: "active",
+        limited.id: "limited",
+    }
+    response = client.get("/api/user/owner/devices")
+    assert response.status_code == 200
+    assert {item["id"]: item["status"] for item in response.json()["devices"]} == {
+        device.id: "active",
+        limited.id: "limited",
+        revoked.id: "revoked",
+        unlinked.id: "unlinked",
+    }
+
+
+def test_subscription_info_counts_only_active_slots(client, db):
+    """Запрос статуса страницы считает только занятые места."""
+    from app.db.models import Proxy, UserDevice
+    from app.models.proxy import ProxyTypes
+    from app.utils.jwt import create_subscription_token
+
+    device = _device(db)
+    db.add_all(
+        [
+            UserDevice(user_id=device.user_id, hwid="limited", status="limited"),
+            Proxy(
+                user_id=device.user_id,
+                type=ProxyTypes.VLESS,
+                settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+            ),
+        ]
+    )
+    db.commit()
+    token = create_subscription_token("owner")
+
+    response = client.get(f"/sub/{token}/info")
+
+    assert response.status_code == 200
+    assert response.json()["devices_used"] == 1
+
+
+@pytest.mark.parametrize("channel", ["api", "GET", "POST"])
+def test_unlink_keeps_previously_revoked_device(client, db, channel):
+    """Отвязка сохраняет статус и данные записи после сброса подписки."""
+    device = _device(db)
+    device.status = "revoked"
+    db.commit()
+    original = _device_response(device)
+    method, path, status_code = _unlink_path(channel, device.id)
+
+    assert client.request(method, path).status_code == status_code
+    with Session(db.get_bind()) as fresh:
+        assert _device_response(_device(fresh)) == original
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_unlink_using_revoked_token_leaves_device_untouched(client, db, method):
+    """Отозванная ссылка не меняет ни статус, ни метаданные устройства."""
+    device = _device(db)
+    _, path, _ = _unlink_path(method, device.id)
+    device.user.sub_revoked_at = datetime.utcnow() + timedelta(days=1)
+    db.commit()
+    original = _device_response(device)
+
+    assert client.request(method, path).status_code == 403
+    with Session(db.get_bind()) as fresh:
+        assert _device_response(_device(fresh)) == original
 
 
 @pytest.mark.parametrize("channel", ["api", "GET", "POST"])
 @pytest.mark.parametrize("device_status", ["active", "limited"])
-def test_revoke_commit_failure_does_not_persist(client, db, monkeypatch, channel, device_status):
+def test_unlink_commit_failure_does_not_persist(client, db, monkeypatch, channel, device_status):
+    """Ошибка commit передаётся вызывающему коду и сохраняет старый статус."""
     device = _device(db)
     device.status = device_status
     db.commit()
-    method, path, _ = _revoke_path(channel, device.id)
+    method, path, _ = _unlink_path(channel, device.id)
 
     def fail_commit(self):
         raise RuntimeError("commit failed")
@@ -229,38 +309,40 @@ def test_revoke_commit_failure_does_not_persist(client, db, monkeypatch, channel
 
 
 @pytest.mark.parametrize("hard", [True, False])
-@pytest.mark.parametrize("reactivate", [True, False])
-def test_add_at_full_limit_respects_hard_mode(client, db, routes, monkeypatch, hard, reactivate):
+@pytest.mark.parametrize("reactivate_status", ["revoked", "unlinked", None])
+def test_add_at_full_limit(client, db, routes, monkeypatch, hard, reactivate_status):
+    """Ручной POST при полном лимите блокирует unlinked в обоих режимах."""
     from app.db.models import UserDevice
 
     device = _device(db)
-    device.status = "revoked" if reactivate else "active"
-    if reactivate:
+    if reactivate_status is not None:
+        device.status = reactivate_status
         db.add(UserDevice(user_id=device.user_id, hwid="other", status="active"))
     db.commit()
     original = _device_response(device)
     monkeypatch.setattr(routes[0], "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": hard})
-    hwid = "phone" if reactivate else "new"
+    hwid = "phone" if reactivate_status is not None else "new"
     response = client.post("/api/user/owner/devices", json={"hwid": hwid})
-    assert response.status_code == (403 if hard else 200)
+    forbidden = hard or reactivate_status == "unlinked"
+    assert response.status_code == (403 if forbidden else 200)
     with Session(db.get_bind()) as fresh:
         result = fresh.query(UserDevice).filter_by(hwid=hwid).one_or_none()
-        if hard:
-            assert (_device_response(result) if result else None) == (original if reactivate else None)
+        if forbidden:
+            assert (_device_response(result) if result else None) == (original if reactivate_status else None)
         else:
             assert result.status == "active"
-            if reactivate:
+            if reactivate_status is not None:
                 assert result.id == original["id"]
                 assert _device_response(result)["first_seen"] == original["first_seen"]
                 assert result.device_model == original["device_model"]
 
 
 @pytest.mark.parametrize("channel", ["api", "GET", "POST"])
-def test_revoke_succeeds_when_device_refresh_fails(client, db, monkeypatch, channel):
-    """После успешного сохранения отзыв не зависит от повторного чтения устройства."""
+def test_unlink_succeeds_when_device_refresh_fails(client, db, monkeypatch, channel):
+    """После успешного сохранения отвязка не зависит от повторного чтения устройства."""
     from app.db.models import UserDevice
 
-    method, path, status_code = _revoke_path(channel, _device(db).id)
+    method, path, status_code = _unlink_path(channel, _device(db).id)
     original_refresh = Session.refresh
 
     def fail_device_refresh(self, instance, *args, **kwargs):
@@ -271,4 +353,64 @@ def test_revoke_succeeds_when_device_refresh_fails(client, db, monkeypatch, chan
     monkeypatch.setattr(Session, "refresh", fail_device_refresh)
     assert client.request(method, path).status_code == status_code
     with Session(db.get_bind()) as fresh:
-        assert _device(fresh).status == "revoked"
+        assert _device(fresh).status == "unlinked"
+
+
+@pytest.mark.parametrize("suffix", ["", "/v2ray", "/devices/{id}/revoke"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reset_after_link_validation_does_not_change_devices_or_new_token(
+    routes, client, db, monkeypatch, suffix, legacy
+):
+    """Сброс между валидацией и записью побеждает и при ленивом заполнении токена."""
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+    from app.utils.jwt import create_subscription_token
+
+    _, sub = routes
+    device = _device(db)
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    token = create_subscription_token("owner")
+    device.user.subscription_token = None if legacy else token
+    db.commit()
+    device_id = device.id
+    resolve = sub.resolve_subscription_context
+
+    def reset_after_validation(token, session):
+        context = resolve(token, session)
+        assert not context[1]
+        with Session(session.get_bind()) as other:
+            phone = _device(other)
+            phone.user.sub_revoked_at = datetime.utcnow()
+            phone.user.subscription_token = "new-generation"
+            phone.status = "revoked" if not suffix.endswith("revoke") else "active"
+            other.commit()
+        return context
+
+    monkeypatch.setattr(sub, "resolve_subscription_context", reset_after_validation)
+    monkeypatch.setattr(sub, "xray", MagicMock(nodes={}, hosts={}))
+    monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_: pytest.fail("stale background update"))
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda _: {})
+    monkeypatch.setattr(sub, "get_panel_settings", lambda _: {})
+    for name in ("build_bs_context", "build_torrent_context", "build_address_context", "resolve_announce_text"):
+        monkeypatch.setattr(sub, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(sub, "build_subscription_response_headers", lambda **_kw: {})
+
+    def render(db, ctx, plan):
+        assert ctx.is_revoked and not ctx.user.proxies and not ctx.user.inbounds
+        return sub.Response("revoked")
+
+    monkeypatch.setattr(sub, "render_subscription", render)
+    response = client.get(f"/sub/{token}{suffix.format(id=device_id)}", headers={"x-hwid": "phone"})
+    if suffix.endswith("revoke"):
+        assert response.status_code == 403
+    else:
+        assert (response.status_code, response.text) == (200, "revoked")
+    db.expire_all()
+    assert device.user.subscription_token == "new-generation"
+    assert device.status == ("active" if suffix.endswith("revoke") else "revoked")

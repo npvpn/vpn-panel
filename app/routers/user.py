@@ -319,7 +319,7 @@ def delete_user_device(
     dbdevice = crud.get_user_device(db, dbuser, device_id)
     if not dbdevice:
         raise HTTPException(status_code=404, detail="Device not found")
-    crud.revoke_user_device(db, dbdevice)
+    crud.unlink_user_device(db, dbdevice)
     return {"detail": "Device successfully deleted"}
 
 

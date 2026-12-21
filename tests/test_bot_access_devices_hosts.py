@@ -156,7 +156,7 @@ def test_list_devices_returns_identity_fields(client):
 
 
 @pytest.mark.parametrize("device_status", ["active", "limited"])
-def test_delete_device_revokes_and_is_idempotent(client, db, device_status):
+def test_delete_device_unlinks_and_is_idempotent(client, db, device_status):
     """Scoped DELETE сохраняет запись в списке и отметку времени при повторе."""
     device = db.query(UserDevice).filter_by(hwid="phone").one()
     device.status = device_status
@@ -167,17 +167,17 @@ def test_delete_device_revokes_and_is_idempotent(client, db, device_status):
 
     deleted = client.delete(f"{path}/{device.id}", headers=_auth())
     assert deleted.status_code == 200
-    revoked_devices = client.get(path, headers=_auth()).json()
-    assert len(revoked_devices) == 1
-    revoked = revoked_devices[0]
-    assert revoked == {**original, "status": "revoked", "last_seen": revoked["last_seen"]}
-    assert revoked["last_seen"] != original["last_seen"]
+    unlinked_devices = client.get(path, headers=_auth()).json()
+    assert len(unlinked_devices) == 1
+    unlinked = unlinked_devices[0]
+    assert unlinked == {**original, "status": "unlinked", "last_seen": unlinked["last_seen"]}
+    assert unlinked["last_seen"] != original["last_seen"]
     with sessionmaker(bind=db.get_bind())() as fresh:
-        assert fresh.query(UserDevice).filter_by(hwid="phone").one().status == "revoked"
+        assert fresh.query(UserDevice).filter_by(hwid="phone").one().status == "unlinked"
 
     again = client.delete(f"{path}/{device.id}", headers=_auth())
     assert again.status_code == 200
-    assert client.get(path, headers=_auth()).json() == [revoked]
+    assert client.get(path, headers=_auth()).json() == [unlinked]
 
 
 def test_foreign_device_is_404(client, db):

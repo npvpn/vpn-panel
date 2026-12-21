@@ -452,6 +452,7 @@ class UserDevice(Base):
     last_ip = Column(String(45), nullable=True)
     status = Column(String(16), nullable=False, default="active", server_default="active")
     first_seen = Column(DateTime, nullable=False, default=datetime.utcnow)
+    linked_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
     last_seen = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

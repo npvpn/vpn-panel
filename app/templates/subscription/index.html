@@ -257,11 +257,10 @@
             this.revokingId = deviceId;
             try {
               const response = await fetch(`/{{ sub_path }}/{{ token }}/devices/${deviceId}/revoke`);
-              if (!response.ok) throw new Error(`revoke failed: ${response.status}`);
+              if (response.status !== 204) throw new Error(`revoke failed: ${response.status}`);
               this.devices = this.devices.filter((device) => device.id !== deviceId);
-              // лимит: освободили место — сервер покажет обычную страницу. Строго меньше лимита, как
-              // «cleared» в status-poll.js: сервер считает лимит достигнутым при устройств ≥ лимита
-              if (this.pageState === 'limited' && this.deviceLimit > 0 && this.devices.length < this.deviceLimit) {
+              // Как в /info для status-poll.js, место занимают только активные устройства.
+              if (this.pageState === 'limited' && this.deviceLimit > 0 && this.activeDeviceCount < this.deviceLimit) {
                 window.location.reload();
               }
             } catch {
@@ -317,6 +316,9 @@
           },
           get deviceCount() {
             return this.devices.length;
+          },
+          get activeDeviceCount() {
+            return this.devices.filter(device => device.status === 'active').length;
           },
           get currentOs() {
             return this.osOptions.find(os => os.id === this.selectedOs) || this.osOptions[0];
@@ -751,7 +753,7 @@ get alternativeApps() {
                 {%- elif web_url or bot_url -%}
                   Чтобы подключить больше устройств&nbsp;— войдите в&nbsp;личный кабинет
                 {%- else -%}
-                  Чтобы подключить новое устройство&nbsp;— удалите одно из&nbsp;подключённых
+                  Чтобы подключить новое устройство&nbsp;— удалите одно из&nbsp;активных
                 {%- endif -%}
               </p>
               {% set pay = kind == "expired" and pay_url %}
@@ -804,9 +806,9 @@ get alternativeApps() {
               {{ header_actions }}
             </div>
             <p class="device-count">
-               Подключено <span x-text="deviceCount"></span>
-              <span x-show="deviceLimit > 0">
-                из <span x-text="deviceLimit"></span></span>
+              Привязано <span x-text="deviceCount"></span>
+              <span x-show="deviceLimit > 0">· Занято мест
+                <span x-text="activeDeviceCount"></span> из <span x-text="deviceLimit"></span></span>
               {%- if page_state == "limited" %}&nbsp;— лимит устройств достигнут{% endif %}
             </p>
           </div>
@@ -833,7 +835,7 @@ get alternativeApps() {
                 {%- elif page_state == "expired" -%}
                   Оплатите подписку, чтобы подключить устройство
                 {%- else -%}
-                  {%- if has_cabinet %}Удалите устройство или увеличьте лимит в&nbsp;личном кабинете{% else %}Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое{% endif -%}
+                  {%- if has_cabinet %}Удалите активное устройство или увеличьте лимит в&nbsp;личном кабинете{% else %}Удалите одно из&nbsp;активных устройств, чтобы подключить новое{% endif -%}
                 {%- endif -%}
               </p>
               {{ main_action(page_state) }}
@@ -1000,6 +1002,9 @@ get alternativeApps() {
                     <div class="device-card__info">
                       <div class="device-card__name" x-text="device.device_model"></div>
 
+                      <div class="device-card__os" x-show="device.status === 'limited'">
+                        Сверх лимита. Серверы не выдаются. Устройство не занимает место.
+                      </div>
                       <div class="device-card__os">
                           <span x-text="device.device_os"></span>
                           <template x-if="device.user_agent">

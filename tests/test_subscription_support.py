@@ -171,6 +171,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     monkeypatch.setattr(page.UserResponse, "model_validate", classmethod(lambda _cls, obj: obj))
     device = SimpleNamespace(
         id=1,
+        status="active",
         device_model="Test",
         device_os=None,
         ver_os=None,
