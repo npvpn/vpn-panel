@@ -93,13 +93,14 @@ def _disconnect(probes, snapshot, sessions, uid, host, now):
             ):
                 raise ValueError("Invalid disconnect report")
             logger.info(
-                "Torrent TCP user=%s host=%s node=%s closed=%s remaining=%s partial=%s",
+                "Torrent TCP user=%s host=%s node=%s closed=%s remaining=%s partial=%s reasons=%r",
                 uid,
                 host,
                 node_id,
                 result["closed"],
                 result["remaining"],
                 result["partial"],
+                result.get("reasons", []),
             )
             partial |= result["partial"]
             retry |= bool(result["closed"] or (result["remaining"] and not result["partial"]))
@@ -112,7 +113,7 @@ def _disconnect(probes, snapshot, sessions, uid, host, now):
         return "partial"
     if retry or state not in ("verifying", "verify_partial"):
         return "verify_partial" if partial else "verifying"
-    return "partial" if partial or state == "verify_partial" else "applied"
+    return "partial" if partial else "applied"
 
 
 def _apply(sessions, uid, host, now):

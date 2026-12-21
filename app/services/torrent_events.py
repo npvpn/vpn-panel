@@ -65,7 +65,7 @@ def ingest(db, source, event, now, minutes, enabled_since=0):
     db.query(User.id).filter_by(id=uid).with_for_update().one()
     row = db.get(TorrentRestriction, (uid, host), with_for_update=True)
     if row and observed <= row.blocked_until:
-        record.result = "stale"
+        record.result = "already_blocked" if row.blocked_until > now else "stale"
         return record.result
     if not row:
         row = TorrentRestriction(user_id=uid, host_id=host, revision=0)
