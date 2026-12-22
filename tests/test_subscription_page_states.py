@@ -471,6 +471,24 @@ def test_device_delete_icon_is_cross():
     assert "clip0_5280_1914" not in html
 
 
+def test_device_delete_icon_uses_text_color():
+    # на macOS штрих currentColor у кнопки с системным видом не рисуется:
+    # крестик должен брать цвет текста страницы, а кнопка — без системного вида
+    css = (_DIR / "styles" / "components.css").read_text(encoding="utf-8")
+    delete = css.split(".device-card__delete {", 1)[1].split("}", 1)[0]
+    assert "color: var(--text-primary)" in delete
+    assert "appearance: none" in delete
+    assert "-webkit-appearance: none" in delete
+    assert "currentColor" not in delete
+    svg = css.split(".device-card__delete svg {", 1)[1].split("}", 1)[0]
+    assert "stroke: var(--text-primary)" in svg
+    assert "currentColor" not in svg
+    # у линии крестика свой stroke="currentColor" в разметке; правило на path его перекрывает
+    path = css.split(".device-card__delete svg path {", 1)[1].split("}", 1)[0]
+    assert "stroke: var(--text-primary)" in path
+    assert "currentColor" not in path
+
+
 def _settings_header(html: str) -> str:
     # шапка «Настроек» — от её блока до шапки «Тарифа»
     start = html.index('x-show="currentPage === \'settings\'" class="page-header')
