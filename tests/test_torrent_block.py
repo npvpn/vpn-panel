@@ -923,3 +923,152 @@ def test_delivery_keeps_invalid_uuid_out_of_ack_and_commits_valid_neighbor(db, m
     assert ack == [events[-1]["event_id"]]
     assert db.get(TorrentEvent, (1, ack[0])).result == "stale"
     assert "invalid event_id" in str(log.warning.call_args_list)
+
+
+def _moving_restriction(db):
+    from app.db.models import ProxyHost, TorrentRestriction
+
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="entry", nodes=[db.get(Node, 2)]))
+    row = TorrentRestriction(
+        user_id=1,
+        host_id=3,
+        reason="TORRENT",
+        revision=1,
+        state="applied",
+        blocked_until=datetime.now() + timedelta(days=1),
+        targets=[[1, "old"]],
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_new_target_is_committed_before_xray_removal(db, monkeypatch):
+    """При аварии во время RPC остаются обе цели и обязанность повторить синхронизацию."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.services.torrent_enforcement import reconcile
+
+    row = _moving_restriction(db)
+
+    def crash(**kwargs):
+        db.rollback()
+        raise SystemExit
+
+    monkeypatch.setattr(
+        xray, "nodes", {2: SimpleNamespace(api=SimpleNamespace(remove_inbound_user=crash))}, raising=False
+    )
+    with pytest.raises(SystemExit):
+        reconcile(lambda: nullcontext(db), datetime.now())
+    assert sorted(row.targets) == [[1, "old"], [2, "entry"]]
+    assert row.state == "pending"
+
+
+def test_final_node_removal_retires_only_deleted_target(db):
+    """Временно недоступная нода остаётся в списке, окончательно удалённая исчезает."""
+    from app.db import crud
+
+    row = _moving_restriction(db)
+    row.targets = [[1, "old"], [2, "entry"]]
+    db.commit()
+    crud.remove_node(db, db.get(Node, 1))
+    assert row.targets == [[2, "entry"]]
+    assert row.revision > 1
+
+
+def test_expiry_while_waiting_for_node_does_not_reblock(db, monkeypatch):
+    """После захвата блокировки срок истёк, Xray сразу получает восстановление."""
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.services import torrent_enforcement as enforcement
+    from app.xray import operations
+
+    row = _moving_restriction(db)
+    now = datetime.now()
+    row.state = "pending"
+    row.targets = [[2, "entry"]]
+    row.blocked_until = now + timedelta(seconds=5)
+    db.commit()
+    clock = [now]
+
+    @contextmanager
+    def waiting(node_id):
+        clock[0] += timedelta(seconds=10)
+        yield
+
+    calls = []
+    monkeypatch.setattr(operations, "_node_operation_lock", waiting)
+    monkeypatch.setattr(enforcement, "_utcnow", lambda: clock[0], raising=False)
+    monkeypatch.setattr(
+        operations, "user_projection", lambda u: SimpleNamespace(email="1.alice", accounts={"entry": "new"})
+    )
+    api = SimpleNamespace(remove_inbound_user=lambda **kw: None, add_inbound_user=lambda **kw: calls.append(kw["user"]))
+    monkeypatch.setattr(xray, "nodes", {2: SimpleNamespace(api=api)}, raising=False)
+    enforcement.reconcile(lambda: nullcontext(db), now)
+    assert row.state == "released" and calls == ["new"]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_queued_delivery_retries_db_outage_with_fresh_access(db, monkeypatch, blocked):
+    """При сбое чтения не выдаём старый ключ, повтор берёт актуальные права."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    import app
+    from app import xray
+    from app.db.models import NodeUserBlock
+    from app.xray import operations
+
+    jobs, calls = [], []
+
+    def unavailable():
+        raise OperationalError("read", {}, RuntimeError())
+
+    monkeypatch.setattr(app.scheduler, "add_job", lambda fn, **kw: jobs.append((fn, kw["args"])))
+    monkeypatch.setattr(operations, "GetDB", unavailable)
+    api = SimpleNamespace(
+        remove_inbound_user=lambda **kw: None, add_inbound_user=lambda **kw: calls.append(kw["user"].key)
+    )
+    monkeypatch.setattr(xray, "nodes", {1: SimpleNamespace(api=api)}, raising=False)
+    old = SimpleNamespace(email="1.alice", key="old")
+    operations._alter_inbound_user.__wrapped__(api, "entry", old, 1, 1)
+    assert not calls and len(jobs) == 1
+    if blocked:
+        db.add(NodeUserBlock(user_id=1, node_id=1, period="day"))
+        db.commit()
+    monkeypatch.setattr(operations, "GetDB", lambda: nullcontext(db))
+    fresh = SimpleNamespace(email="1.alice", key="new")
+    monkeypatch.setattr(operations, "user_projection", lambda u: SimpleNamespace(accounts={"entry": fresh}))
+    fn, args = jobs.pop()
+    result = fn(*args)
+    if result is not None:
+        result.result(timeout=3)
+    assert calls == ([] if blocked else ["new"])
+
+
+def test_release_skips_previously_deleted_node_but_waits_for_offline_one(db, monkeypatch):
+    """Запись, созданная до исправления, не должна вечно ждать отсутствующую ноду."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app import xray
+    from app.services.torrent_enforcement import reconcile
+
+    row = _moving_restriction(db)
+    now = datetime.now()
+    row.blocked_until = now
+    row.targets = [[999, "deleted"], [2, "entry"]]
+    db.commit()
+    monkeypatch.setattr(xray, "nodes", {}, raising=False)
+    reconcile(lambda: nullcontext(db), now)
+    assert row.state == "pending"
+    assert row.targets == [[2, "entry"]]
+    xray.nodes[2] = SimpleNamespace(api=SimpleNamespace(remove_inbound_user=lambda **kw: None))
+    reconcile(lambda: nullcontext(db), now)
+    assert row.state == "released"

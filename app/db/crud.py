@@ -2562,6 +2562,20 @@ def remove_node(db: Session, dbnode: Node) -> Node:
         .where(PilotOperation.node_id == dbnode.id, PilotOperation.archived_at.is_(None))
         .values(archived_at=datetime.utcnow(), pending_node_id=None)
     )
+    # Retire targets only on final deletion, never when the transport goes offline.
+    restrictions = (
+        db.query(TorrentRestriction)
+        .filter(TorrentRestriction.state != "released")
+        .order_by(TorrentRestriction.user_id, TorrentRestriction.host_id)
+        .populate_existing()
+        .with_for_update()
+    )
+    for row in restrictions:
+        remaining = [pair for pair in row.targets if pair[0] != dbnode.id]
+        if len(remaining) != len(row.targets):
+            row.targets = remaining
+            row.revision += 1
+            row.state = "pending"
     db.delete(dbnode)
     db.commit()
     return dbnode

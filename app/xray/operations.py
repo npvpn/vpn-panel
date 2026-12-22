@@ -4,7 +4,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -326,6 +326,17 @@ def _deliver_account(write, api, inbound_tag, account, node_id, uid):
     if node_id is None:  # local master
         write(api, inbound_tag, account)
         return
+    _deliver_remote_account(write, api, inbound_tag, account.email, node_id, uid)
+
+
+@threaded_function
+def _retry_remote_account(api, inbound_tag, email, node_id, uid):
+    # Replacing from a fresh projection also handles a missed key rotation.
+    _deliver_remote_account(_alter_account, api, inbound_tag, email, node_id, uid)
+
+
+def _deliver_remote_account(write, api, inbound_tag, email, node_id, uid):
+    from app import scheduler
     from app.db.models import NodeUserBlock, User
     from app.services.torrent_projection import blocked_pairs
     from app.services.user_delivery_lock import delivery_lock
@@ -333,7 +344,12 @@ def _deliver_account(write, api, inbound_tag, account, node_id, uid):
     try:
         with _node_operation_lock(node_id), delivery_lock(uid):
             node = xray.nodes.get(node_id)
-            if not node or node.api is not api or not _node_has_inbound(node, inbound_tag):
+            if (
+                not node
+                or getattr(node, "_superseded", False)
+                or node.api is not api
+                or not _node_has_inbound(node, inbound_tag)
+            ):
                 return
             with GetDB() as db:
                 user = db.get(User, uid)
@@ -342,9 +358,24 @@ def _deliver_account(write, api, inbound_tag, account, node_id, uid):
                 if (node_id, inbound_tag) in blocked_pairs(db, uid):
                     return
                 current = user_projection(user).accounts.get(inbound_tag)
-                if current is None or current.email != account.email:
+                if current is None or current.email != email:
                     return
             write(api, inbound_tag, current)
+    except SQLAlchemyError:
+        # Keep a single retry per destination without sleeping in the worker or
+        # retaining credentials. A replacement transport receives a full config.
+        scheduler.add_job(
+            _retry_remote_account,
+            trigger="date",
+            run_date=datetime.now(UTC) + timedelta(seconds=10),
+            args=(api, inbound_tag, email, node_id, uid),
+            id=f"account-retry:{node_id}:{uid}:{inbound_tag}",
+            replace_existing=True,
+            misfire_grace_time=None,
+        )
+        logger.warning(
+            "Queued Xray delivery retry after DB error user=%s node=%s inbound=%r", uid, node_id, inbound_tag
+        )
     except Exception:
         logger.exception("Could not verify queued Xray delivery user=%s node=%s inbound=%r", uid, node_id, inbound_tag)
         raise

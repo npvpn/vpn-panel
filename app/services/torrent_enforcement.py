@@ -2,13 +2,17 @@
 
 import time
 from contextlib import ExitStack
-from datetime import UTC
+from datetime import UTC, datetime
 
 from app import logger, xray
-from app.db.models import NodeUserBlock, TorrentRestriction, User
+from app.db.models import Node, NodeUserBlock, TorrentRestriction, User
 from app.services.torrent_projection import generation_for, topology
 from app.services.torrent_scope import resolve_scope
 from app.services.user_delivery_lock import delivery_lock
+
+
+def _utcnow():
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _snapshot(db, uid, host, now):
@@ -21,6 +25,11 @@ def _snapshot(db, uid, host, now):
     targets, routes = topology(db)
     current = set(targets.get(host, []))
     previous = set(map(tuple, row.targets))
+    # Older restrictions may still refer to a permanently deleted node.
+    former_nodes = {n for n, _ in previous} - {n for n, _ in current}
+    if former_nodes:
+        existing = {n for (n,) in db.query(Node.id).filter(Node.id.in_(former_nodes))}
+        previous = {pair for pair in previous if pair[0] not in former_nodes or pair[0] in existing}
     block = row.blocked_until > now
     projection = user_projection(user)
     commands = {}
@@ -122,6 +131,10 @@ def _apply(sessions, uid, host, now, locked_nodes):
 
     for _ in range(3):
         with sessions() as db:
+            row = db.get(TorrentRestriction, (uid, host), with_for_update=True, populate_existing=True)
+            if not row:
+                return
+            now = max(now, _utcnow())
             snapshot = _snapshot(db, uid, host, now)
             if snapshot is None:
                 return
@@ -129,6 +142,13 @@ def _apply(sessions, uid, host, now, locked_nodes):
             if any(node_id not in locked_nodes for node_id, _ in commands):
                 # Topology changed while waiting. Retry with the new lock set next poll.
                 return
+            if block and set(current) - set(map(tuple, row.targets)):
+                # Persist the recovery obligation before removing any account.
+                row.targets = sorted(commands)
+                row.state = "pending"
+                row.revision += 1
+                db.commit()
+                continue
         probes = {}
         incomplete = False
         for (node_id, tag), account in commands.items():
