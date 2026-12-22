@@ -436,6 +436,7 @@
   "panelSettings.routingDefaultHint": "routing section for non-BS nodes. Empty = routing from the common template.",
   "panelSettings.routingBs": "Routing — BS nodes",
   "panelSettings.routingBsHint": "routing section for BS nodes (all traffic to proxy). Empty = routing from the common template.",
+  "panelSettings.torrentNoteHint": "<torrent_duration> 为限制时长，<torrent_remaining> 为刷新订阅时的剩余时间，<torrent_until> 为结束时间（UTC）。多条限制取最晚结束的一条。未知时长显示为“—”。预览为 24 小时示例。",
   "panelSettings.tabTorrent": "种子下载",
   "panelSettings.tabJwtKey": "JWT key",
   "panelSettings.primaryJwtSecret": "Panel signing key",
