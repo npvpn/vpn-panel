@@ -1065,7 +1065,10 @@ def _stop_apply_endpoint(node_id, dbnode, old_endpoint):
         # This worker now owns the old transport for stopping it. A new
         # edit will retire it again before any late session publication.
         vars(transport)["_superseded"] = False
-    transport.stop()
+    try:
+        transport.stop()
+    finally:
+        vars(transport)["_superseded"] = True
     if old_endpoint is not None:
         with scheduler.metadata(node_id):
             # A completed stop is a fact even if a PUT superseded this intent.
@@ -1620,13 +1623,15 @@ def _restart_node_impl(node_id, config=None, *, config_factory=None):
     blocked_user_ids = set()
     with GetDB() as db:
         dbnode = crud.get_node_by_id(db, node_id)
-        if dbnode:
-            node_inbound_tags = [i.tag for i in dbnode.inbounds]
-            cascade_kwargs = _cascade_kwargs(db, dbnode)
-            blocked_user_ids = _blocked_user_ids(db, node_id)
-
-    if not dbnode:
-        return
+        if (
+            not dbnode
+            or getattr(dbnode, "status", None) == NodeStatus.disabled
+            or getattr(dbnode, "deletion_pending", False) is True
+        ):
+            return
+        node_inbound_tags = [i.tag for i in dbnode.inbounds]
+        cascade_kwargs = _cascade_kwargs(db, dbnode)
+        blocked_user_ids = _blocked_user_ids(db, node_id)
 
     try:
         node = xray.nodes[dbnode.id]

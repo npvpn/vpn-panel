@@ -1072,3 +1072,29 @@ def test_release_skips_previously_deleted_node_but_waits_for_offline_one(db, mon
     xray.nodes[2] = SimpleNamespace(api=SimpleNamespace(remove_inbound_user=lambda **kw: None))
     reconcile(lambda: nullcontext(db), now)
     assert row.state == "released"
+
+
+def test_disabled_node_defers_restoration_without_rpc(db, monkeypatch):
+    """Отключённый вход не опрашиваем даже при снятии запрета, цель не теряем."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app import xray
+    from app.services.torrent_enforcement import reconcile
+
+    row = _moving_restriction(db)
+    row.targets = [[2, "entry"]]
+    row.blocked_until = datetime.now()
+    db.get(Node, 2).status = "disabled"
+    db.commit()
+    api = Mock()
+    monkeypatch.setattr(xray, "nodes", {2: SimpleNamespace(api=api)}, raising=False)
+    reconcile(lambda: nullcontext(db), datetime.now())
+    assert not api.mock_calls
+    assert row.state != "released" and row.targets == [[2, "entry"]]
+    db.get(Node, 2).status = "connected"
+    db.commit()
+    reconcile(lambda: nullcontext(db), datetime.now())
+    assert row.state == "released"
+    api.remove_inbound_user.assert_called_once()
