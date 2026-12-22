@@ -8,7 +8,7 @@ from app.models.user import UserResponse
 
 
 def devices_json(devices) -> str:
-    return json.dumps(
+    payload = json.dumps(
         [
             {
                 "id": device.id,
@@ -22,6 +22,8 @@ def devices_json(devices) -> str:
         ],
         ensure_ascii=False,
     )
+    # Device metadata is embedded in an HTML script element; keep it valid JSON.
+    return payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def get_user_note(user: UserResponse, note_template: str) -> str:

@@ -236,6 +236,36 @@ def test_page_lists_current_devices_and_api_lists_all_statuses(client, db, monke
     }
 
 
+@pytest.mark.parametrize("status", ["active", "limited"])
+def test_page_devices_json_escapes_html_and_preserves_metadata(db, monkeypatch, status):
+    """Метаданные устройства не могут закрыть JSON-скрипт страницы подписки."""
+    from app.subscription import page
+
+    monkeypatch.setattr(page.UserResponse, "model_validate", classmethod(lambda _cls, obj: obj))
+    device = _device(db)
+    metadata = '</ScRiPt><script data-probe>&"'
+    device.status = status
+    device.device_model = metadata
+    device.device_os = metadata
+    device.ver_os = metadata
+    device.user_agent = metadata
+    db.commit()
+
+    payload = page.build_subscription_page_context(db, device.user, "token")["devices_json"]
+
+    assert not any(character in payload for character in "<>&")
+    assert json.loads(payload) == [
+        {
+            "id": device.id,
+            "status": status,
+            "device_model": metadata,
+            "device_os": metadata,
+            "ver_os": metadata,
+            "user_agent": metadata,
+        }
+    ]
+
+
 def test_subscription_info_counts_only_active_slots(client, db):
     """Запрос статуса страницы считает только занятые места."""
     from app.db.models import Proxy, UserDevice
