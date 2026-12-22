@@ -428,7 +428,7 @@ def test_texts_mention_cabinet_only_when_it_exists(template, with_cabinet, witho
 
 def test_limited_shows_limit_and_hides_add_device():
     html = _render("limited.html")
-    assert "&nbsp;— лимит устройств достигнут" in html
+    assert "activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'" in html
     assert "Добавить устройства" not in html
     assert "Без доступа к VPN" in html
     assert "Чтобы подключить больше устройств" in html
@@ -554,6 +554,7 @@ def test_revoke_only_hides_device_after_panel_confirmation():
         (async () => {
             state.showToast = (message, kind) => toasts.push([message, kind]);
             state.deviceLimit = 1;
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 1 подключённое устройство');
             await state.revokeDevice(42);
             assert.equal(state.devices.length, 2);
             assert.equal(reloads, 0);
@@ -569,8 +570,15 @@ def test_revoke_only_hides_device_after_panel_confirmation():
             await state.revokeDevice(42);
             assert.deepEqual(state.devices.map(device => device.id), [43]);
             assert.equal(reloads, 1);
+            assert.equal(state.deviceAccessHint, 'Чтобы вернуть доступ, обновите подписку на устройстве');
             assert.deepEqual(history.state.subscriptionDeviceRemoval, {stayOnDevices: true});
             assert.equal(errors, 1);
+
+            state.deviceLimit = 3;
+            state.devices = Array.from({length: 5}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 3 подключённых устройства');
+            state.devices = Array.from({length: 7}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 5 подключённых устройств');
         })().catch(error => {console.error(error); process.exitCode = 1;});
     """
     )

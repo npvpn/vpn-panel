@@ -343,6 +343,16 @@
           get isDeviceLimitReached() {
             return this.freeDeviceSlots === 0;
           },
+          get deviceAccessHint() {
+            if (!this.isDeviceLimitReached) {
+              return 'Чтобы вернуть доступ, обновите подписку на устройстве';
+            }
+            const devicesToRemove = this.activeDeviceCount - this.deviceLimit + 1;
+            const form = new Intl.PluralRules('ru').select(devicesToRemove);
+            const words = form === 'one' ? 'подключённое устройство'
+              : form === 'few' ? 'подключённых устройства' : 'подключённых устройств';
+            return `Освободите место: удалите ${devicesToRemove} ${words}`;
+          },
           get activeDevices() {
             return this.devices.filter(device => device.status === 'active');
           },
@@ -885,7 +895,7 @@ get alternativeApps() {
               Подключено <span x-text="activeDeviceCount"></span><span x-show="deviceLimit > 0">
                 из <span x-text="deviceLimit"></span></span><span
                 x-show="isDeviceLimitReached"
-              >&nbsp;— лимит устройств достигнут</span>
+              >&nbsp;— лимит устройств <span x-text="activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'"></span></span>
             </p>
           </div>
     
@@ -1105,9 +1115,7 @@ get alternativeApps() {
                   <template x-if="group.status === 'limited'">
                     <header class="device-group__header">
                       <h3 class="device-group__title" x-text="`${isDeviceLimitReached ? 'Сверх лимита' : 'Без доступа к VPN'} · ${group.devices.length}`"></h3>
-                      <p class="device-group__hint" x-text="isDeviceLimitReached
-                        ? 'Чтобы вернуть доступ, удалите одно из подключённых устройств'
-                        : 'Чтобы вернуть доступ, обновите подписку на устройстве'"></p>
+                      <p class="device-group__hint" x-text="deviceAccessHint"></p>
                     </header>
                   </template>
                   <div class="devices-list">
