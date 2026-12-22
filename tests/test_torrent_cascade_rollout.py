@@ -38,7 +38,10 @@ def test_reciprocal_cascade_confirms_exit_accounts_before_switching_entries(monk
     Base.metadata.create_all(engine)
     sessions = sessionmaker(engine)
     with sessions.begin() as db:
-        db.add_all(Node(id=i, name=f"node-{i}", address=f"192.0.2.{i}", port=62050, api_port=62051) for i in (1, 2))
+        db.add_all(
+            Node(id=i, name=f"node-{i}", address=f"192.0.2.{i}", port=62050, api_port=62051, status="connected")
+            for i in (1, 2)
+        )
         _add_route(db, 1, 2, "client-a", "exit-b")
         db.add(User(id=1, username="first"))
 
@@ -121,3 +124,45 @@ def test_reciprocal_cascade_confirms_exit_accounts_before_switching_entries(monk
     with sessions() as db:
         assert rollout_status(db) == []
     engine.dispose()
+
+
+def test_poll_ignores_disabled_deleting_and_retired_sessions(monkeypatch):
+    """Сохранённая REST-сессия не даёт разрешения на опрос или применение ревизии."""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    calls = []
+
+    def request(session, path, **params):
+        calls.append((session, path))
+        return {"capabilities": {"torrent_events": 1}, "events": [], "revision": "confirmed"}
+
+    with sessions.begin() as db:
+        for i in range(1, 6):
+            db.add(
+                Node(
+                    id=i,
+                    name=f"node-{i}",
+                    address=f"192.0.2.{i}",
+                    port=62050,
+                    api_port=62051,
+                    status="disabled" if i == 2 else "connected",
+                    deletion_pending=i == 3,
+                    config_apply_pending=i == 5,
+                )
+            )
+    peers = {
+        i: SimpleNamespace(_session_id=str(i), pilot_request=request, torrent_revision="old", _superseded=i == 4)
+        for i in range(1, 7)
+    }
+    monkeypatch.setattr(job.xray, "nodes", peers, raising=False)
+    monkeypatch.setattr(job, "GetDB", sessions)
+    monkeypatch.setattr(job, "get_panel_settings", lambda _: {"torrent_enabled": True})
+    job.poll()
+    assert calls == [("1", "/"), ("1", "/torrent-events")]
+    assert all(peers[i].torrent_revision is None for i in range(2, 7))
+    with sessions.begin() as db:
+        db.get(Node, 2).status = "connected"
+    calls.clear()
+    job.poll()
+    assert calls[-2:] == [("2", "/"), ("2", "/torrent-events")]

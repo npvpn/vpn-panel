@@ -5,6 +5,8 @@ from functools import partial
 
 from app import logger, scheduler, xray
 from app.db import GetDB
+from app.db.models import Node
+from app.models.node import NodeStatus
 from app.services.panel_settings import get_panel_settings
 from app.services.torrent_delivery import receive
 from app.services.torrent_enforcement import reconcile
@@ -24,20 +26,39 @@ def poll():
         provision(db)
         db.commit()
         _, _, _, dependencies, desired = snapshot(db)
+        pollable = {
+            nid
+            for (nid,) in db.query(Node.id).filter(
+                Node.status == NodeStatus.connected,
+                Node.deletion_pending.is_(False),
+                Node.config_apply_pending.is_(False),
+            )
+        }
     actual = {}
+    polled = {}
     hot = {}
     for node_id, node in list(xray.nodes.items()):
         session = getattr(node, "_session_id", None)
-        if not session or not hasattr(node, "pilot_request"):
+        if (
+            node_id not in pollable
+            or getattr(node, "_superseded", False)
+            or not session
+            or not hasattr(node, "pilot_request")
+        ):
             node.torrent_revision = None
             continue
         try:
             request = partial(node.pilot_request, session)
             capabilities = request("/").get("capabilities", {})
-            if capabilities.get("torrent_events") != 1:
+            if (
+                capabilities.get("torrent_events") != 1
+                or xray.nodes.get(node_id) is not node
+                or getattr(node, "_superseded", False)
+            ):
                 node.torrent_revision = None
                 continue
             node.torrent_revision = receive(GetDB, node_id, request, datetime.now(UTC).replace(tzinfo=None))
+            polled[node_id] = node
             actual[node_id] = node.torrent_revision
             if capabilities.get("torrent_hot") == 1:
                 hot[node_id] = (node, session)
@@ -47,6 +68,8 @@ def poll():
     # Confirm exit clients from the authenticated process before allowing
     # an entry to switch. Schedule at most one restart per poll.
     for node_id in next_apply(desired, actual, dependencies):
+        if xray.nodes.get(node_id) is not polled[node_id] or getattr(polled[node_id], "_superseded", False):
+            continue
         revision = rollout_revision(node_id, desired, actual, dependencies)
         # Subscriber changes alone must never bounce a shared process.
         if actual[node_id] and actual[node_id].partition(".")[0] == desired[node_id].partition(".")[0]:

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from app import logger, xray
 from app.db.models import Node, NodeUserBlock, TorrentRestriction, User
+from app.models.node import NodeStatus
 from app.services.torrent_projection import generation_for, topology
 from app.services.torrent_scope import resolve_scope
 from app.services.user_delivery_lock import delivery_lock
@@ -87,7 +88,7 @@ def _disconnect(probes, snapshot, sessions, uid, host, now):
             row.disconnect_until = max(row.disconnect_until or 0, int(deadline) + 1)
             db.commit()
         try:
-            if xray.nodes.get(node_id) is not node:
+            if xray.nodes.get(node_id) is not node or getattr(node, "_superseded", False):
                 raise RuntimeError("Node changed")
             result = node.pilot_request(
                 session,
@@ -149,9 +150,21 @@ def _apply(sessions, uid, host, now, locked_nodes):
                 row.revision += 1
                 db.commit()
                 continue
+            enabled = {
+                nid
+                for (nid,) in db.query(Node.id).filter(
+                    Node.id.in_(locked_nodes),
+                    Node.status != NodeStatus.disabled,
+                    Node.deletion_pending.is_(False),
+                    Node.config_apply_pending.is_(False),
+                )
+            }
         probes = {}
         incomplete = False
         for (node_id, tag), account in commands.items():
+            if node_id not in enabled:
+                incomplete = True
+                continue
             node = xray.nodes.get(node_id)
             if node is None or getattr(node, "_superseded", False):
                 logger.warning("Unavailable torrent target user=%s host=%s node=%s", uid, host, node_id)
@@ -192,7 +205,12 @@ def _apply(sessions, uid, host, now, locked_nodes):
                 return
         if not fresh or fresh[1] != email:
             for node_id, tag in commands:
-                _project_inbound_strict(xray.nodes[node_id].api, tag, email, None)
+                if (
+                    node_id in enabled
+                    and node_id in xray.nodes
+                    and not getattr(xray.nodes[node_id], "_superseded", False)
+                ):
+                    _project_inbound_strict(xray.nodes[node_id].api, tag, email, None)
     raise RuntimeError("changed user projection")
 
 

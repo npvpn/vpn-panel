@@ -902,3 +902,19 @@ def test_repeated_save_uses_latest_sql_settings_and_config(monkeypatch, tmp_path
             assert db.get(Node, 7).config_apply_pending is False
     finally:
         engine.dispose()
+
+
+def test_queued_restart_skips_disabled_node(monkeypatch):
+    """Между постановкой рестарта в очередь и выполнением администратор выключил ноду."""
+    from unittest.mock import MagicMock
+
+    _, operations = load_route(monkeypatch)
+    node = SimpleNamespace(id=7, status=NodeStatus.disabled, inbounds=[])
+    monkeypatch.setattr(operations, "GetDB", MagicMock())
+    monkeypatch.setattr(operations, "crud", Mock(get_node_by_id=Mock(return_value=node)))
+    monkeypatch.setattr(operations, "_cascade_kwargs", Mock(return_value={}))
+    monkeypatch.setattr(operations, "_blocked_user_ids", Mock(return_value=set()))
+    add = Mock(side_effect=AssertionError("unexpected network setup"))
+    monkeypatch.setattr(operations, "add_node", add)
+    operations._restart_node_impl(7)
+    add.assert_not_called()
