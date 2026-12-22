@@ -23,15 +23,23 @@ _SERVICE_NAME = 'Тестовый VPN "Плюс"'
 _NODE = shutil.which("node")
 
 
-def _render(template: str, *, web_url: str = _CABINET, pay_url: str = "", subscription_url: str = "") -> str:
+def _render(
+    template: str,
+    *,
+    web_url: str = _CABINET,
+    pay_url: str = "",
+    subscription_url: str = "",
+    devices: list[dict] | None = None,
+    device_limit: int | None = None,
+) -> str:
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(_DIR)), undefined=jinja2.ChainableUndefined)
     ctx = {
         "pay_url": pay_url,
         "token": "TOKEN",
-        "devices_json": "[]",
+        "devices_json": json.dumps(devices or []),
         "client_apps": {},
-        "user": {"subscription_url": subscription_url},
-        "devices": [],
+        "user": {"subscription_url": subscription_url, "device_limit": device_limit},
+        "devices": devices or [],
         "sub_path": "sub",
         "web_url": web_url,
         "bot_url": "",
@@ -75,6 +83,13 @@ def test_regular_page_has_no_state_card():
     html = _render("index.html")
     assert "pageState: ''" in html
     assert "state-card" not in html
+
+
+def test_regular_page_reuses_state_card_when_limited_devices_remain():
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}])
+    assert html.count('class="state-card"') == 1
+    assert "Чтобы вернуть доступ, обновите подписку на устройстве" in html
+    assert "Войти в личный кабинет" in html
 
 
 def _fallback(html: str) -> str:
@@ -395,8 +410,8 @@ def test_card_without_cabinet_link_has_no_cabinet_button():
             "limited.html",
             ["Чтобы подключить больше устройств&nbsp;— войдите", "увеличьте лимит в&nbsp;личном кабинете"],
             [
-                "удалите одно из&nbsp;подключённых",
-                "Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое",
+                "освободите место в&nbsp;лимите",
+                "Освободите место во вкладке «Устройства». Затем добавьте или обновите подписку в&nbsp;VPN-приложении",
             ],
         ),
     ],
@@ -414,12 +429,11 @@ def test_texts_mention_cabinet_only_when_it_exists(template, with_cabinet, witho
 
 def test_limited_shows_limit_and_hides_add_device():
     html = _render("limited.html")
-    assert "&nbsp;— лимит устройств достигнут" in html
+    assert "activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'" in html
     assert "Добавить устройства" not in html
+    assert "Без доступа к VPN" in html
     assert "Чтобы подключить больше устройств" in html
     assert html.count('class="state-card"') == 1
-    # перезагрузка после удаления — только когда устройств стало меньше лимита (как «cleared» опроса)
-    assert "this.devices.length < this.deviceLimit" in html
 
 
 @pytest.mark.parametrize(
@@ -520,12 +534,17 @@ def test_settings_header_cabinet_icon_not_duplicated(template, pay_url, has_cabi
 )
 def test_device_delete_only_where_server_allows(template, can_delete):
     # ключ устарел / подписка истекла — сервер отклоняет удаление (403), крестик не показываем
-    assert ('class="device-card__delete"' in _render(template)) is can_delete
+    html = _render(template, devices=[{"status": "limited"}])
+    assert ('class="device-card__delete"' in html) is can_delete
+    assert ('x-text="deviceAccessHint"' in html) is can_delete
 
 
-def test_tariff_device_count_is_live():
-    # после удаления устройства счётчик на «Тарифе» обновляется без перезагрузки
-    assert 'x-text="deviceLimit > 0 ? `${deviceCount} из ${deviceLimit}` : deviceCount"' in _render("index.html")
+@pytest.mark.parametrize(("limit", "expected"), [(2, "1 из 2"), (None, "1")])
+def test_tariff_device_count_is_live(limit, expected):
+    """На тарифе до и после загрузки JS занятые места считаются только по active."""
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}], device_limit=limit)
+    binding = 'x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount"'
+    assert f"<dd {binding}>{expected}</dd>" in html
 
 
 def test_linux_command_only_for_deb():
@@ -533,3 +552,73 @@ def test_linux_command_only_for_deb():
     html = _render("index.html")
     assert "selectedOs === 'Linux' && linuxDebUrl" in html
     assert 'x-text="linuxInstallCommand"' in html
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_revoke_only_hides_device_after_panel_confirmation():
+    """Промежуточный сервер может вернуть HTML с HTTP 200 вместо успешного 204."""
+    html = _render("limited.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    script = (
+        """
+        const assert = require('node:assert/strict');
+        const initialDevices = [{id: 42, status: 'active'}, {id: 43, status: 'limited'}];
+        let reloads = 0;
+        const history = {state: null, replaceState: (state) => {history.state = state;}};
+        const window = {history, location: {reload: () => {reloads++}}};
+        let state, errors = 0, status = 200;
+        const toasts = [];
+        let makeState;
+        const Alpine = {data: (_, factory) => {makeState = factory; state = factory();}};
+        const document = {addEventListener: (_, callback) => callback()};
+        const fetch = async () => ({status, ok: true, headers: new Map()});
+        const alert = () => {errors++};
+    """
+        + controller
+        + """
+        (async () => {
+            state.showToast = (message, kind) => toasts.push([message, kind]);
+            state.deviceLimit = 1;
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 1 подключённое устройство');
+            await state.revokeDevice(42);
+            assert.equal(state.devices.length, 2);
+            assert.equal(reloads, 0);
+            assert.equal(errors, 1);
+            assert.deepEqual(toasts, []);
+            status = 204;
+            await state.revokeDevice(43);
+            assert.deepEqual(state.devices.map(device => device.id), [42]);
+            assert.equal(reloads, 0);
+            assert.equal(history.state, null);
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
+            state.devices = initialDevices;
+            await state.revokeDevice(42);
+            assert.deepEqual(state.devices.map(device => device.id), [43]);
+            assert.equal(reloads, 1);
+            assert.equal(state.deviceAccessHint, 'Чтобы вернуть доступ, обновите подписку на устройстве');
+            assert.deepEqual(history.state.subscriptionDeviceRemoval, {stayOnDevices: true});
+            assert.equal(errors, 1);
+
+            const restored = makeState();
+            restored.pageState = '';
+            restored.currentPage = 'settings';
+            restored.$nextTick = restored.$watch = () => {};
+            restored.showToast = (message, kind) => toasts.push([message, kind]);
+            toasts.length = 0;
+            restored.init();
+            assert.equal(restored.currentPage, 'devices');
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
+            assert.equal(history.state.subscriptionDeviceRemoval, undefined);
+
+            state.deviceLimit = 3;
+            state.devices = Array.from({length: 5}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 3 подключённых устройства');
+            state.devices = Array.from({length: 7}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 5 подключённых устройств');
+        })().catch(error => {console.error(error); process.exitCode = 1;});
+    """
+    )
+    result = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr

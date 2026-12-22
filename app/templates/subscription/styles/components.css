@@ -106,8 +106,7 @@
     margin-bottom: 24px;
 }
 
-/* от подзаголовка («Подключено N из M») до списка: 16 на мобилке, 24 на ПК (макет NPVPN-2315) */
-.page-header:has(.device-count) {
+.page-header--devices {
     margin-bottom: 16px;
 }
 
@@ -120,7 +119,7 @@
 }
 
 @media (min-width: 1024px) {
-    .page-header:has(.device-count) {
+    .page-header--devices {
         margin-bottom: 24px;
     }
 }
@@ -299,6 +298,35 @@
     transition: opacity 0.2s ease;
 }
 
+.device-groups {
+    width: 100%;
+    max-width: 624px;
+}
+
+.device-group + .device-group {
+    margin-top: 24px;
+}
+
+.device-group__header {
+    margin-bottom: 10px;
+}
+
+.device-group__title {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.3;
+}
+
+.device-group__hint {
+    margin: 0;
+    color: color-mix(in srgb, var(--text-secondary) 88%, var(--text-primary));
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 20px;
+}
+
 .devices-list {
     display: flex;
     flex-direction: column;
@@ -315,11 +343,9 @@
     align-items: center;
     justify-content: space-between;
     box-sizing: border-box;
-    height: 68px;
+    min-height: 68px;
     overflow: hidden;
 }
-
-/* Подсказка */
 
 .device-card__left {
     display: flex;
@@ -382,6 +408,16 @@
 
 .device-card__user-agent {
     max-width: 100%;
+}
+
+.device-card__os--limited {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.device-card__limit-notice {
+    font-weight: 700;
+    white-space: nowrap;
 }
 
 .device-card__delete {
@@ -1785,12 +1821,12 @@
     max-width: 626px;
 }
 
-.devices-list + .state-card {
+.device-groups + .state-card {
     margin-top: 16px;
 }
 
 @media (min-width: 1024px) {
-    .devices-list + .state-card {
+    .device-groups + .state-card {
         margin-top: 24px;
     }
 }
@@ -2111,18 +2147,19 @@
         font-size: 40px;
     }
 
-    /* NPVPN-2315: на ПК устройства в колонку шириной до 624, как в макете */
-    .devices-list {
-        max-width: 624px;
-    }
-
     .device-count {
         font-size: 20px;
     }
 
-    
+    .device-group__title {
+        font-size: 22px;
+    }
 
-    
+    .device-group__hint {
+        font-size: 16px;
+        line-height: 24px;
+    }
+
      footer.floating-nav {
         display: none;
     }

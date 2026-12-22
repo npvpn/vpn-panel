@@ -16,15 +16,18 @@ def collect_counts(db):
             User.bot_id.label("bot_id"),
             User.device_limit.label("device_limit"),
             func.count(UserDevice.id).label("devices"),
+            func.sum(case((UserDevice.status == "active", 1), else_=0)).label("active"),
+            func.sum(case((UserDevice.status == "limited", 1), else_=0)).label("limited"),
         )
-        .outerjoin(UserDevice, (UserDevice.user_id == User.id) & (UserDevice.status == "active"))
+        .outerjoin(UserDevice, (UserDevice.user_id == User.id) & UserDevice.status.in_(("active", "limited")))
         .group_by(User.id, User.bot_id, User.device_limit)
         .subquery()
     )
     rows = db.execute(
         select(
             per_user.c.bot_id,
-            func.sum(per_user.c.devices),
+            func.sum(per_user.c.active),
+            func.sum(per_user.c.limited),
             func.sum(
                 case(
                     (per_user.c.device_limit > 0, case((per_user.c.devices > per_user.c.device_limit, 1), else_=0)),
@@ -34,13 +37,13 @@ def collect_counts(db):
         ).group_by(per_user.c.bot_id)
     ).all()
     return {
-        str(bot_id) if bot_id is not None else "unassigned": (int(devices), int(exceeded))
-        for bot_id, devices, exceeded in rows
+        str(bot_id) if bot_id is not None else "unassigned": (int(active), int(limited), int(exceeded))
+        for bot_id, active, limited, exceeded in rows
     }
 
 
 _lock = Lock()
-_snapshot: dict[str, tuple[int, int]] = {}
+_snapshot: dict[str, tuple[int, int, int]] = {}
 _last_success = 0.0
 
 
@@ -61,13 +64,18 @@ class DeviceMetricsCollector:
             counts = _snapshot.copy()
             last_success = _last_success
         active = GaugeMetricFamily("marzban_devices_active", "Active registered devices", labels=["bot_id"])
+        limited = GaugeMetricFamily(
+            "marzban_devices_limited", "Devices receiving a full device-limit stub", labels=["bot_id"]
+        )
         exceeded = GaugeMetricFamily(
             "marzban_users_device_limit_exceeded", "Users above their device limit", labels=["bot_id"]
         )
-        for bot_id, (devices, users) in counts.items():
+        for bot_id, (devices, limited_devices, users) in counts.items():
             active.add_metric([bot_id], devices)
+            limited.add_metric([bot_id], limited_devices)
             exceeded.add_metric([bot_id], users)
         yield active
+        yield limited
         yield exceeded
         yield GaugeMetricFamily(
             "marzban_device_metrics_last_success_timestamp_seconds",

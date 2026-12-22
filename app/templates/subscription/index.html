@@ -217,8 +217,8 @@
           },
 
           isPcOs(os) {
-            const lower = (os || '').toLowerCase();
-            return lower.includes('windows') || lower.includes('linux') || lower.includes('pc');
+            const lower = (os || '').toLowerCase().trim();
+            return /windows|linux|pc|mac\s*os|macintosh|darwin/.test(lower) || lower === 'mac';
           },
 
           formatUserAgent(userAgent) {
@@ -261,12 +261,17 @@
             this.revokingId = deviceId;
             try {
               const response = await fetch(`/{{ sub_path }}/{{ token }}/devices/${deviceId}/revoke`);
-              if (!response.ok) throw new Error(`revoke failed: ${response.status}`);
+              if (response.status !== 204) throw new Error(`revoke failed: ${response.status}`);
               this.devices = this.devices.filter((device) => device.id !== deviceId);
-              // лимит: освободили место — сервер покажет обычную страницу. Строго меньше лимита, как
-              // «cleared» в status-poll.js: сервер считает лимит достигнутым при устройств ≥ лимита
-              if (this.pageState === 'limited' && this.deviceLimit > 0 && this.devices.length < this.deviceLimit) {
+              // Как в /info для status-poll.js, место занимают только активные устройства.
+              if (this.pageState === 'limited' && this.freeDeviceSlots > 0) {
+                window.history.replaceState({
+                  ...window.history.state,
+                  subscriptionDeviceRemoval: { stayOnDevices: this.limitedDevices.length > 0 }
+                }, '');
                 window.location.reload();
+              } else {
+                this.showToast('Устройство удалено', 'success');
               }
             } catch {
               alert('Не удалось удалить устройство. Попробуйте ещё раз.');
@@ -287,6 +292,12 @@
           ],
           init() {
             document.title = `${this.user.username} - Настройка VPN`;
+              if (window.history.state?.subscriptionDeviceRemoval) {
+                  const { subscriptionDeviceRemoval, ...historyState } = window.history.state;
+                  window.history.replaceState(historyState, '');
+                  if (subscriptionDeviceRemoval.stayOnDevices && this.pageState === '') this.currentPage = 'devices';
+                  this.showToast('Устройство удалено', 'success');
+              }
               // QR с логотипом одной картинкой — scripts/qr-code.js (NPVPN-2368)
               this.$nextTick(() => window.renderSubscriptionQr(
                 document.getElementById('qrcode-main'), this.user.subscription_url
@@ -322,6 +333,37 @@
           },
           get deviceCount() {
             return this.devices.length;
+          },
+          get activeDeviceCount() {
+            return this.activeDevices.length;
+          },
+          get freeDeviceSlots() {
+            return this.deviceLimit > 0 ? Math.max(0, this.deviceLimit - this.activeDeviceCount) : null;
+          },
+          get isDeviceLimitReached() {
+            return this.freeDeviceSlots === 0;
+          },
+          get deviceAccessHint() {
+            if (!this.isDeviceLimitReached) {
+              return 'Чтобы вернуть доступ, обновите подписку на устройстве';
+            }
+            const devicesToRemove = this.activeDeviceCount - this.deviceLimit + 1;
+            const form = new Intl.PluralRules('ru').select(devicesToRemove);
+            const words = form === 'one' ? 'подключённое устройство'
+              : form === 'few' ? 'подключённых устройства' : 'подключённых устройств';
+            return `Освободите место: удалите ${devicesToRemove} ${words}`;
+          },
+          get activeDevices() {
+            return this.devices.filter(device => device.status === 'active');
+          },
+          get limitedDevices() {
+            return this.devices.filter(device => device.status === 'limited');
+          },
+          get deviceGroups() {
+            return [
+              { status: 'active', devices: this.activeDevices },
+              { status: 'limited', devices: this.limitedDevices },
+            ].filter(group => group.devices.length > 0);
           },
           get currentOs() {
             return this.osOptions.find(os => os.id === this.selectedOs) || this.osOptions[0];
@@ -678,7 +720,7 @@ get alternativeApps() {
   </head>
   <body>
     <div x-data="subscriptionManager" x-init="init()" x-cloak class="wrapper">
-      {# Уведомление «скопировано» (NPVPN-2315): вверху экрана поверх всего, само скрывается через 3 с #}
+      {# Уведомление вверху экрана поверх всего. Само скрывается через 3 с. #}
       <div class="toast" role="status" :class="{ 'toast--visible': toastVisible }" :inert="toastVisible ? null : ''">
         <svg x-show="toastKind === 'success'" class="toast__icon" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <circle cx="12" cy="11.9999" r="9" fill="#2FC26E" />
@@ -770,9 +812,7 @@ get alternativeApps() {
               {{ account_btn }}
             </div>
           {% endset %}
-          {# Инфокарточка (NPVPN-2315): что случилось и что делать. kind: revoked — «вставьте новый ключ»
-             («Тариф» и вместо «Настроек»: старый ключ не работает), expired — «оплатите» («Тариф»),
-             devices — «войдите в кабинет, чтобы подключить больше» («Устройства» на лимите). #}
+          {# Инфокарточка (NPVPN-2315) используется на «Тарифе» и под списком устройств. #}
           {# Основная кнопка состояния: истекла и есть оплата — «Оплатить» (ссылку собирает бэк,
              resolve_pay_url: только http(s)), иначе «Войти в личный кабинет», если он есть.
              Одна на инфоблок и заглушку «Настроек», чтобы не разошлись. #}
@@ -784,7 +824,7 @@ get alternativeApps() {
             {%- endif -%}
           {% endmacro %}
           {% macro info_card(kind) %}
-            <div class="state-card">
+            <div class="state-card"{% if kind == "devices" %} x-cloak x-show="{{ 'isDeviceLimitReached || limitedDevices.length > 0' if web_url or bot_url else 'isDeviceLimitReached && limitedDevices.length === 0' }}"{% endif %}>
               <svg class="state-card__icon" width="56" height="56" viewBox="0 0 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                 <circle cx="28" cy="27.9999" r="21" fill="#F99E0B" />
                 <rect x="28" y="18.6666" width="0.0233333" height="0.0233333" stroke="white" stroke-width="7" stroke-linejoin="round" />
@@ -800,7 +840,7 @@ get alternativeApps() {
                 {%- elif web_url or bot_url -%}
                   Чтобы подключить больше устройств&nbsp;— войдите в&nbsp;личный кабинет
                 {%- else -%}
-                  Чтобы подключить новое устройство&nbsp;— удалите одно из&nbsp;подключённых
+                  Если все места заняты, освободите место в&nbsp;лимите. Затем добавьте или обновите подписку в&nbsp;VPN-приложении
                 {%- endif -%}
               </p>
               {% set pay = kind == "expired" and pay_url %}
@@ -814,7 +854,6 @@ get alternativeApps() {
               {% endif %}
             </div>
           {% endmacro %}
-          {% set state_card %}{% if page_state %}{{ info_card("devices" if page_state == "limited" else page_state) }}{% endif %}{% endset %}
           {# В состояниях на «Настройках» заглушка сама говорит, что случилось: заголовка нет (макет),
              на мобилке остаются значки поддержки и кабинета, на ПК шапки нет совсем. #}
           <div x-show="currentPage === 'settings'" class="page-header{{ ' page-header--mobile-only' if page_state }}">
@@ -847,16 +886,16 @@ get alternativeApps() {
               {{ header_actions }}
             </div>
           </div>
-          <div x-show="currentPage === 'devices' && deviceCount > 0" class="page-header">
+          <div x-show="currentPage === 'devices' && deviceCount > 0" class="page-header page-header--devices">
             <div class="page-header__top">
               <h2 class="page-title">Мои устройства</h2>
               {{ header_actions }}
             </div>
             <p class="device-count">
-               Подключено <span x-text="deviceCount"></span>
-              <span x-show="deviceLimit > 0">
-                из <span x-text="deviceLimit"></span></span>
-              {%- if page_state == "limited" %}&nbsp;— лимит устройств достигнут{% endif %}
+              Подключено <span x-text="activeDeviceCount"></span><span x-show="deviceLimit > 0">
+                из <span x-text="deviceLimit"></span></span><span
+                x-show="isDeviceLimitReached"
+              >&nbsp;— лимит устройств <span x-text="activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'"></span></span>
             </p>
           </div>
     
@@ -882,7 +921,7 @@ get alternativeApps() {
                 {%- elif page_state == "expired" -%}
                   Оплатите подписку, чтобы подключить устройство
                 {%- else -%}
-                  {%- if has_cabinet %}Удалите устройство или увеличьте лимит в&nbsp;личном кабинете{% else %}Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое{% endif -%}
+                  {%- if has_cabinet %}Освободите место во вкладке «Устройства» или увеличьте лимит в&nbsp;личном кабинете.{% else %}Освободите место во вкладке «Устройства».{% endif %} Затем добавьте или обновите подписку в&nbsp;VPN-приложении
                 {%- endif -%}
               </p>
               {{ main_action(page_state) }}
@@ -1063,67 +1102,80 @@ get alternativeApps() {
                 <dd x-text="termText"></dd>
                 <dt>Устройства</dt>
                 {# живой счётчик: после удаления устройства обновляется без перезагрузки #}
-                <dd x-text="deviceLimit > 0 ? `${deviceCount} из ${deviceLimit}` : deviceCount">{% if user.device_limit %}{{ devices|length }} из {{ user.device_limit }}{% else %}{{ devices|length }}{% endif %}</dd>
+                {% set active_count = devices | selectattr("status", "equalto", "active") | list | length %}
+                <dd x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount">{{ active_count }}{% if user.device_limit %} из {{ user.device_limit }}{% endif %}</dd>
               </dl>
             </div>
-            {% if page_state in ("expired", "revoked") %}{{ state_card }}{% endif %}
+            {% if page_state in ("expired", "revoked") %}{{ info_card(page_state) }}{% endif %}
           </main>
     
           <main x-show="currentPage === 'devices'" :class="{ 'main--centered': deviceCount === 0 }">
-            <div class="devices-list" x-show="devices.length > 0">
-              <template x-for="device in devices" :key="device.id">
-                <div class="device-card">
-                  <div class="device-card__left">
-                    <div class="device-card__icon">
-                      <template x-if="isPcOs(device.device_os)">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                          <rect x="2" y="17" width="20" height="3" rx="1" stroke-width="2"/>
-                          <rect x="3" y="5" width="18" height="12" rx="1" stroke-width="2"/>
-                          <path d="M14 6L10 6" stroke-width="2" stroke-linecap="round"/>
-                        </svg>
-                      </template>
-                      <template x-if="!isPcOs(device.device_os)">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                          <rect x="6" y="2" width="12" height="20" rx="3" stroke-width="2"/>
-                          <path d="M14 3L10 3" stroke-width="2" stroke-linecap="round"/>
-                        </svg>
-                      </template>
-                    </div>
+            <div class="device-groups" x-show="deviceCount > 0">
+              <template x-for="group in deviceGroups" :key="group.status">
+                <section class="device-group">
+                  <template x-if="group.status === 'limited'">
+                    <header class="device-group__header">
+                      <h3 class="device-group__title" x-text="`${isDeviceLimitReached ? 'Сверх лимита' : 'Без доступа к VPN'} · ${group.devices.length}`"></h3>
+                      {% if page_state not in ("revoked", "expired") %}
+                      <p class="device-group__hint" x-text="deviceAccessHint"></p>
+                      {% endif %}
+                    </header>
+                  </template>
+                  <div class="devices-list">
+                    <template x-for="device in group.devices" :key="device.id">
+                      <div class="device-card">
+                        <div class="device-card__left">
+                          <div class="device-card__icon">
+                            <template x-if="isPcOs(device.device_os)">
+                              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                <rect x="2" y="17" width="20" height="3" rx="1" stroke-width="2"/>
+                                <rect x="3" y="5" width="18" height="12" rx="1" stroke-width="2"/>
+                                <path d="M14 6L10 6" stroke-width="2" stroke-linecap="round"/>
+                              </svg>
+                            </template>
+                            <template x-if="!isPcOs(device.device_os)">
+                              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                <rect x="6" y="2" width="12" height="20" rx="3" stroke-width="2"/>
+                                <path d="M14 3L10 3" stroke-width="2" stroke-linecap="round"/>
+                              </svg>
+                            </template>
+                          </div>
 
-                    <div class="device-card__info">
-                      <div class="device-card__name" x-text="device.device_model"></div>
+                          <div class="device-card__info">
+                            <div class="device-card__name" x-text="device.device_model"></div>
 
-                      <div class="device-card__os">
-                          <span x-text="device.device_os"></span>
-                          <template x-if="device.user_agent">
-                              <span x-text="' • ' + formatUserAgent(device.user_agent)"></span>
-                          </template>
-                          <template x-if="!device.user_agent">
-                              <span x-text="' • Неизвестно'"></span>
-                          </template>
+                            <div class="device-card__os" :class="{ 'device-card__os--limited': group.status === 'limited' }">
+                              <span x-text="device.device_os"></span>
+                              <span x-show="device.user_agent" x-text="device.user_agent ? ' · ' + formatUserAgent(device.user_agent) : ''"></span>
+                              <span class="device-card__limit-notice" x-show="group.status === 'limited'"> · Без доступа к VPN</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {# ключ устарел / подписка истекла — сервер удаление отклоняет (403), кнопку не показываем #}
+                        {% if page_state not in ("revoked", "expired") %}
+                        <button
+                          type="button"
+                          class="device-card__delete"
+                          title="Удалить устройство"
+                          :aria-label="`Удалить устройство ${device.device_model}`"
+                          :disabled="revokingId === device.id"
+                          @click="openRevokeModal(device)"
+                        >
+                          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                            <path d="M7 7L12 12M12 12L17 17M12 12L7 17M12 12L17 7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" />
+                          </svg>
+                        </button>
+                        {% endif %}
                       </div>
-                    </div>
+                    </template>
                   </div>
-    
-                  {# ключ устарел / подписка истекла — сервер удаление отклоняет (403), кнопку не показываем #}
-                  {% if page_state not in ("revoked", "expired") %}
-                  <button
-                    type="button"
-                    class="device-card__delete"
-                    title="Удалить устройство"
-                    :disabled="revokingId === device.id"
-                    @click="openRevokeModal(device)"
-                  >
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                      <path d="M7 7L12 12M12 12L17 17M12 12L7 17M12 12L17 7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" />
-                    </svg>
-                  </button>
-                  {% endif %}
-                </div>
+                </section>
               </template>
-
             </div>
-            {% if page_state == "limited" %}{{ state_card }}{% endif %}
+            {% if page_state == "limited" or (not page_state and devices | selectattr("status", "equalto", "limited") | first) %}
+              {{ info_card("devices") }}
+            {% endif %}
     
             <div class="empty-devices" x-show="devices.length === 0">
               <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">

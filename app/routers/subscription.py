@@ -35,6 +35,7 @@ from app.subscription.subscription_service import (
 )
 from app.subscription.torrent_context_builder import build_torrent_context
 from app.subscription.user_info import (
+    get_empty_subscription_user,
     get_subscription_user_info,
     get_user_note,
     resolve_device_limit_subscription_state,
@@ -118,6 +119,16 @@ def resolve_subscription_context(token: str, db: Session):
     return dbuser, revoked, sub.get("created_at")
 
 
+def _resolve_render_user(token: str, db: Session) -> tuple[User | None, bool]:
+    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    if dbuser is not None and not is_revoked:
+        try:
+            crud.backfill_validated_subscription_token(db, dbuser)
+        except crud.SubscriptionChanged:
+            is_revoked = True
+    return dbuser, is_revoked
+
+
 def _update_user_sub_bg(user_id: int, user_agent: str) -> None:
     """
     Фоновый апдейт users.sub_updated_at / sub_last_user_agent.
@@ -175,20 +186,25 @@ def build_render_context(
     # NPVPN-2148: IP устройства для панели. Снимок реестра нод — джобы меняют словарь в других потоках.
     node_addresses = {node.address for node in list(xray.nodes.values())}
     client_ip = device_ip(get_client_ip(request), node_addresses)
-    user, device_limited, device_limited_hard, unsupported_blocks = resolve_device_limit_subscription_state(
-        user,
-        db,
-        dbuser,
-        is_revoked,
-        is_expired,
-        bot_settings,
-        user_agent=user_agent,
-        x_hwid=x_hwid,
-        x_device_os=x_device_os,
-        x_ver_os=x_ver_os,
-        x_device_model=x_device_model,
-        client_ip=client_ip,
-    )
+    try:
+        user, device_limited, device_limited_hard, unsupported_blocks = resolve_device_limit_subscription_state(
+            user,
+            db,
+            dbuser,
+            is_revoked,
+            is_expired,
+            bot_settings,
+            user_agent=user_agent,
+            x_hwid=x_hwid,
+            x_device_os=x_device_os,
+            x_ver_os=x_ver_os,
+            x_device_model=x_device_model,
+            client_ip=client_ip,
+        )
+    except crud.SubscriptionChanged:
+        is_revoked = True
+        user = get_empty_subscription_user(user)
+        device_limited = device_limited_hard = unsupported_blocks = False
     # Хосты заблокированной БС-ноды (матч по связям host→nodes) остаются в подписке на
     # своих местах, но рендерятся как мёртвые заглушки (см. generate_subscription).
     bs = build_bs_context(db, dbuser, is_revoked=is_revoked, is_expired=is_expired, bot_settings=bot_settings)
@@ -316,12 +332,10 @@ def user_subscription(
     # Checkout runs in the handler worker, rather than a separate dependency turn.
     checkout_db_connection(db)
     # 1) Валидация токена и подготовка user/settings.
-    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    dbuser, is_revoked = _resolve_render_user(token, db)
     if not dbuser:
         return render_not_found(request, db, token)
-    crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
-    is_limited = not is_revoked and not is_expired and crud.is_device_limit_reached(db, dbuser)
 
     accept_header = request.headers.get("Accept", "")
     if "text/html" in accept_header:
@@ -331,7 +345,7 @@ def user_subscription(
             return HTMLResponse(render_template("revoked.html", html_context))
         if is_expired:
             return HTMLResponse(render_template("expired.html", html_context))
-        if is_limited:
+        if crud.is_device_limit_reached(db, dbuser):
             return HTMLResponse(render_template("limited.html", html_context))
         return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
 
@@ -357,8 +371,8 @@ def user_subscription(
     )
 
     # 3) Фоновый апдейт sub_updated_at / sub_last_user_agent — только на этом эндпоинте.
-    if not is_revoked and not is_expired:
-        background_tasks.add_task(_update_user_sub_bg, dbuser.id, user_agent)
+    if not ctx.is_revoked and not is_expired:
+        background_tasks.add_task(_update_user_sub_bg, ctx.user_id, user_agent)
 
     # 4) Выбор плана рендера по User-Agent и возврат ответа.
     plan = resolve_subscription_plan_by_user_agent(
@@ -389,10 +403,13 @@ def revoke_subscription_device(
         raise HTTPException(status_code=403, detail="Subscription is not active")
 
     dbdevice = crud.get_user_device(db, dbuser, device_id)
-    if not dbdevice or dbdevice.status != "active":
-        raise HTTPException(status_code=404, detail="Active device not found")
+    if not dbdevice:
+        raise HTTPException(status_code=404, detail="Device not found")
 
-    crud.revoke_user_device(db, dbdevice)
+    try:
+        crud.unlink_user_device(db, dbdevice, subscription_owner=dbuser)
+    except crud.SubscriptionChanged as error:
+        raise HTTPException(status_code=403, detail="Subscription is not active") from error
 
     return Response(status_code=204)
 
@@ -404,7 +421,7 @@ def user_subscription_info(
 ):
     """Retrieves detailed information about the user's subscription."""
     data = SubscriptionUserResponse.model_validate(dbuser)
-    data.devices_used = crud.count_user_devices(db, cast(User, dbuser))
+    data.devices_used = crud.count_active_devices(db, cast(User, dbuser))
     return data
 
 
@@ -448,10 +465,9 @@ def user_subscription_with_client_type(
         # Опечатка в типе клиента — тот же тупик, что и неверный токен
         return render_not_found(request, db, token)
 
-    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    dbuser, is_revoked = _resolve_render_user(token, db)
     if not dbuser:
         return render_not_found(request, db, token)
-    crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
     user: UserResponse = UserResponse.model_validate(dbuser)
     bot_settings = resolve_bot_settings(dbuser)

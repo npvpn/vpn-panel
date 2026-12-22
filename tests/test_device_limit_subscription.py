@@ -7,7 +7,8 @@ import types
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -19,6 +20,7 @@ _share_stub = types.ModuleType("app.subscription.share")
 _share_stub.generate_v2ray_links = lambda *args, **kwargs: []
 sys.modules.setdefault("app.subscription.share", _share_stub)
 
+from app.db import crud  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.crud import (  # noqa: E402
     UNKNOWN_DEVICE_HWID,
@@ -59,7 +61,7 @@ class FakeSubUser:
 def db():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
-    with Session(engine) as session:
+    with Session(engine, autoflush=False) as session:
         session.add(User(id=USER_ID, username="limit_user", created_at=datetime.utcnow(), device_limit=4))
         session.commit()
         yield session
@@ -84,14 +86,16 @@ def _add_device(db: Session, hwid: str, *, minutes: int, status: str = "active")
     return device
 
 
-def _resolve(db: Session, dbuser: User, hwid: str | None, *, hard_mode: bool):
+def _resolve(
+    db: Session, dbuser: User, hwid: str | None, *, hard_mode: bool, is_revoked: bool = False, is_expired: bool = False
+):
     user = FakeSubUser()
     return resolve_device_limit_subscription_state(
         user,
         db,
         dbuser,
-        False,
-        False,
+        is_revoked,
+        is_expired,
         {"sub_device_limit_hard_mode": hard_mode},
         user_agent="Happ/1.0/Android",
         x_hwid=hwid,
@@ -153,7 +157,7 @@ def test_new_hwid_at_limit_soft_adds_overlay(db):
     assert (limited, hard, unsupported) == (True, False, False)
     assert user.proxies
     assert count_user_devices(db, dbuser) == 5
-    assert get_user_device_by_hwid(db, dbuser, "hwid-new") is not None
+    assert get_user_device_by_hwid(db, dbuser, "hwid-new").status == "active"
 
 
 def test_new_hwid_at_limit_hard_registers_and_blocks(db):
@@ -164,17 +168,21 @@ def test_new_hwid_at_limit_hard_registers_and_blocks(db):
     assert (limited, hard, unsupported) == (True, True, False)
     assert user.proxies == {}
     assert count_user_devices(db, dbuser) == 5
-    assert get_user_device_by_hwid(db, dbuser, "hwid-new") is not None
+    device = get_user_device_by_hwid(db, dbuser, "hwid-new")
+    first_seen = device.first_seen
+    assert device.status == "limited"
     user, limited, hard, unsupported = _resolve(db, dbuser, "hwid-new", hard_mode=True)
     assert (limited, hard, unsupported) == (True, True, False)
     assert user.proxies == {}
     assert count_user_devices(db, dbuser) == 5
+    assert (device.status, device.first_seen) == ("limited", first_seen)
     first_device = get_user_device_by_hwid(db, dbuser, "hwid-0")
     first_device.status = "revoked"
     db.commit()
     user, limited, hard, unsupported = _resolve(db, dbuser, "hwid-new", hard_mode=True)
     assert (limited, hard, unsupported) == (False, False, False)
     assert user.proxies
+    assert (device.status, device.first_seen) == ("active", first_seen)
 
 
 def test_no_device_limit_adds_and_not_limited(db):
@@ -261,6 +269,76 @@ def test_unknown_device_stores_and_updates_client_ip(db):
     assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID).last_ip == "1.1.1.1"
 
 
+@pytest.mark.parametrize("hard_mode", [False, True])
+@pytest.mark.parametrize("limit", [1, None])
+def test_unlinked_unknown_device_accepts_new_client_when_slot_free(db, hard_mode, limit):
+    """После отвязки другое приложение без HWID может занять место, старое его не перехватит."""
+    owner = _user(db)
+    owner.device_limit = limit
+    db.commit()
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, owner, UNKNOWN_DEVICE_HWID)
+    identity = device.id, device.first_seen
+    crud.unlink_user_device(db, device)
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert not unsupported and not over and not blocked and user.proxies
+    assert (device.id, device.first_seen) == identity
+    assert (device.status, device.user_agent) == ("active", "Happ/1.0/Android")
+    assert count_user_devices(db, owner) == 1
+    assert (device.device_model, device.last_ip) == ("Pixel", None)
+
+    assert _register(db, None, "1.1.1.1", user_agent="OldApp/1", hard_mode=hard_mode) == (False, True)
+    assert device.user_agent == "Happ/1.0/Android"
+
+
+@pytest.mark.parametrize("hard_mode", [False, True])
+def test_unlinked_unknown_device_cannot_be_replaced_until_a_slot_is_free(db, hard_mode):
+    """При полном лимите новый клиент получает заглушку, но не присваивает запись старого."""
+    owner = _user(db)
+    owner.device_limit = 1
+    db.commit()
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, owner, UNKNOWN_DEVICE_HWID)
+    crud.unlink_user_device(db, device)
+    keeper = _add_device(db, "phone", minutes=0)
+    before = device.user_agent, device.last_ip, device.last_seen, device.linked_at
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert (over, blocked, unsupported) == (True, True, False)
+    assert not user.proxies and device.status == "unlinked" and keeper.status == "active"
+    assert (device.user_agent, device.last_ip, device.last_seen, device.linked_at) == before
+
+    crud.unlink_user_device(db, keeper)
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=hard_mode)
+    assert not unsupported and not over and not blocked and user.proxies
+    assert (device.status, device.user_agent) == ("active", "Happ/1.0/Android")
+
+
+def test_unlinked_unknown_device_does_not_replace_known_agent_with_empty_value(db):
+    """Пустой заголовок не должен восстановить запись с чужим User-Agent."""
+    _register(db, None, "8.8.8.8", user_agent="OldApp/1")
+    device = get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID)
+    crud.unlink_user_device(db, device)
+
+    assert _register(db, None, "1.1.1.1", user_agent=" ") == (False, True)
+    assert (device.status, device.user_agent) == ("unlinked", "OldApp/1")
+
+
+@pytest.mark.parametrize("status", ["active", "limited"])
+def test_other_unknown_status_still_rejects_different_user_agent(db, status):
+    """Другое приложение без HWID не может перехватить действующую привязку."""
+    owner = _user(db)
+    device = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=0, status=status)
+    device.user_agent = "OldApp/1"
+    db.commit()
+
+    user, over, blocked, unsupported = _resolve(db, owner, None, hard_mode=True)
+    assert (over, blocked, unsupported) == (False, False, True)
+    assert not user.proxies
+    assert (device.status, device.user_agent) == (status, "OldApp/1")
+
+
 def test_rejected_unknown_device_keeps_ip(db):
     # unknown-устройство с другим user-agent отклоняется — IP не трогаем.
     _register(db, None, "8.8.8.8", user_agent="Happ/1.0")
@@ -334,4 +412,227 @@ def test_new_unknown_device_at_limit_hard_registers_and_blocks(db):
     user, limited, hard, unsupported = _resolve(db, _user(db), None, hard_mode=True)
     assert (limited, hard, unsupported) == (True, True, False)
     assert user.proxies == {}
-    assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID) is not None
+    assert get_user_device_by_hwid(db, _user(db), UNKNOWN_DEVICE_HWID).status == "limited"
+
+
+@pytest.mark.parametrize(
+    ("limit", "hard_mode", "over_limit"), [(4, False, True), (5, True, False), (None, True, False)]
+)
+def test_limited_recovers_when_servers_are_available(db, limit, hard_mode, over_limit):
+    """После роста/отключения лимита или перехода в мягкий режим возвращаются серверы."""
+    for i in range(4):
+        _add_device(db, f"hwid-{i}", minutes=i)
+    device = _add_device(db, "recover", minutes=5, status="limited")
+    dbuser = _user(db)
+    dbuser.device_limit = limit
+    db.commit()
+
+    user, limited, hard, unsupported = _resolve(db, dbuser, "recover", hard_mode=hard_mode)
+
+    assert (limited, hard, unsupported) == (over_limit, False, False)
+    assert user.proxies
+    assert device.status == "active"
+
+
+@pytest.mark.parametrize("hard_mode", [False, True])
+def test_unlinked_does_not_displace_replacement_or_return_on_repeated_refresh(db, hard_mode):
+    owner = _user(db)
+    owner.device_limit = 3
+    db.commit()
+    removed = _add_device(db, "oldest", minutes=0, status="unlinked")
+    identity = removed.id, removed.first_seen
+    for i in range(2):
+        _add_device(db, f"existing-{i}", minutes=i + 1)
+    _resolve(db, owner, "replacement", hard_mode=hard_mode)
+
+    for _ in range(2):
+        user, over, blocked, unsupported = _resolve(db, owner, "oldest", hard_mode=hard_mode)
+        assert (over, blocked, unsupported) == (True, True, False)
+        assert not user.proxies
+        assert removed.status == "unlinked"
+        assert count_user_devices(db, owner) == 3
+    assert (removed.id, removed.first_seen) == identity
+    user, over, blocked, _ = _resolve(db, owner, "replacement", hard_mode=hard_mode)
+    assert user.proxies and not over and not blocked
+
+
+@pytest.mark.parametrize("first", ["limited", "unlinked", "new"])
+def test_first_request_claims_vacancy_without_reservation(db, first):
+    owner = _user(db)
+    owner.device_limit = 1
+    db.commit()
+    for i, status in enumerate(("limited", "unlinked")):
+        _add_device(db, status, minutes=i, status=status)
+    assert count_user_devices(db, owner) == 1
+    assert not crud.is_device_limit_reached(db, owner)
+    user, over, blocked, _ = _resolve(db, owner, first, hard_mode=True)
+    assert user.proxies and not over and not blocked
+    for name in ("limited", "unlinked", "new"):
+        if name != first:
+            user, over, blocked, _ = _resolve(db, owner, name, hard_mode=True)
+            assert not user.proxies and over and blocked
+            assert get_user_device_by_hwid(db, owner, name).status == ("unlinked" if name == "unlinked" else "limited")
+    assert get_user_device_by_hwid(db, owner, first).status == "active"
+
+
+@pytest.mark.parametrize("limit", [None, 0, 2])
+def test_rebinding_preserves_history_but_has_last_priority_on_downgrade(db, limit):
+    owner = _user(db)
+    owner.device_limit = limit
+    db.commit()
+    returning = _add_device(db, "returning", minutes=0, status="unlinked")
+    identity = returning.id, returning.first_seen
+    keeper = _add_device(db, "keeper", minutes=1)
+    user, over, blocked, _ = _resolve(db, owner, "returning", hard_mode=True)
+    assert user.proxies and not over and not blocked
+    assert (returning.id, returning.first_seen, returning.status) == (*identity, "active")
+    _resolve(db, owner, "keeper", hard_mode=True)
+    owner.device_limit = 1
+    db.commit()
+    assert is_device_within_limit(db, owner, keeper)
+    assert not is_device_within_limit(db, owner, returning)
+    assert _resolve(db, owner, "returning", hard_mode=True)[2]
+    assert (returning.status, keeper.status) == ("limited", "active")
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_revoked_on_valid_link_cannot_evict_active_device(db, hard):
+    owner = _user(db)
+    owner.device_limit = 1
+    db.commit()
+    returning = _add_device(db, "returning", minutes=0, status="revoked")
+    original_identity = returning.id, returning.first_seen
+    newer = _add_device(db, "newer", minutes=1)
+    user, over, blocked, unsupported = _resolve(db, owner, "returning", hard_mode=hard)
+    assert (over, blocked, unsupported) == (True, hard, False)
+    assert bool(user.proxies) != hard
+    assert (returning.id, returning.first_seen) == original_identity
+    assert returning.status == ("limited" if hard else "active")
+    assert not _resolve(db, owner, "newer", hard_mode=True)[2]
+    assert newer.status == "active"
+
+
+def test_hard_refresh_commits_status_and_metadata_together(db):
+    """Единственный commit обновляет метаданные и сразу сохраняет итоговый limited."""
+    for i in range(4):
+        _add_device(db, f"hwid-{i}", minutes=i)
+    commits = []
+    event.listen(db, "after_commit", lambda _session: commits.append(True))
+
+    assert _register(db, "hard", "8.8.8.8", hard_mode=True) == (True, False)
+
+    assert commits == [True]
+    device = get_user_device_by_hwid(db, _user(db), "hard")
+    assert (device.status, device.last_ip) == ("limited", "8.8.8.8")
+
+
+@pytest.mark.parametrize(("is_revoked", "is_expired"), [(True, False), (False, True)])
+def test_other_subscription_blocks_leave_registered_device_unchanged(db, is_revoked, is_expired):
+    """Заглушки по сроку и отзыву подписки не меняют запись устройства."""
+    for i in range(4):
+        _add_device(db, f"hwid-{i}", minutes=i)
+    device = _add_device(db, "existing-extra", minutes=5)
+    last_seen = device.last_seen
+
+    user, limited, hard, unsupported = _resolve(
+        db, _user(db), device.hwid, hard_mode=True, is_revoked=is_revoked, is_expired=is_expired
+    )
+
+    assert not user.proxies
+    assert (limited, hard, unsupported) == (False, False, False)
+    assert (device.status, device.last_seen, device.user_agent) == ("active", last_seen, None)
+
+
+def _simulate_stale_device_lookup(monkeypatch):
+    lookup = crud._locked_device_by_hwid
+    first_lookup = True
+
+    def stale_lookup(db, dbuser, hwid):
+        nonlocal first_lookup
+        if first_lookup:
+            first_lookup = False
+            return None
+        return lookup(db, dbuser, hwid)
+
+    monkeypatch.setattr(crud, "_locked_device_by_hwid", stale_lookup)
+
+
+@pytest.mark.parametrize("incoming_ua", ["Happ/1.0", "v2rayNG/1.8"])
+def test_unknown_device_unique_conflict_rechecks_winner_ua(db, monkeypatch, incoming_ua):
+    """Вставка встречает реальный UNIQUE-конфликт, затем UA сверяется с победителем."""
+    for i in range(4):
+        _add_device(db, f"hwid-{i}", minutes=i)
+    winner = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=5, status="limited")
+    winner.user_agent = "Happ/1.0"
+    winner.last_ip = "8.8.8.8"
+    db.commit()
+    original_last_seen = winner.last_seen
+    _simulate_stale_device_lookup(monkeypatch)
+
+    outcome = _register(db, None, "1.1.1.1", user_agent=incoming_ua, hard_mode=True)
+
+    if incoming_ua == "Happ/1.0":
+        assert outcome == (True, False)
+        assert (winner.status, winner.last_ip) == ("limited", "1.1.1.1")
+    else:
+        assert outcome == (False, True)
+        assert (winner.status, winner.last_ip, winner.last_seen) == ("limited", "8.8.8.8", original_last_seen)
+    assert winner.user_agent == "Happ/1.0"
+
+
+def test_registration_does_not_mask_unrelated_integrity_error(db, monkeypatch):
+    """Победившая строка не превращает постороннюю ошибку целостности в регистрацию."""
+    _add_device(db, UNKNOWN_DEVICE_HWID, minutes=0)
+    db.execute(
+        text(
+            "CREATE TRIGGER cannot_register BEFORE INSERT ON user_devices "
+            "BEGIN SELECT RAISE(ABORT, 'unrelated constraint'); END"
+        )
+    )
+    db.commit()
+    _simulate_stale_device_lookup(monkeypatch)
+
+    with pytest.raises(IntegrityError, match="unrelated constraint"):
+        _register(db, None, "8.8.8.8", hard_mode=True)
+
+
+@pytest.mark.parametrize("code", [1213, 1205])
+def test_registration_retries_only_deadlocks(db, monkeypatch, code):
+    """Повтор после deadlock заново берёт блокировку, прочие ошибки передаются вызывающему."""
+    from sqlalchemy.exc import OperationalError
+
+    lock = crud._lock_device_owner
+    calls = []
+
+    def fail_once(session, user):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OperationalError("lock", {}, Exception(code, "failure"))
+        lock(session, user)
+
+    monkeypatch.setattr(crud, "_lock_device_owner", fail_once)
+    if code == 1213:
+        assert _register(db, "retry-device", "8.8.8.8", hard_mode=True) == (True, False)
+        assert len(calls) == 2
+    else:
+        with pytest.raises(OperationalError):
+            _register(db, "retry-device", "8.8.8.8", hard_mode=True)
+        assert len(calls) == 1
+
+
+def test_registration_cannot_restore_an_old_link_after_concurrent_reset(db):
+    user = _user(db)
+    _add_device(db, "phone", minutes=0, status="revoked")
+    user.subscription_token = "old-generation"
+    db.commit()
+    assert user.subscription_token == "old-generation"
+    with Session(db.get_bind()) as other:
+        current = _user(other)
+        current.sub_revoked_at = datetime.utcnow()
+        current.subscription_token = "new-generation"
+        other.commit()
+
+    with pytest.raises(crud.SubscriptionChanged):
+        _resolve(db, user, "phone", hard_mode=True)
+    with Session(db.get_bind()) as fresh:
+        assert get_user_device_by_hwid(fresh, _user(fresh), "phone").status == "revoked"

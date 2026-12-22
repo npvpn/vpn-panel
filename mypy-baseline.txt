@@ -264,7 +264,6 @@ app/routers/user.py:0: error: Need type annotation for "SYNC_PROGRESS" (hint: "S
 app/routers/user.py:0: error: Argument "user_id" to "user_created" has incompatible type "Column[int]"; expected "int"  [arg-type]
 app/routers/user.py:0: error: Argument 2 to "ensure_subscription_token" has incompatible type "UserResponse"; expected "User"  [arg-type]
 app/routers/user.py:0: error: Argument 2 to "get_user_devices" has incompatible type "UserResponse"; expected "User"  [arg-type]
-app/routers/user.py:0: error: Argument 2 to "count_user_devices" has incompatible type "UserResponse"; expected "User"  [arg-type]
 app/routers/user.py:0: error: Argument 2 to "create_user_device" has incompatible type "UserResponse"; expected "User"  [arg-type]
 app/routers/user.py:0: error: Argument 2 to "get_user_device" has incompatible type "UserResponse"; expected "User"  [arg-type]
 app/routers/user.py:0: error: Argument 2 to "get_user_device_by_hwid" has incompatible type "UserResponse"; expected "User"  [arg-type]

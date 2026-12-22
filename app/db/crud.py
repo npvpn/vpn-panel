@@ -2,17 +2,18 @@
 Functions for managing proxy hosts, users, user templates, nodes, and administrative tasks.
 """
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from threading import Lock
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 from uuid import UUID
 
 from sqlalchemy import Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Query, Session, joinedload, selectinload
 from sqlalchemy.sql.functions import coalesce
 
@@ -1214,41 +1215,39 @@ def get_user_devices(db: Session, dbuser: User) -> list[UserDevice]:
 UNKNOWN_DEVICE_HWID = "Неизвестное устройство"
 
 
-def get_user_active_devices(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.last_seen.desc())
-        .all()
+def _registered_devices(db: Session, dbuser: User) -> Query[UserDevice]:
+    return db.query(UserDevice).filter(
+        UserDevice.user_id == dbuser.id,
+        UserDevice.status.in_(("active", "limited")),
     )
 
 
-def get_user_active_devices_by_first_seen(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.first_seen.asc(), UserDevice.id.asc())
-        .all()
-    )
+def get_user_registered_devices(db: Session, dbuser: User) -> list[UserDevice]:
+    return _registered_devices(db, dbuser).order_by(UserDevice.last_seen.desc()).all()
 
 
-def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | None) -> bool:
-    """True if the device is among the first N active by first_seen (then id)."""
+def _active_devices(db: Session, dbuser: User) -> Query[UserDevice]:
+    return db.query(UserDevice).filter(UserDevice.user_id == dbuser.id, UserDevice.status == "active")
+
+
+def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | None, *, lock: bool = False) -> bool:
+    """Only active devices hold slots. A returning device can take a vacancy, never an incumbent's slot."""
     limit = dbuser.device_limit
     if not limit:
         return True
     if dbdevice is None:
         return False
-    for index, device in enumerate(get_user_active_devices_by_first_seen(db, dbuser)):
-        if device.id == dbdevice.id:
-            return index < int(limit)
-    return False
+    occupied = (
+        _active_devices(db, dbuser)
+        .with_entities(UserDevice.id)
+        .order_by(func.coalesce(UserDevice.linked_at, UserDevice.first_seen), UserDevice.id)
+        .limit(max(0, int(limit)))
+    )
+    if lock:
+        # MySQL must read the winner of any previous registration, even in REPEATABLE READ.
+        occupied = occupied.with_for_update()
+    slots = occupied.all()
+    return len(slots) < int(limit) or any(device_id == dbdevice.id for (device_id,) in slots)
 
 
 def get_user_device(db: Session, dbuser: User, device_id: int) -> UserDevice | None:
@@ -1260,15 +1259,12 @@ def get_user_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice 
 
 
 def count_user_devices(db: Session, dbuser: User) -> int:
-    return (
-        db.query(func.count(UserDevice.id))
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            or_(UserDevice.status.is_(None), UserDevice.status != "revoked"),
-        )
-        .scalar()
-        or 0
-    )
+    """Number of visible bindings, including devices receiving a limit stub."""
+    return _registered_devices(db, dbuser).count()
+
+
+def count_active_devices(db: Session, dbuser: User) -> int:
+    return _active_devices(db, dbuser).count()
 
 
 def is_device_limit_reached(db: Session, dbuser: User) -> bool:
@@ -1276,32 +1272,125 @@ def is_device_limit_reached(db: Session, dbuser: User) -> bool:
     limit = dbuser.device_limit
     if not limit:
         return False
-    return count_user_devices(db, dbuser) >= int(limit)
+    return count_active_devices(db, dbuser) >= int(limit)
 
 
 def is_device_limit_exceeded(db: Session, dbuser: User) -> bool:
-    """True when active devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
+    """True when registered devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
     limit = dbuser.device_limit
     if not limit:
         return False
     return count_user_devices(db, dbuser) > int(limit)
 
 
-def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate) -> UserDevice:
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=device.hwid,
-        device_os=device.device_os,
-        ver_os=device.ver_os,
-        device_model=device.device_model,
-        user_agent=device.user_agent,
-        status="active",
+class UserDeviceAlreadyExistsError(Exception):
+    pass
+
+
+class UserDeviceLimitReachedError(Exception):
+    pass
+
+
+def _is_device_hwid_conflict(error: IntegrityError) -> bool:
+    original = error.orig
+    if original is not None and len(original.args) >= 2 and original.args[0] == 1062:  # MySQL ER_DUP_ENTRY
+        key = str(original.args[1]).rsplit(" for key ", 1)[-1].strip("'\x60").rsplit(".", 1)[-1]
+        return key == "uq_user_devices_user_id_hwid"
+    return str(original) == "UNIQUE constraint failed: user_devices.user_id, user_devices.hwid"
+
+
+def _lock_device_owner(db: Session, dbuser: User) -> None:
+    # Locking reads bypass an earlier REPEATABLE READ snapshot from authentication.
+    db.query(User).filter(User.id == dbuser.id).populate_existing().with_for_update().one()
+
+
+class SubscriptionChanged(Exception):
+    """The subscription was reset between validating its link and locking the owner."""
+
+
+class _LinkGeneration(NamedTuple):
+    revoked_at: datetime | None
+    token: str | None
+
+    @classmethod
+    def capture(cls, user: User) -> "_LinkGeneration":
+        return cls(cast(datetime | None, user.sub_revoked_at), cast(str | None, user.subscription_token))
+
+    def lock_and_check(self, db: Session, user: User) -> None:
+        _lock_device_owner(db, user)
+        self.check(db, user)
+
+    def check(self, db: Session, user: User) -> None:
+        current = self.capture(user)
+        # A first token backfill without a reset does not invalidate legacy links.
+        if current.revoked_at is not None and current != self:
+            db.rollback()
+            raise SubscriptionChanged
+
+
+def _locked_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice | None:
+    return (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == dbuser.id, UserDevice.hwid == hwid)
+        .populate_existing()
+        .with_for_update()
+        .first()
     )
-    db.add(dbdevice)
+
+
+_DeviceResult = TypeVar("_DeviceResult")
+
+
+def _run_device_transaction(db: Session, operation: Callable[[], _DeviceResult]) -> _DeviceResult:
+    for attempt in range(3):
+        try:
+            return operation()
+        except OperationalError as error:
+            if not error.orig.args or error.orig.args[0] != 1213:
+                raise
+            db.rollback()
+            if attempt == 2:
+                raise
+    raise AssertionError("unreachable")
+
+
+def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool = False) -> UserDevice:
+    return _run_device_transaction(db, lambda: _create_user_device(db, dbuser, device, hard_mode=hard_mode))
+
+
+def _create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool) -> UserDevice:
+    _lock_device_owner(db, dbuser)
+    dbdevice = _locked_device_by_hwid(db, dbuser, device.hwid)
+    if dbdevice is not None and dbdevice.status not in ("revoked", "unlinked"):
+        raise UserDeviceAlreadyExistsError
+    must_have_slot = hard_mode or (dbdevice is not None and dbdevice.status == "unlinked")
+    if must_have_slot and dbuser.device_limit:
+        occupied = _active_devices(db, dbuser).with_entities(UserDevice.id).with_for_update().all()
+        if len(occupied) >= int(dbuser.device_limit):
+            raise UserDeviceLimitReachedError
+
+    metadata = device.model_dump(exclude={"hwid", "status"}, exclude_none=True)
+    if dbdevice is None:
+        dbdevice = UserDevice(
+            user_id=dbuser.id, hwid=device.hwid, status="active", linked_at=datetime.utcnow(), **metadata
+        )
+        db.add(dbdevice)
+    else:
+        reactivated = (
+            db.query(UserDevice)
+            .filter(UserDevice.id == dbdevice.id, UserDevice.status.in_(("unlinked", "revoked")))
+            .update({**metadata, "status": "active", "linked_at": datetime.utcnow()}, synchronize_session=False)
+        )
+        if not reactivated:
+            db.rollback()
+            raise UserDeviceAlreadyExistsError
+
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as error:
         db.rollback()
+        if _is_device_hwid_conflict(error):
+            raise UserDeviceAlreadyExistsError from error
         raise
     db.refresh(dbdevice)
     return dbdevice
@@ -1323,17 +1412,15 @@ def update_user_device(db: Session, dbdevice: UserDevice, device: UserDeviceUpda
     return dbdevice
 
 
-def delete_user_device(db: Session, dbdevice: UserDevice) -> None:
-    db.delete(dbdevice)
+def unlink_user_device(db: Session, dbdevice: UserDevice, *, subscription_owner: User | None = None) -> None:
+    if subscription_owner is not None:
+        _LinkGeneration.capture(subscription_owner).lock_and_check(db, subscription_owner)
+    (
+        db.query(UserDevice)
+        .filter(UserDevice.id == dbdevice.id, UserDevice.status.in_(("active", "limited")))
+        .update({"status": "unlinked", "last_seen": datetime.utcnow()}, synchronize_session=False)
+    )
     db.commit()
-
-
-def revoke_user_device(db: Session, dbdevice: UserDevice) -> UserDevice:
-    dbdevice.status = "revoked"
-    dbdevice.last_seen = datetime.utcnow()
-    db.commit()
-    db.refresh(dbdevice)
-    return dbdevice
 
 
 def _update_device_metadata(
@@ -1343,14 +1430,14 @@ def _update_device_metadata(
     device_model: str | None,
     user_agent: str | None,
     client_ip: str | None,
+    *,
+    replace_client: bool,
 ) -> None:
-    dbdevice.device_os = device_os or dbdevice.device_os
-    dbdevice.ver_os = ver_os or dbdevice.ver_os
-    dbdevice.device_model = device_model or dbdevice.device_model
+    dbdevice.device_os = device_os if replace_client else device_os or dbdevice.device_os
+    dbdevice.ver_os = ver_os if replace_client else ver_os or dbdevice.ver_os
+    dbdevice.device_model = device_model if replace_client else device_model or dbdevice.device_model
     dbdevice.user_agent = user_agent or dbdevice.user_agent
-    dbdevice.last_ip = client_ip or dbdevice.last_ip
-    if dbdevice.status == "revoked":
-        dbdevice.status = "active"
+    dbdevice.last_ip = client_ip if replace_client else client_ip or dbdevice.last_ip
     dbdevice.last_seen = datetime.utcnow()
 
 
@@ -1366,55 +1453,163 @@ def register_user_device(
     hard_mode: bool = False,
     client_ip: str | None = None,
 ) -> tuple[bool, bool]:
-    if not hwid:
-        dbdevice = get_user_device_by_hwid(db, dbuser, UNKNOWN_DEVICE_HWID)
-        if dbdevice:
-            if _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent):
-                _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-                db.commit()
-                return True, False
-            return False, True
+    """Return whether registration succeeded and whether the client is unsupported."""
+    result = register_subscription_device(
+        db, dbuser, hwid, device_os, ver_os, device_model, user_agent, hard_mode=hard_mode, client_ip=client_ip
+    )
+    return not result.unsupported, result.unsupported
+
+
+class DeviceRegistration(NamedTuple):
+    over_limit: bool = False
+    unsupported: bool = False
+    full_stub: bool = False
+
+
+def register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None = None,
+    read_only_auth: bool = False,
+) -> DeviceRegistration:
+    """Persist the binding and decide how to render this subscription in one transaction.
+
+    Only the subscription handler can release its read-only authentication snapshot.
+    Other callers may have flushed writes that must remain part of registration.
+    """
+    generation = _LinkGeneration.capture(dbuser)
+    refresh_user_id = None
+    if read_only_auth and db.get_bind().dialect.name == "mysql" and not db.in_nested_transaction():
+        refresh_user_id = dbuser.id
+        db.commit()
+    return _run_device_transaction(
+        db,
+        lambda: _register_subscription_device(
+            db,
+            dbuser,
+            hwid,
+            device_os,
+            ver_os,
+            device_model,
+            user_agent,
+            hard_mode=hard_mode,
+            client_ip=client_ip,
+            generation=generation,
+            refresh_user_id=refresh_user_id,
+        ),
+    )
+
+
+def _lock_unchanged_active_device(
+    db: Session, user: User, user_id: int, hwid: str, generation: _LinkGeneration, *, hard_mode: bool
+) -> tuple[UserDevice, bool] | None:
+    """Refresh an incumbent without contending with traffic updates on users."""
+    # Use the saved ID: reading expired user.id would start a REPEATABLE READ
+    # snapshot before the device lock, including on a deadlock retry.
+    device = (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == user_id, UserDevice.hwid == hwid, UserDevice.status == "active")
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if device is not None:
+        # A link reset also writes this device, so it cannot complete while we
+        # validate the generation and read the slot order without locking users.
+        db.refresh(user)
+        generation.check(db, user)
+        over_limit = not is_device_within_limit(db, user, device)
+        if not (hard_mode and over_limit):
+            return device, over_limit
+
+    # Release the row (or gap) before taking the owner lock for a state change.
+    db.rollback()
+    return None
+
+
+def _register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None,
+    generation: _LinkGeneration,
+    refresh_user_id: int | None,
+) -> DeviceRegistration:
+    lookup_hwid = hwid or UNKNOWN_DEVICE_HWID
+    incumbent = None
+    if refresh_user_id is not None:
+        incumbent = _lock_unchanged_active_device(
+            db, dbuser, refresh_user_id, lookup_hwid, generation, hard_mode=hard_mode
+        )
+    if incumbent is None:
+        generation.lock_and_check(db, dbuser)
+        dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+    else:
+        dbdevice, over_limit = incumbent
+    inserted = False
+    if dbdevice is None:
         dbdevice = UserDevice(
             user_id=dbuser.id,
-            hwid=UNKNOWN_DEVICE_HWID,
+            hwid=lookup_hwid,
             device_os=device_os,
             ver_os=ver_os,
             device_model=device_model,
             user_agent=user_agent,
             last_ip=client_ip,
-            status="active",
+            # Until admission this HWID holds no slot. No intermediate state is committed.
+            status="limited",
         )
         db.add(dbdevice)
         try:
-            db.commit()
-        except IntegrityError:
+            # Resolve a possible HWID conflict before assigning the slot.
+            db.flush()
+        except IntegrityError as error:
             db.rollback()
-            return True, False
-        return True, False
+            if not _is_device_hwid_conflict(error):
+                raise
+            generation.lock_and_check(db, dbuser)
+            dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+            if dbdevice is None:
+                raise
+        else:
+            inserted = True
 
-    dbdevice = get_user_device_by_hwid(db, dbuser, hwid)
-    if dbdevice:
-        _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-        db.commit()
-        return True, False
-
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=hwid,
-        device_os=device_os,
-        ver_os=ver_os,
-        device_model=device_model,
-        user_agent=user_agent,
-        last_ip=client_ip,
-        status="active",
+    different_client = (
+        not inserted and not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent)
     )
-    db.add(dbdevice)
-    try:
+    if different_client and (dbdevice.status not in ("unlinked", "revoked") or not (user_agent or "").strip()):
         db.commit()
-    except IntegrityError:
-        db.rollback()
-        return True, False
-    return True, False
+        return DeviceRegistration(unsupported=True)
+
+    if incumbent is None:
+        over_limit = not is_device_within_limit(db, dbuser, dbdevice, lock=True)
+    keep_unlinked = dbdevice.status == "unlinked" and over_limit
+    # An unlinked record retains the previous client until a slot is available.
+    if not inserted and not (different_client and keep_unlinked):
+        _update_device_metadata(
+            dbdevice, device_os, ver_os, device_model, user_agent, client_ip, replace_client=different_client
+        )
+    full_stub = over_limit and (hard_mode or keep_unlinked)
+    if not keep_unlinked:
+        if not full_stub and dbdevice.status != "active":
+            # The time of the first ever request remains part of the device history.
+            dbdevice.linked_at = datetime.utcnow()
+        dbdevice.status = "limited" if full_stub else "active"
+    db.commit()
+    return DeviceRegistration(over_limit=over_limit, full_stub=full_stub)
 
 
 def reset_user_data_usage(db: Session, dbuser: User) -> User:
@@ -1505,10 +1700,15 @@ def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     Args:
         db (Session): Database session.
         dbuser (User): The user object whose subscription is to be revoked.
+        commit: If False, the caller owns the transaction and must already hold the user row lock.
 
     Returns:
         User: The updated user object.
     """
+    # The bot-access transaction already locks the owner by bot and username.
+    # Standalone resets must acquire the same owner-before-devices lock order.
+    if commit:
+        _lock_device_owner(db, dbuser)
     dbuser.sub_revoked_at = datetime.utcnow()
     # Clear stored subscription token to force regeneration on next request
     dbuser.subscription_token = None
@@ -1574,6 +1774,20 @@ def ensure_subscription_token(db: Session, dbuser: User, *, commit: bool = True)
             db.flush()
         db.refresh(dbuser)
     return dbuser
+
+
+def backfill_validated_subscription_token(db: Session, dbuser: User) -> None:
+    """A legacy request must not overwrite a token issued by a concurrent link reset."""
+    if dbuser.subscription_token is not None:
+        return
+    _LinkGeneration.capture(dbuser).lock_and_check(db, dbuser)
+    ensure_subscription_token(db, dbuser, commit=False)
+    expected = _LinkGeneration.capture(dbuser)
+    db.commit()
+    db.refresh(dbuser)
+    # A reset can also finish between releasing the lock and refreshing the identity map.
+    if _LinkGeneration.capture(dbuser) != expected:
+        raise SubscriptionChanged
 
 
 def reset_all_users_data_usage(db: Session, admin: Admin | None = None):

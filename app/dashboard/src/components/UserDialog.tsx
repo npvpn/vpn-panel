@@ -445,7 +445,11 @@ export const UserDialog: FC<UserDialogProps> = () => {
         `/user/${editingUser.username}/devices`,
         { method: "GET" }
       );
-      setDevices(res.devices || []);
+      setDevices(
+        (res.devices || []).filter(
+          (device) => device.status === "active" || device.status === "limited"
+        )
+      );
     } catch (err: any) {
       setDevicesError(
         err?.response?._data?.detail || t("userDialog.devicesLoadError")
