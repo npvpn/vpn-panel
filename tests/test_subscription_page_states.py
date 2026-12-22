@@ -38,7 +38,11 @@ def _render(
         "token": "TOKEN",
         "devices_json": json.dumps(devices or []),
         "client_apps": {},
-        "user": {"subscription_url": subscription_url, "device_limit": device_limit},
+        "user": {
+            "subscription_url": subscription_url,
+            "device_limit": device_limit,
+            "status": {"value": "expired" if template == "expired.html" else "active"},
+        },
         "devices": devices or [],
         "sub_path": "sub",
         "web_url": web_url,
@@ -477,6 +481,34 @@ def test_tariff_card_rows_from_mockup():
 def test_tariff_card_title_only_under_other_page_title(template, has_title):
     # заголовок страницы «Тариф» — без второго «Тариф» в карточке
     assert ('<h3 class="tariff-card__title">Тариф</h3>' in _render(template)) is has_title
+
+
+@pytest.mark.skipif(_NODE is None, reason="Для выполнения контроллера подписки нужен Node.js")
+@pytest.mark.parametrize("template", ["index.html", "limited.html", "expired.html"])
+def test_subscription_device_requests(template):
+    """Проверяем подтверждение отзыва, опрос лимита и смену статуса после ответа защитной страницы."""
+    html = _render(template)
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    poll = _poll_script(html)
+    assert poll
+    scenario = {
+        "controller": controller,
+        "limited": template == "limited.html",
+        "expired": template == "expired.html",
+        "poll": (_DIR / "scripts/status-poll.js").read_text(encoding="utf-8"),
+        "attributes": dict(re.findall(r'data-([\w-]+)="([^"]*)"', poll)),
+    }
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_devices_harness.js")],
+        input=json.dumps(scenario),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_device_delete_icon_is_cross():
