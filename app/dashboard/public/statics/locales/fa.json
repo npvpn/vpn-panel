@@ -440,6 +440,7 @@
   "panelSettings.routingDefaultHint": "routing section for non-BS nodes. Empty = routing from the common template.",
   "panelSettings.routingBs": "Routing — BS nodes",
   "panelSettings.routingBsHint": "routing section for BS nodes (all traffic to proxy). Empty = routing from the common template.",
+  "panelSettings.tabTorrent": "تورنت",
   "panelSettings.tabJwtKey": "JWT key",
   "panelSettings.primaryJwtSecret": "Panel signing key",
   "panelSettings.primaryJwtSecretHint": "Used to sign new subscription links. Read-only — cannot be deleted or changed here.",

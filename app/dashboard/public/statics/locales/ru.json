@@ -572,6 +572,7 @@
   "panelSettings.xrayTemplates.date": "Дата",
   "panelSettings.xrayTemplates.restore": "Восстановить",
   "panelSettings.xrayTemplates.invalidJson": "Невалидный JSON",
+  "panelSettings.tabTorrent": "Торренты",
   "panelSettings.tabJwtKey": "JWT ключ",
   "panelSettings.primaryJwtSecret": "Ключ подписи панели",
   "panelSettings.primaryJwtSecretHint": "Им подписываются новые ссылки /sub/. Только просмотр — удалить или изменить здесь нельзя.",

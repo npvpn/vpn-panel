@@ -1179,3 +1179,21 @@ class TorrentRestriction(Base):
     targets = Column(JSON, nullable=False)
     state = Column(String(24), nullable=False)
     reason = Column(String(16), nullable=False)
+    history_id = Column(String(36), nullable=True, index=True, unique=True)
+
+
+class TorrentHistory(Base):
+    """History outlives removal of users and locations. Only early release updates it."""
+
+    __tablename__ = "torrent_history"
+    __table_args__ = (Index("ix_torrent_history_sort", "sort_at", "id"),)
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    host_id = Column(Integer, nullable=False)
+    username = Column(String(64), nullable=False)
+    location = Column(String(256), nullable=False)
+    reason = Column(String(16), nullable=False)
+    sort_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    started_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))
+    until = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    released_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))

@@ -572,6 +572,7 @@
   "panelSettings.xrayTemplates.date": "Date",
   "panelSettings.xrayTemplates.restore": "Restore",
   "panelSettings.xrayTemplates.invalidJson": "Invalid JSON",
+  "panelSettings.tabTorrent": "Torrents",
   "panelSettings.tabJwtKey": "JWT key",
   "panelSettings.primaryJwtSecret": "Panel signing key",
   "panelSettings.primaryJwtSecretHint": "Used to sign new subscription links. Read-only — cannot be deleted or changed here.",

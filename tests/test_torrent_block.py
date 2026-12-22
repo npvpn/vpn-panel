@@ -1098,3 +1098,76 @@ def test_disabled_node_defers_restoration_without_rpc(db, monkeypatch):
     reconcile(lambda: nullcontext(db), datetime.now())
     assert row.state == "released"
     api.remove_inbound_user.assert_called_once()
+
+
+@pytest.mark.parametrize("release_minute", [10, 62])
+def test_journal_preserves_previous_ban_and_filters_by_start(client, db, monkeypatch, release_minute):
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.models.admin import Admin
+    from app.services.torrent_events import ingest
+    from app.services.torrent_projection import project
+
+    monkeypatch.setattr(Admin, "get_admin", lambda token, db: Admin(username="operator", is_sudo=token == "sudo"))
+    url = "/api/torrent-journal"
+    client.headers.update({"Authorization": "Bearer limited"})
+    assert client.get(url).status_code == 403
+    client.headers.update({"Authorization": "Bearer sudo"})
+    host = ProxyHost(id=3, remark="NL_1", address="edge", inbound_tag="entry", nodes=[db.get(Node, 1)])
+    db.add(host)
+    db.commit()
+    now = datetime(2026, 12, 15)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="entry",
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    assert ingest(db, 1, event, now, 60) == "pending"
+    db.commit()
+    assert ingest(db, 1, event, now, 60) == "duplicate"
+    from datetime import UTC
+    from unittest.mock import Mock
+
+    from app.services import torrent_restrictions
+
+    clock = Mock()
+    clock.now.return_value = (now + timedelta(minutes=release_minute)).replace(tzinfo=UTC)
+    monkeypatch.setattr(torrent_restrictions, "datetime", clock)
+    assert client.post("/api/torrent-restrictions/1/3/1/release").status_code == 200
+    released = client.get(url).json()[0]
+    assert released["revision"] == 2 and released["state"] == "pending"
+    assert released["scheduled_until"] == "2026-12-15T01:00:00Z"
+    assert released["until"] == ("2026-12-15T00:10:00Z" if release_minute == 10 else released["scheduled_until"])
+    delayed = dict(
+        event, event_id="e4fbc51f-5fd9-4bdb-92b8-8ee8f852fd22", observed_at=1797292800 + 60 * (release_minute - 1)
+    )
+    assert ingest(db, 1, delayed, now + timedelta(minutes=release_minute + 1), 60) == "stale"
+    host.remark = "Berlin"
+    db.commit()
+    second = dict(event, event_id="246d929a-7aa4-476d-a4b1-10cd97c5bd14", observed_at=1797379200)
+    assert ingest(db, 1, second, now + timedelta(days=1), 30) == "pending"
+    db.commit()
+    rows = client.get(url).json()
+    assert [(r["location"], r["state"]) for r in rows] == [("Berlin", "pending"), ("NL_1", "archived")]
+    assert rows[1]["until"] == released["until"]
+    assert rows[1]["revision"] is None
+    assert rows[0]["revision"] == db.get(TorrentRestriction, (1, 3)).revision
+    assert client.get(url, params={"offset": 1, "limit": 1}).json() == rows[1:]
+    assert (
+        client.get(
+            url,
+            params={
+                "user": "ALI",
+                "location": "nl_",
+                "since": "2026-12-15T00:00:00Z",
+                "before": "2026-12-16T00:00:00Z",
+            },
+        ).json()
+        == rows[1:]
+    )
+    for params in ({"user": "%"}, {"location": "wrong"}, {"user": "bob"}):
+        assert client.get(url, params=params).json() == []
+    assert client.get(url, params={"since": "2026-12-16T00:00:00Z"}).json() == rows[:1]
+    assert client.get(url, params={"limit": 101}).status_code == 422

@@ -124,3 +124,29 @@ def pending_nodes(db: Session = Depends(get_db), admin=Depends(Admin.check_sudo_
     from app.services.torrent_projection import rollout_status
 
     return rollout_status(db)
+
+
+@router.get("/torrent-journal")
+def torrent_journal(
+    db: Session = Depends(get_db),
+    admin=Depends(Admin.check_sudo_admin),
+    *,
+    user: Annotated[str, Query(max_length=64)] = "",
+    location: Annotated[str, Query(max_length=256)] = "",
+    since: datetime | None = None,
+    before: datetime | None = None,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 10,
+):
+    from app.services.torrent_restrictions import journal_page
+
+    def utc(value):
+        if value is None or value.tzinfo is None:
+            return value
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    if since and before and utc(since) >= utc(before):
+        raise HTTPException(422, "Invalid date range")
+    return journal_page(
+        db, user=user, location=location, since=utc(since), before=utc(before), offset=offset, limit=limit
+    )
