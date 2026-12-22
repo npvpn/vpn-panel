@@ -449,6 +449,7 @@ def test_pending_disable_after_restart_stops_remote_and_preserves_failure(monkey
         with pytest.raises(RuntimeError, match="offline"):
             future.result()
         assert node.config_apply_pending is True and node.message == "offline"
+        assert transport._superseded is True
     else:
         assert future.result() is True
         assert node.config_apply_pending is False and node.control_session_id is None
@@ -782,10 +783,16 @@ def test_disabled_stop_keeps_session_if_remote_disconnect_fails(monkeypatch, dis
     transport = _make_node()
     transport._session_id = "saved-session"
 
-    def persist(session):
+    row.address, row.port, row.api_port = transport.address, transport.port, transport.api_port
+    row.protocol, row.usage_coefficient = "rest", 1
+    monkeypatch.setattr(operations, "XRayNode", Mock(return_value=transport))
+    monkeypatch.setattr(operations, "get_tls", lambda: {"key": "", "certificate": ""})
+
+    def persist(node_id, session, *, endpoint):
         row.control_session_id = session
 
-    transport.set_control_session_listener(persist)
+    monkeypatch.setattr(operations, "_persist_control_session", persist)
+    operations.add_node(row)
 
     def request(path, **_kwargs):
         if path == "/disconnect" and disconnect_fails:
@@ -793,7 +800,6 @@ def test_disabled_stop_keeps_session_if_remote_disconnect_fails(monkeypatch, dis
         return {}
 
     transport.make_request = request
-    operations.xray.nodes[7] = transport
     future = operations.apply_node(7)
     executor.run()
     assert future.result() is True
