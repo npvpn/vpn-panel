@@ -522,6 +522,8 @@
   "panelSettings.subUpdateIntervalHint": "Число в часах, например 12.",
   "panelSettings.torrentEnabled": "Ограничивать локацию за торренты и ботнет-трафик",
   "panelSettings.torrentMinutes": "Срок ограничения в минутах",
+  "panelSettings.torrentEmpty": "Ограничений пока нет",
+  "panelSettings.torrentPageEmpty": "На этой странице нет записей",
   "panelSettings.torrentJournalPage": "Страница {{page}}",
   "panelSettings.subCustomHeaders": "Кастомные response-хедеры",
   "panelSettings.subCustomHeadersHint": "По одному 'Name: Value' в строке, добавляются в ответ подписки и переопределяют встроенные. Пример: routing-enable: 0 отключает routing в Happ.",

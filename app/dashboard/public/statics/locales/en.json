@@ -522,6 +522,8 @@
   "panelSettings.subUpdateIntervalHint": "Number in hours, e.g. 12.",
   "panelSettings.torrentEnabled": "Restrict locations for torrent and botnet traffic",
   "panelSettings.torrentMinutes": "Restriction duration in minutes",
+  "panelSettings.torrentEmpty": "No restrictions yet",
+  "panelSettings.torrentPageEmpty": "No entries on this page",
   "panelSettings.torrentJournalPage": "Page {{page}}",
   "panelSettings.subCustomHeaders": "Custom response headers",
   "panelSettings.subCustomHeadersHint": "One 'Name: Value' per line, added to subscription responses and overriding built-in ones. Example: routing-enable: 0 disables Happ routing.",

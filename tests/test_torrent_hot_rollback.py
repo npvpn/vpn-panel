@@ -129,3 +129,22 @@ def test_staging_exit_clients_preserves_existing_entry_routing(cascade):
     assert core.routing == "previous"
     assert core.outbounds == {"direct", active}
     assert core.clients == {("exit-a", "ordinary-user"), ("exit-a", "cascade-first")}
+
+
+@pytest.mark.parametrize("operation", ["add_inbound_user", "AddOutbound"])
+def test_uncertain_add_does_not_remove_live_resource(cascade, monkeypatch, operation):
+    """После потери подтверждения снимка таймаут повтора не доказывает создание ресурса."""
+    core, state, options = cascade
+    config, _ = torrent_hot.plan(state, options)
+    outbound = config["outbounds"][0]["tag"]
+    core.outbounds.add(outbound)
+    core.clients.add(("exit-a", "cascade-first"))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(core, operation, timeout)
+    with pytest.raises(TimeoutError):
+        torrent_hot.apply_delta(core, "xray", state, options)
+    assert ("exit-a", "cascade-first") in core.clients
+    assert outbound in core.outbounds

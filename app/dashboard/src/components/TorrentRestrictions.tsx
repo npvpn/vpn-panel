@@ -91,7 +91,7 @@ export function TorrentRestrictions({ settings, update }: {
         </Button>
       </Stack>
     )}
-    {journal?.rows.length === 0 && <Text>{journal.page === 0 ? "Ограничений пока нет" : "На этой странице нет записей"}</Text>}
+    {journal?.rows.length === 0 && <Text>{t(journal.page === 0 ? "panelSettings.torrentEmpty" : "panelSettings.torrentPageEmpty")}</Text>}
     {journal?.rows.map(row => <Box key={row.user_id + "/" + row.host_id}>
       <Text>{row.user} · {row.location} · {row.reason} · до {new Date(row.until).toLocaleString()}</Text>
       <Text>{row.state === "released" ? "Снято"

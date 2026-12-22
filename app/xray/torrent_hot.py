@@ -112,21 +112,21 @@ def apply_delta(api, core, state, options, *, exit_only=False):
     try:
         for tag, email in clients.keys() - old_clients:
             account = VLESSAccount(email=email, id=clients[tag, email], flow=state["flows"][tag])
-            added_clients.append((tag, email))
             try:
                 api.add_inbound_user(tag=tag, user=account, timeout=10)
             except exceptions.EmailExistsError:
                 # Retry after loss of the acknowledgement. Service emails are immutable.
-                added_clients.pop()
+                continue
+            added_clients.append((tag, email))
         if changed:
             for ob in outgoing:
-                added_outbounds.append(ob.tag)
                 try:
                     handler.AddOutbound(handlers.AddOutboundRequest(outbound=ob), timeout=10)
                 except grpc.RpcError as error:
                     if "existing tag found: " + ob.tag not in (error.details() or ""):
                         raise
-                    added_outbounds.pop()
+                    continue
+                added_outbounds.append(ob.tag)
             # Xray replaces the complete rule list, including the node's API rule.
             replacing_rules = True
             router.AddRule(AddRuleRequest(config=rules, shouldAppend=False), timeout=30)
@@ -136,7 +136,7 @@ def apply_delta(api, core, state, options, *, exit_only=False):
                 router.AddRule(AddRuleRequest(config=rollback, shouldAppend=False), timeout=30)
             except Exception:
                 logger.exception("Could not restore pre-update cascade routing")
-        # Attempt cleanup even for an RPC whose acknowledgement may have been lost.
+        # Only a successful add proves ownership. Reconcile ambiguous RPCs on the next sync.
         for tag in reversed(added_outbounds):
             try:
                 remove_outbound(tag)

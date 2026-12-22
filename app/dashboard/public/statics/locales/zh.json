@@ -414,6 +414,8 @@
   "panelSettings.subUpdateIntervalHint": "小时数，例如 12。",
   "panelSettings.torrentEnabled": "对 BitTorrent 和僵尸网络流量实施位置限制",
   "panelSettings.torrentMinutes": "限制时长（分钟）",
+  "panelSettings.torrentEmpty": "暂无限制",
+  "panelSettings.torrentPageEmpty": "此页暂无记录",
   "panelSettings.torrentJournalPage": "第 {{page}} 页",
   "panelSettings.subCustomHeaders": "Custom response headers",
   "panelSettings.subCustomHeadersHint": "One 'Name: Value' per line, added to subscription responses and overriding built-in ones. Example: routing-enable: 0 disables Happ routing.",

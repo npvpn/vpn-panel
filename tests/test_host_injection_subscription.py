@@ -727,3 +727,40 @@ def test_personal_restriction_denies_routes_to_emptied_manual_balancer(monkeypat
     deny = next(o for o in profile["outbounds"] if o["tag"] == rewritten_rule["outboundTag"])
     assert deny["protocol"] == "blackhole"
     assert profile["routing"].get("balancers", []) == ([remaining] if keep_other_balancer else [])
+
+
+def test_denied_source_rewrites_template_proxy_references(monkeypatch):
+    """Шаблонные цепочки закрываются, второй разрешённый маршрут остаётся."""
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    template["outbounds"].extend(
+        [
+            dict(tag="chain", protocol="freedom", proxySettings={"tag": "proxy-2"}),
+            dict(tag="dial", protocol="freedom", streamSettings={"sockopt": {"dialerProxy": "proxy-2"}}),
+        ]
+    )
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "", frozenset({2})))
+    assert len(conf.config) == 1
+    out = {o["tag"]: o for o in conf.config[0]["outbounds"]}
+    deny = out["chain"]["proxySettings"]["tag"]
+    assert out["dial"]["streamSettings"]["sockopt"]["dialerProxy"] == deny
+    assert out[deny]["protocol"] == "blackhole"
+    assert out["proxy"]["protocol"] == "vless"
+
+
+def test_denial_tag_avoids_allowed_prefix(monkeypatch):
+    """Служебный blackhole не должен попадать в выборку разрешённого префикса."""
+    from app.subscription.torrent_context import TorrentContext
+
+    prefix = "__npvpn_torrent_denied"
+    directive = injection()
+    directive["injectHosts"][0]["tagPrefix"] = prefix
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {"rules": [dict(type="field", network="tcp", outboundTag=prefix + "-2")]}
+    conf, _ = scenario(
+        monkeypatch, directive=directive, template=template, torrent=TorrentContext(frozenset(), "", frozenset({2}))
+    )
+    assert len(conf.config) == 1
+    assert endpoints(conf)[0]["tag"] == prefix
+    assert not conf.config[0]["routing"]["rules"][0]["outboundTag"].startswith(prefix)

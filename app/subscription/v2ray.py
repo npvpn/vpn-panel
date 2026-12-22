@@ -560,8 +560,28 @@ class V2rayJsonConfig(str):
         tags = [outbound["tag"] for outbound in config["outbounds"] if outbound.get("tag")]
         if blocked:
             # Do not let a prefix selector include the placeholder.
-            deny = "__npvpn_torrent_denied"
             routing = config.get("routing") or {}
+            prefixes = set(participants)
+            for balancer in routing.get("balancers", []):
+                prefixes.update(balancer.get("selector", []))
+            deny = "__npvpn_torrent_denied"
+            reserved = set(tags) | blocked
+            # A suffix alone cannot escape a prefix selector.
+            if deny in reserved or deny.startswith(tuple(prefixes)):
+                initials = {tag[0] for tag in reserved | prefixes if tag}
+                for code in range(ord("a"), 0xD800):
+                    if chr(code) not in initials:
+                        deny = chr(code) + deny
+                        break
+                else:
+                    raise InjectionError("outbound_prefix_collision")
+            for outbound in config["outbounds"]:
+                proxy = outbound.get("proxySettings") or {}
+                if proxy.get("tag") in blocked:
+                    proxy["tag"] = deny
+                sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
+                if sockopt.get("dialerProxy") in blocked:
+                    sockopt["dialerProxy"] = deny
             denied_balancers = set()
             remaining_balancers = []
             if balancing is None:
