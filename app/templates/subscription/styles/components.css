@@ -393,7 +393,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: currentColor;
+    color: var(--text-primary);
+    appearance: none;
+    -webkit-appearance: none;
     text-decoration: none;
     flex-shrink: 0;
     margin-left: 8px;
@@ -402,7 +404,11 @@
 .device-card__delete svg {
     width: 24px;
     height: 24px;
-    stroke: currentColor;
+    stroke: var(--text-primary);
+}
+
+.device-card__delete svg path {
+    stroke: var(--text-primary);
 }
 
 .qr-wrapper {
