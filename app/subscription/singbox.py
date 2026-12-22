@@ -275,6 +275,10 @@ class SingBoxConfiguration(str):
         # not supported by sing-box
         if net in ("kcp", "splithttp", "xhttp") or (net == "quic" and inbound["header_type"] != "none"):
             return
+        # NPVPN-2657: ключ VLESS Encryption в этот формат не передаём (поддержку не проверяли),
+        # а без ключа сервер клиента не пустит — такой сервер не отдаём вовсе.
+        if inbound.get("encryption", "none") != "none":
+            return
 
         if net in ("grpc", "gun"):
             path = get_grpc_gun(path)

@@ -226,3 +226,34 @@ def test_splithttp_xhttp_extra_full_replace():
     custom = {"xPaddingMethod": "tokenish", "seqKey": "chunk_id"}
     cfg = _splithttp(template={"extra": {"xPaddingBytes": "1-2"}}, path="/p", host="h.com", xhttp_extra=custom)
     assert cfg["extra"] == custom
+
+
+# NPVPN-2657: ключ VLESS Encryption из инбаунда уходит в ссылку параметром encryption.
+_ENC_KEY = "mlkem768x25519plus.native.0rtt.client-key"
+
+
+def test_vless_link_carries_encryption_key():
+    link = V2rayShareLink.vless(
+        remark="t",
+        address="e.com",
+        port=443,
+        id="00000000-0000-0000-0000-000000000000",
+        net="xhttp",
+        tls="tls",
+        encryption=_ENC_KEY,
+    )
+    assert _query(link)["encryption"] == [_ENC_KEY]
+
+
+@pytest.mark.parametrize("value", ["none", ""])
+def test_vless_link_without_encryption_is_unchanged(value):
+    kwargs = dict(
+        remark="t",
+        address="e.com",
+        port=443,
+        id="00000000-0000-0000-0000-000000000000",
+        net="xhttp",
+        tls="tls",
+    )
+    assert V2rayShareLink.vless(**kwargs, encryption=value) == V2rayShareLink.vless(**kwargs)
+    assert "encryption" not in _query(V2rayShareLink.vless(**kwargs))

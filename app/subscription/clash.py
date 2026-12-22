@@ -341,6 +341,10 @@ class ClashMetaConfiguration(ClashConfiguration):
             inbound["network"] == "quic" and inbound["header_type"] != "none"
         ):
             return
+        # NPVPN-2657: ключ VLESS Encryption в этот формат не передаём (поддержку не проверяли),
+        # а без ключа сервер клиента не пустит — такой сервер не отдаём вовсе.
+        if inbound.get("encryption", "none") != "none":
+            return
 
         proxy_remark = self._remark_validation(remark)
 

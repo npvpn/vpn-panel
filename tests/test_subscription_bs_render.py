@@ -360,6 +360,57 @@ def test_host_without_xhttp_extra_falls_back_to_inbound_extra(xray_stub):
     assert conf.calls[0]["inbound"]["xhttp_extra"] == {"scMaxConcurrentPosts": 10}
 
 
+# NPVPN-2657: ключ VLESS Encryption из инбаунда доходит до клиента по всему пути подписки.
+_ENC_KEY = "mlkem768x25519plus.native.0rtt.client-key"
+
+
+def _enc_inbound() -> dict:
+    return {**_inbound(), "encryption": _ENC_KEY}
+
+
+def test_vless_encryption_reaches_share_link(xray_stub):
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_enc_inbound())
+
+    links = [link for link in _render(V2rayShareLink(), BsContext.empty()) if link.startswith("vless://")]
+    assert len(links) == 1
+    query = urllib.parse.parse_qs(links[0].split("?", 1)[1].split("#", 1)[0])
+    assert query["encryption"] == [_ENC_KEY]
+
+
+@pytest.mark.parametrize("inbound, expected", [(_enc_inbound, _ENC_KEY), (_inbound, "none")], ids=["key", "none"])
+def test_vless_encryption_reaches_json_outbound(xray_stub, inbound, expected):
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=inbound())
+
+    rendered = json.loads(_render(V2rayJsonConfig(), BsContext.empty()))
+
+    users = [
+        user
+        for config in rendered
+        for outbound in config["outbounds"]
+        if outbound.get("protocol") == "vless"
+        for vnext in outbound["settings"]["vnext"]
+        for user in vnext["users"]
+    ]
+    assert users and all(user["encryption"] == expected for user in users)
+
+
+@pytest.mark.parametrize(
+    "conf_factory",
+    [ClashMetaConfiguration, SingBoxConfiguration],
+    ids=["clash_meta", "singbox"],
+)
+def test_vless_encryption_host_skipped_where_key_is_not_passed(xray_stub, conf_factory):
+    """Без ключа сервер не пустит клиента: формат, куда ключ не передаём, такой хост не получает.
+
+    Обычный Clash VLESS не умеет вовсе (ClashConfiguration.add), ему пропуск не нужен.
+    """
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_enc_inbound())
+    assert "x.example.com" not in str(_render(conf_factory(), BsContext.empty()))
+
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_inbound())
+    assert "x.example.com" in str(_render(conf_factory(), BsContext.empty()))
+
+
 def _blocked_ctx() -> BsContext:
     return BsContext(
         blocked_node_ids=frozenset({BS_NODE_ID}),
