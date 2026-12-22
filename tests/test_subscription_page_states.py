@@ -550,7 +550,8 @@ def test_revoke_only_hides_device_after_panel_confirmation():
         const window = {history, location: {reload: () => {reloads++}}};
         let state, errors = 0, status = 200;
         const toasts = [];
-        const Alpine = {data: (_, factory) => {state = factory();}};
+        let makeState;
+        const Alpine = {data: (_, factory) => {makeState = factory; state = factory();}};
         const document = {addEventListener: (_, callback) => callback()};
         const fetch = async () => ({status, ok: true, headers: new Map()});
         const alert = () => {errors++};
@@ -579,6 +580,17 @@ def test_revoke_only_hides_device_after_panel_confirmation():
             assert.equal(state.deviceAccessHint, 'Чтобы вернуть доступ, обновите подписку на устройстве');
             assert.deepEqual(history.state.subscriptionDeviceRemoval, {stayOnDevices: true});
             assert.equal(errors, 1);
+
+            const restored = makeState();
+            restored.pageState = '';
+            restored.currentPage = 'settings';
+            restored.$nextTick = restored.$watch = () => {};
+            restored.showToast = (message, kind) => toasts.push([message, kind]);
+            toasts.length = 0;
+            restored.init();
+            assert.equal(restored.currentPage, 'devices');
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
+            assert.equal(history.state.subscriptionDeviceRemoval, undefined);
 
             state.deviceLimit = 3;
             state.devices = Array.from({length: 5}, () => ({status: 'active'}));

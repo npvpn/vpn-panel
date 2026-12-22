@@ -426,10 +426,13 @@ def test_new_subscription_accepts_other_client_without_hwid_after_reset(
     assert client.get(f"/sub/{new}/v2ray", headers={"user-agent": "Happ/1.0"}).text == "unsupported"
 
 
-@pytest.mark.parametrize("suffix", ["", "/v2ray", "/devices/{id}/revoke"])
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("legacy", "after_commit", "suffix"),
+    [(legacy, False, suffix) for legacy in (False, True) for suffix in ("", "/v2ray", "/devices/{id}/revoke")]
+    + [(True, True, suffix) for suffix in ("", "/v2ray")],
+)
 def test_reset_after_link_validation_does_not_change_devices_or_new_token(
-    routes, client, db, monkeypatch, suffix, legacy
+    routes, client, db, monkeypatch, suffix, legacy, after_commit
 ):
     """Сброс между валидацией и записью побеждает и при ленивом заполнении токена."""
     from app.db.models import Proxy
@@ -451,15 +454,24 @@ def test_reset_after_link_validation_does_not_change_devices_or_new_token(
     device_id = device.id
     resolve = sub.resolve_subscription_context
 
-    def reset_after_validation(token, session):
-        context = resolve(token, session)
-        assert not context[1]
+    def reset_link(session):
         with Session(session.get_bind()) as other:
             phone = _device(other)
             phone.user.sub_revoked_at = datetime.utcnow()
             phone.user.subscription_token = "new-generation"
             phone.status = "revoked" if not suffix.endswith("revoke") else "active"
             other.commit()
+
+    def reset_after_validation(token, session):
+        from sqlalchemy import event
+
+        context = resolve(token, session)
+        assert not context[1]
+        if after_commit:
+            # Сброс после заполнения токена, но до refresh ORM-записи.
+            event.listen(session, "after_commit", reset_link, once=True)
+        else:
+            reset_link(session)
         return context
 
     monkeypatch.setattr(sub, "resolve_subscription_context", reset_after_validation)
