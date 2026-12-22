@@ -88,6 +88,41 @@ def test_route_addresses_survive_save_and_choose_distinct_outbounds(nodes, monke
     assert resolved["ipv4"]["address"] == exit_node.address
 
 
+def test_route_takes_vless_encryption_key_from_exit_inbound(nodes, monkeypatch):
+    """NPVPN-2657: выход с decryption + encryption — вход шлёт ключ, а не none."""
+    db, entry, exit_node = nodes
+    crud.update_node(
+        db,
+        entry,
+        NodeModify(
+            cascade_routes=[
+                CascadeRouteModel(exit_node_id=exit_node.id, entry_inbound_tag="in", cascade_inbound_tag="exit")
+            ]
+        ),
+    )
+    inbound = {
+        "tag": "exit",
+        "protocol": "vless",
+        "port": 8443,
+        "settings": {"clients": [], "decryption": "server-key", "encryption": "client-key"},
+        "streamSettings": {
+            "network": "raw",
+            "security": "reality",
+            "realitySettings": {"privateKey": "key", "serverNames": ["example.org"]},
+        },
+    }
+    config = {"inbounds": [inbound], "outbounds": []}
+    monkeypatch.setattr(operations.xray, "config", config, raising=False)
+    monkeypatch.setattr(
+        operations.xray, "core", SimpleNamespace(get_x25519=lambda **_: {"public_key": "pubkey"}), raising=False
+    )
+
+    result = cascade_config(deepcopy(config), **operations._cascade_kwargs(db, entry))
+
+    users = [user for out in result["outbounds"] for vnext in out["settings"]["vnext"] for user in vnext["users"]]
+    assert [user["encryption"] for user in users] == ["client-key"]
+
+
 @pytest.mark.parametrize("value", ["example.org:443", "https://example.org", "999.1.1.1", "two words", "a" * 64])
 def test_route_rejects_invalid_exit_address(value):
     with pytest.raises(ValidationError, match="exit_address"):

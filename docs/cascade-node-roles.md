@@ -217,6 +217,9 @@ Direct-нода работает ровно как раньше (никаког�
   переносит клиентские настройки транспорта из каталожного инбаунда и оставляет `flow` пустым.
   Порт, SNI (`serverName`), `shortId`, `publicKey`, `fingerprint` берутся из
   определения cascade-инбаунда в `xray_config.json` (publicKey деривится из его privateKey).
+- Если на cascade-инбаунде включён VLESS Encryption (`settings.decryption`), панель
+  передаёт входу клиентский ключ из `settings.encryption` того же инбаунда. Без
+  `settings.encryption` вход шлёт `none`, выход его не пустит; в логе панели — ERROR.
   Если `fingerprint` в инбаунде не задан — последний фоллбэк `chrome` (`CASCADE_FINGERPRINT`).
 - Служебный uuid выходной хранится в `Node.cascade_params={"uuid"}` и **не отдаётся** в
   API-ответах и подписках.

@@ -22,6 +22,7 @@ from app.xray.cascade_config import cascade_xhttp_settings
 from app.xray.node import ReSTXRayNode, XRayNode
 from app.xray.node_config import node_config_json, node_has_inbound
 from app.xray.node_operations import NodeOperationScheduler, NodeOperationSuperseded, OperationKind
+from app.xray.vless_encryption import inbound_client_encryption
 from config import (
     XRAY_NODE_CONNECT_CONCURRENCY,
     XRAY_NODE_CONNECT_RETRIES,
@@ -736,6 +737,7 @@ def _cascade_kwargs(db, dbnode) -> dict:
                     "address": exit_address,
                     "exit_address": exit_address if exit_address != exit_node.address else None,
                     "xhttp_settings": cascade_xhttp_settings(stream),
+                    "encryption": inbound_client_encryption(inbound),  # NPVPN-2657
                     "port": inbound.get("port"),
                     "uuid": uuid,
                     "public_key": keys["public_key"],

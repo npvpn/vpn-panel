@@ -81,7 +81,8 @@ def build_cascade_outbound(route: dict) -> dict:
     Параметры REALITY (publicKey/shortId/serverName/fingerprint) и port уже разрешены в
     operations.py из определения cascade-инбаунда; fingerprint фоллбэчится на CASCADE_FINGERPRINT.
     """
-    user = {"id": route["uuid"], "encryption": "none"}
+    # NPVPN-2657: выход с VLESS Encryption пускает только с ключом; без шифрования — none.
+    user = {"id": route["uuid"], "encryption": route.get("encryption") or "none"}
     stream = {
         "network": "tcp",
         "security": "reality",
