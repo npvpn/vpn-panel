@@ -1067,8 +1067,11 @@ def _stop_apply_endpoint(node_id, dbnode, old_endpoint):
         vars(transport)["_superseded"] = False
     try:
         transport.stop()
-    finally:
+    except Exception:
+        # A failed STOP leaves the transport registered. On success, keep its
+        # listener active until disconnect confirms the session was cleared.
         vars(transport)["_superseded"] = True
+        raise
     if old_endpoint is not None:
         with scheduler.metadata(node_id):
             # A completed stop is a fact even if a PUT superseded this intent.
