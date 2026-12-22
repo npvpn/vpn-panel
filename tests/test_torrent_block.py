@@ -1174,6 +1174,7 @@ def test_journal_preserves_previous_ban_and_filters_by_start(client, db, monkeyp
 
 
 def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
+    """Срок берётся из одного актуального периода и принадлежит только пользователю."""
     from types import SimpleNamespace
 
     from app.db.models import ProxyHost, TorrentRestriction
@@ -1185,7 +1186,7 @@ def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
 
     for host_id, tag in [(3, "NL"), (4, "DE")]:
         db.add(ProxyHost(id=host_id, remark=tag, address="edge", inbound_tag=tag, nodes=[db.get(Node, 1)]))
-    db.add(User(id=2, username="bob"))
+    db.add_all([User(id=2, username="bob"), User(id=3, username="charlie")])
     db.commit()
     start = datetime(2026, 12, 15, 0, 0)
     event = dict(
@@ -1199,18 +1200,20 @@ def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
     assert ingest(db, 1, event, start, 1440) == "pending"
     other = dict(event, event_id="246d929a-7aa4-476d-a4b1-10cd97c5bd14", inbound_tag="DE")
     assert ingest(db, 1, other, start, 61) == "pending"
-    db.add(TorrentUserBlock(user_id=2, node_id=1, blocked_until=start + timedelta(days=5)))
+    bob_event = dict(event, event_id="7ae89e71-2940-4bdb-852a-2036f25963ef", email="2.bob")
+    assert ingest(db, 1, bob_event, start, 2880) == "pending"
+    db.add(TorrentUserBlock(user_id=2, node_id=1, blocked_until=start + timedelta(hours=36)))
     db.commit()
 
-    def note(now):
+    def note(now, user_id=1, username="123_alice"):
         settings = dict(
             torrent_minutes=3,
             sub_client_note="Обычная <tg_id>",
             sub_torrent_block_announce_text="<tg_id> <torrent_duration> / <torrent_remaining> / <torrent_until> / <days_left>",
         )
-        ctx = build_torrent_context(db, 1, is_revoked=False, is_expired=False, bot_settings=settings, now=now)
+        ctx = build_torrent_context(db, user_id, is_revoked=False, is_expired=False, bot_settings=settings, now=now)
         return resolve_announce_text(
-            SimpleNamespace(username="123_alice", expire=None),
+            SimpleNamespace(username=username, expire=None),
             is_revoked=False,
             is_expired=False,
             device_limited=False,
@@ -1221,7 +1224,10 @@ def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
             get_user_note=get_user_note,
         )
 
-    assert note(start + timedelta(minutes=30, seconds=1)) == "123 24 ч / 23 ч 30 мин / 16.12.2026 00:00:00 UTC / 0"
+    refresh_at = start + timedelta(minutes=30, seconds=1)
+    assert note(refresh_at) == "123 24 ч / 23 ч 30 мин / 16.12.2026 00:00:00 UTC / 0"
+    assert note(refresh_at, 2, "456_bob") == "456 48 ч / 47 ч 30 мин / 17.12.2026 00:00:00 UTC / 0"
+    assert note(refresh_at, 3, "789_charlie") == "Обычная 789"
     release(db.get(TorrentRestriction, (1, 3)), start + timedelta(minutes=31))
     db.commit()
     assert note(start + timedelta(hours=1, seconds=59)) == "123 1 ч 1 мин / 1 мин / 15.12.2026 01:01:00 UTC / 0"
@@ -1230,3 +1236,123 @@ def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
     db.commit()
     assert note(start + timedelta(minutes=45)) == "123 — / 1 ч 15 мин / 15.12.2026 02:00:00 UTC / 0"
     assert note(start + timedelta(minutes=90)) == "123 — / 30 мин / 15.12.2026 02:00:00 UTC / 0"
+
+
+@pytest.mark.parametrize("suffix", ["/", "/v2ray"])
+@pytest.mark.parametrize("stored_note", [None, ""], ids=["missing-template", "empty-template"])
+def test_subscription_torrent_announce_from_panel_settings(client, db, monkeypatch, suffix, stored_note):
+    """Оба маршрута подписки показывают реальное время 24-часового ограничения и обновляют заметку."""
+    from base64 import b64decode
+    from datetime import UTC
+    from types import SimpleNamespace
+
+    from app.db.models import GlobalSetting, Proxy, ProxyHost, TorrentRestriction
+    from app.models import user as user_model
+    from app.models.admin import Admin
+    from app.models.proxy import ProxyTypes
+    from app.models.settings import PANEL_SETTINGS_KEY, PanelSettingsPayload
+    from app.services import torrent_restrictions
+    from app.services.panel_settings import save_panel_settings
+    from app.services.torrent_events import ingest
+    from app.services.torrent_projection import project
+    from app.subscription import torrent_context_builder
+    from app.utils import jwt
+
+    # Генерация тел конфигов зависит от работающего Xray. Проверяем настоящий
+    # HTTP-маршрут, настройки, токен, состояния и заголовки без запуска Xray.
+    share = types.ModuleType("app.subscription.share")
+    share.generate_subscription = lambda **_kwargs: "payload"
+    share.generate_v2ray_links = lambda *_args, **_kwargs: []
+    monkeypatch.setitem(sys.modules, "app.subscription.share", share)
+    path = Path(__file__).parents[1] / "app/routers/subscription.py"
+    spec = importlib.util.spec_from_file_location("subscription_router_under_test", path)
+    sub = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, sub)
+    spec.loader.exec_module(sub)
+    monkeypatch.setattr(sub.xray, "nodes", {}, raising=False)
+    monkeypatch.setattr(sub.xray, "hosts", {}, raising=False)
+    monkeypatch.setattr(sub.xray, "config", SimpleNamespace(inbounds_by_protocol={}), raising=False)
+    monkeypatch.setattr(user_model, "generate_v2ray_links", share.generate_v2ray_links)
+    monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_args: None)
+    client.app.include_router(sub.router)
+
+    def request_db():
+        # Как в панели, каждый HTTP-запрос читает настройки в новой сессии.
+        with Session(db.get_bind()) as session:
+            yield session
+
+    client.app.dependency_overrides[get_db] = request_db
+
+    monkeypatch.setattr(jwt, "get_secret_key", lambda: "torrent-announce-test-secret")
+    monkeypatch.setattr(jwt, "get_subscription_secret_keys", lambda: [jwt.get_secret_key()])
+    monkeypatch.setattr(Admin, "get_admin", lambda token, _db: Admin(username="operator", is_sudo=token == "sudo"))
+
+    token = jwt.create_subscription_token("alice")
+    db.get(User, 1).subscription_token = token
+    db.add(Proxy(user_id=1, type=ProxyTypes.VLESS, settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""}))
+    db.add(ProxyHost(id=3, remark="NL", address="edge", inbound_tag="NL", nodes=[db.get(Node, 1)]))
+    settings = {"sub_client_note": "Обычная <tg_id>", "torrent_minutes": 3}
+    if stored_note is not None:
+        settings["sub_torrent_block_announce_text"] = stored_note
+    db.add(GlobalSetting(key=PANEL_SETTINGS_KEY, data=settings))
+    db.commit()
+
+    start = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="NL",
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        outbound_tag="TORRENT",
+        observed_at=int(start.timestamp()),
+    )
+    assert ingest(db, 1, event, start.replace(tzinfo=None), 1440) == "pending"
+    db.commit()
+    restriction = db.get(TorrentRestriction, (1, 3))
+    deadline = start + timedelta(hours=24)
+    assert restriction.blocked_until == deadline.replace(tzinfo=None)
+    deadline_text = deadline.strftime("%d.%m.%Y %H:%M:%S UTC")
+
+    class Clock(datetime):
+        current = start + timedelta(minutes=30, seconds=1)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(torrent_context_builder, "datetime", Clock)
+    monkeypatch.setattr(torrent_restrictions, "datetime", Clock)
+
+    def announce():
+        response = client.get(
+            f"/{sub.XRAY_SUBSCRIPTION_PATH}/{token}{suffix}",
+            headers={"User-Agent": "Happ/1.0/Android", "X-Hwid": "device-1"},
+        )
+        assert response.status_code == 200
+        encoded = response.headers["announce"]
+        assert encoded.startswith("base64:")
+        return b64decode(encoded.removeprefix("base64:")).decode()
+
+    first = announce()
+    assert deadline_text in first
+    assert "23 ч 30 мин" in first
+    assert "<torrent_" not in first
+
+    Clock.current = start + timedelta(minutes=90, seconds=1)
+    refreshed = announce()
+    assert deadline_text in refreshed
+    assert "22 ч 30 мин" in refreshed
+
+    old_template = "Некоторые локации временно закрыты"
+    save_panel_settings(
+        db, PanelSettingsPayload(sub_client_note="Обычная <tg_id>", sub_torrent_block_announce_text=old_template)
+    )
+    assert announce() == old_template
+    save_panel_settings(db, PanelSettingsPayload(sub_client_note="Обычная <tg_id>", sub_torrent_block_announce_text=""))
+    assert deadline_text in announce()
+
+    release = client.post(
+        f"/api/torrent-restrictions/1/3/{restriction.revision}/release", headers={"Authorization": "Bearer sudo"}
+    )
+    assert release.status_code == 200
+    assert announce() == "Обычная alice"
