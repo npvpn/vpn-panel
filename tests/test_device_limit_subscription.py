@@ -286,6 +286,7 @@ def test_unlinked_unknown_device_accepts_new_client_when_slot_free(db, hard_mode
     assert (device.id, device.first_seen) == identity
     assert (device.status, device.user_agent) == ("active", "Happ/1.0/Android")
     assert count_user_devices(db, owner) == 1
+    assert (device.device_model, device.last_ip) == ("Pixel", None)
 
     assert _register(db, None, "1.1.1.1", user_agent="OldApp/1", hard_mode=hard_mode) == (False, True)
     assert device.user_agent == "Happ/1.0/Android"
@@ -324,9 +325,9 @@ def test_unlinked_unknown_device_does_not_replace_known_agent_with_empty_value(d
     assert (device.status, device.user_agent) == ("unlinked", "OldApp/1")
 
 
-@pytest.mark.parametrize("status", ["active", "limited", "revoked"])
+@pytest.mark.parametrize("status", ["active", "limited"])
 def test_other_unknown_status_still_rejects_different_user_agent(db, status):
-    """Освободить привязку для другого приложения без HWID можно только ручной отвязкой."""
+    """Другое приложение без HWID не может перехватить действующую привязку."""
     owner = _user(db)
     device = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=0, status=status)
     device.user_agent = "OldApp/1"
@@ -561,7 +562,7 @@ def test_unknown_device_unique_conflict_rechecks_winner_ua(db, monkeypatch, inco
     """Вставка встречает реальный UNIQUE-конфликт, затем UA сверяется с победителем."""
     for i in range(4):
         _add_device(db, f"hwid-{i}", minutes=i)
-    winner = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=5, status="revoked")
+    winner = _add_device(db, UNKNOWN_DEVICE_HWID, minutes=5, status="limited")
     winner.user_agent = "Happ/1.0"
     winner.last_ip = "8.8.8.8"
     db.commit()
@@ -575,7 +576,7 @@ def test_unknown_device_unique_conflict_rechecks_winner_ua(db, monkeypatch, inco
         assert (winner.status, winner.last_ip) == ("limited", "1.1.1.1")
     else:
         assert outcome == (False, True)
-        assert (winner.status, winner.last_ip, winner.last_seen) == ("revoked", "8.8.8.8", original_last_seen)
+        assert (winner.status, winner.last_ip, winner.last_seen) == ("limited", "8.8.8.8", original_last_seen)
     assert winner.user_agent == "Happ/1.0"
 
 

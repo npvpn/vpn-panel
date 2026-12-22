@@ -1318,6 +1318,9 @@ class _LinkGeneration(NamedTuple):
 
     def lock_and_check(self, db: Session, user: User) -> None:
         _lock_device_owner(db, user)
+        self.check(db, user)
+
+    def check(self, db: Session, user: User) -> None:
         current = self.capture(user)
         # A first token backfill without a reset does not invalidate legacy links.
         if current.revoked_at is not None and current != self:
@@ -1427,12 +1430,14 @@ def _update_device_metadata(
     device_model: str | None,
     user_agent: str | None,
     client_ip: str | None,
+    *,
+    replace_client: bool,
 ) -> None:
-    dbdevice.device_os = device_os or dbdevice.device_os
-    dbdevice.ver_os = ver_os or dbdevice.ver_os
-    dbdevice.device_model = device_model or dbdevice.device_model
+    dbdevice.device_os = device_os if replace_client else device_os or dbdevice.device_os
+    dbdevice.ver_os = ver_os if replace_client else ver_os or dbdevice.ver_os
+    dbdevice.device_model = device_model if replace_client else device_model or dbdevice.device_model
     dbdevice.user_agent = user_agent or dbdevice.user_agent
-    dbdevice.last_ip = client_ip or dbdevice.last_ip
+    dbdevice.last_ip = client_ip if replace_client else client_ip or dbdevice.last_ip
     dbdevice.last_seen = datetime.utcnow()
 
 
@@ -1472,9 +1477,18 @@ def register_subscription_device(
     *,
     hard_mode: bool,
     client_ip: str | None = None,
+    read_only_auth: bool = False,
 ) -> DeviceRegistration:
-    """Persist the binding and decide how to render this subscription in one transaction."""
+    """Persist the binding and decide how to render this subscription in one transaction.
+
+    Only the subscription handler can release its read-only authentication snapshot.
+    Other callers may have flushed writes that must remain part of registration.
+    """
     generation = _LinkGeneration.capture(dbuser)
+    refresh_user_id = None
+    if read_only_auth and db.get_bind().dialect.name == "mysql" and not db.in_nested_transaction():
+        refresh_user_id = dbuser.id
+        db.commit()
     return _run_device_transaction(
         db,
         lambda: _register_subscription_device(
@@ -1488,8 +1502,36 @@ def register_subscription_device(
             hard_mode=hard_mode,
             client_ip=client_ip,
             generation=generation,
+            refresh_user_id=refresh_user_id,
         ),
     )
+
+
+def _lock_unchanged_active_device(
+    db: Session, user: User, user_id: int, hwid: str, generation: _LinkGeneration, *, hard_mode: bool
+) -> tuple[UserDevice, bool] | None:
+    """Refresh an incumbent without contending with traffic updates on users."""
+    # Use the saved ID: reading expired user.id would start a REPEATABLE READ
+    # snapshot before the device lock, including on a deadlock retry.
+    device = (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == user_id, UserDevice.hwid == hwid, UserDevice.status == "active")
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if device is not None:
+        # A link reset also writes this device, so it cannot complete while we
+        # validate the generation and read the slot order without locking users.
+        db.refresh(user)
+        generation.check(db, user)
+        over_limit = not is_device_within_limit(db, user, device)
+        if not (hard_mode and over_limit):
+            return device, over_limit
+
+    # Release the row (or gap) before taking the owner lock for a state change.
+    db.rollback()
+    return None
 
 
 def _register_subscription_device(
@@ -1504,10 +1546,19 @@ def _register_subscription_device(
     hard_mode: bool,
     client_ip: str | None,
     generation: _LinkGeneration,
+    refresh_user_id: int | None,
 ) -> DeviceRegistration:
     lookup_hwid = hwid or UNKNOWN_DEVICE_HWID
-    generation.lock_and_check(db, dbuser)
-    dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+    incumbent = None
+    if refresh_user_id is not None:
+        incumbent = _lock_unchanged_active_device(
+            db, dbuser, refresh_user_id, lookup_hwid, generation, hard_mode=hard_mode
+        )
+    if incumbent is None:
+        generation.lock_and_check(db, dbuser)
+        dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+    else:
+        dbdevice, over_limit = incumbent
     inserted = False
     if dbdevice is None:
         dbdevice = UserDevice(
@@ -1539,15 +1590,18 @@ def _register_subscription_device(
     different_client = (
         not inserted and not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent)
     )
-    if different_client and (dbdevice.status != "unlinked" or not (user_agent or "").strip()):
+    if different_client and (dbdevice.status not in ("unlinked", "revoked") or not (user_agent or "").strip()):
         db.commit()
         return DeviceRegistration(unsupported=True)
 
-    over_limit = not is_device_within_limit(db, dbuser, dbdevice, lock=True)
+    if incumbent is None:
+        over_limit = not is_device_within_limit(db, dbuser, dbdevice, lock=True)
     keep_unlinked = dbdevice.status == "unlinked" and over_limit
-    # A different app without HWID can claim the shared record only when it gets a slot.
+    # An unlinked record retains the previous client until a slot is available.
     if not inserted and not (different_client and keep_unlinked):
-        _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
+        _update_device_metadata(
+            dbdevice, device_os, ver_os, device_model, user_agent, client_ip, replace_client=different_client
+        )
     full_stub = over_limit and (hard_mode or keep_unlinked)
     if not keep_unlinked:
         if not full_stub and dbdevice.status != "active":

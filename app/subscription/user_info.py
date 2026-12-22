@@ -83,6 +83,7 @@ def resolve_device_limit_subscription_state(
             user_agent,
             hard_mode=hard_mode,
             client_ip=client_ip,
+            read_only_auth=True,
         )
         device_limited = registration.over_limit
         unsupported_client = registration.unsupported

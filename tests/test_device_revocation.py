@@ -357,6 +357,75 @@ def test_unlink_succeeds_when_device_refresh_fails(client, db, monkeypatch, chan
         assert _device(fresh).status == "unlinked"
 
 
+def _isolate_subscription_render(sub, monkeypatch):
+    monkeypatch.setattr(sub, "xray", MagicMock(nodes={}, hosts={}))
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda _: {})
+    monkeypatch.setattr(sub, "get_panel_settings", lambda _: {})
+    for name in ("build_bs_context", "build_torrent_context", "build_address_context", "resolve_announce_text"):
+        monkeypatch.setattr(sub, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(sub, "build_subscription_response_headers", lambda **_kw: {})
+
+
+@pytest.mark.parametrize(
+    ("full", "hard", "expected"), [(False, True, "active"), (True, True, "limited"), (True, False, "active")]
+)
+def test_new_subscription_accepts_other_client_without_hwid_after_reset(
+    routes, client, db, monkeypatch, full, hard, expected
+):
+    """Только новый ключ позволяет сменить приложение без HWID по обычным правилам лимита."""
+    from app.db import crud
+    from app.db.models import Proxy, UserDevice
+    from app.models.proxy import ProxyTypes
+    from app.utils.jwt import create_subscription_token
+
+    _, sub = routes
+    device = _device(db)
+    device.hwid = crud.UNKNOWN_DEVICE_HWID
+    owner = device.user
+    old = create_subscription_token("owner")
+    owner.subscription_token = old
+    db.add(
+        Proxy(
+            user_id=owner.id, type=ProxyTypes.VLESS, settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""}
+        )
+    )
+    db.commit()
+    identity = device.id, device.first_seen
+    crud.revoke_user_sub(db, owner)
+    new = crud.ensure_subscription_token(db, owner).subscription_token
+    if full:
+        db.add(UserDevice(user_id=owner.id, hwid="keeper", status="active"))
+        db.commit()
+
+    _isolate_subscription_render(sub, monkeypatch)
+    monkeypatch.setattr(sub, "resolve_bot_settings", lambda _: {"sub_device_limit_hard_mode": hard})
+
+    def show_access(db, ctx, plan):
+        return sub.Response(
+            "revoked"
+            if ctx.is_revoked
+            else "unsupported"
+            if ctx.unsupported_blocks
+            else "servers"
+            if ctx.user.proxies
+            else "stub"
+        )
+
+    monkeypatch.setattr(sub, "render_subscription", show_access)
+    headers = {"user-agent": "OtherClient/2"}
+    assert client.get(f"/sub/{old}/v2ray", headers=headers).text == "revoked"
+    db.refresh(device)
+    assert (device.status, device.user_agent) == ("revoked", "Happ/1.0")
+    response = client.get(f"/sub/{new}/v2ray", headers=headers)
+    assert response.text == ("stub" if expected == "limited" else "servers")
+    db.refresh(device)
+    assert (device.id, device.first_seen) == identity
+    assert (device.status, device.user_agent) == (expected, "OtherClient/2")
+    assert (device.device_os, device.ver_os, device.device_model) == (None, None, None)
+    assert device.last_ip != "203.0.113.8"
+    assert client.get(f"/sub/{new}/v2ray", headers={"user-agent": "Happ/1.0"}).text == "unsupported"
+
+
 @pytest.mark.parametrize("suffix", ["", "/v2ray", "/devices/{id}/revoke"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_reset_after_link_validation_does_not_change_devices_or_new_token(
@@ -394,13 +463,8 @@ def test_reset_after_link_validation_does_not_change_devices_or_new_token(
         return context
 
     monkeypatch.setattr(sub, "resolve_subscription_context", reset_after_validation)
-    monkeypatch.setattr(sub, "xray", MagicMock(nodes={}, hosts={}))
+    _isolate_subscription_render(sub, monkeypatch)
     monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_: pytest.fail("stale background update"))
-    monkeypatch.setattr(sub, "resolve_bot_settings", lambda _: {})
-    monkeypatch.setattr(sub, "get_panel_settings", lambda _: {})
-    for name in ("build_bs_context", "build_torrent_context", "build_address_context", "resolve_announce_text"):
-        monkeypatch.setattr(sub, name, lambda *_a, **_kw: None)
-    monkeypatch.setattr(sub, "build_subscription_response_headers", lambda **_kw: {})
 
     def render(db, ctx, plan):
         assert ctx.is_revoked and not ctx.user.proxies and not ctx.user.inbounds
