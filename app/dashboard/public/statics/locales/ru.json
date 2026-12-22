@@ -565,6 +565,7 @@
   "panelSettings.xrayTemplates.date": "Дата",
   "panelSettings.xrayTemplates.restore": "Восстановить",
   "panelSettings.xrayTemplates.invalidJson": "Невалидный JSON",
+  "panelSettings.torrentNoteHint": "<torrent_duration> — назначенный срок, <torrent_remaining> — сколько осталось при обновлении подписки, <torrent_until> — дата и время окончания в UTC. Если ограничений несколько, берётся самое позднее окончание. Для старых записей без даты начала срок отображается как «—». В предпросмотре пример на 24 часа.",
   "panelSettings.tabTorrent": "Торренты",
   "panelSettings.tabJwtKey": "JWT ключ",
   "panelSettings.primaryJwtSecret": "Ключ подписи панели",

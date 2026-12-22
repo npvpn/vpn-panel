@@ -83,7 +83,12 @@ export function previewAnnounce(
   if (scenario === "normal") return fallback;
   const key = SCENARIO_ANNOUNCE_FIELD[scenario];
   const text = substitutePlaceholders(String(settings[key] || ""));
-  return text.trim() ? text : fallback;
+  if (!text.trim()) return fallback;
+  if (scenario !== "torrent") return text;
+  return text
+    .replace(/<torrent_duration>/g, "24 ч")
+    .replace(/<torrent_remaining>/g, "1 ч 15 мин")
+    .replace(/<torrent_until>/g, "16.12.2026 12:00:00 UTC");
 }
 
 export function previewServers(

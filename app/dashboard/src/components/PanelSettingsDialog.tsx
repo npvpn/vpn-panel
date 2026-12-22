@@ -1023,6 +1023,9 @@ export const PanelSettingsDialog: FC = () => {
                                 })
                               }
                             />
+                            <FormHelperText>
+                              {t("panelSettings.torrentNoteHint")}
+                            </FormHelperText>
                           </FormControl>
                         </VStack>
                       </Box>

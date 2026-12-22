@@ -99,7 +99,7 @@ def resolve_announce_text(
     if unsupported_blocks and str(bot_settings["sub_unsupported_client_announce_text"]).strip():
         return get_user_note(user, bot_settings["sub_unsupported_client_announce_text"])
     if torrent.has_blocks and str(bot_settings.get("sub_torrent_block_announce_text") or "").strip():
-        return get_user_note(user, bot_settings["sub_torrent_block_announce_text"])
+        return get_user_note(user, torrent.render_note(bot_settings["sub_torrent_block_announce_text"]))
     if bs.has_blocks and str(bot_settings["sub_bs_limit_announce_text"]).strip():
         return get_user_note(user, bot_settings["sub_bs_limit_announce_text"])
     return announce_text

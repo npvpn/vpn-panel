@@ -1171,3 +1171,62 @@ def test_journal_preserves_previous_ban_and_filters_by_start(client, db, monkeyp
         assert client.get(url, params=params).json() == []
     assert client.get(url, params={"since": "2026-12-16T00:00:00Z"}).json() == rows[:1]
     assert client.get(url, params={"limit": 101}).status_code == 422
+
+
+def test_subscription_torrent_note_uses_personal_deadline_and_same_period(db):
+    from types import SimpleNamespace
+
+    from app.db.models import ProxyHost, TorrentRestriction
+    from app.services.torrent_events import ingest, release
+    from app.services.torrent_projection import project
+    from app.subscription.bs_context import BsContext
+    from app.subscription.subscription_service import resolve_announce_text
+    from app.subscription.user_info import get_user_note
+
+    for host_id, tag in [(3, "NL"), (4, "DE")]:
+        db.add(ProxyHost(id=host_id, remark=tag, address="edge", inbound_tag=tag, nodes=[db.get(Node, 1)]))
+    db.add(User(id=2, username="bob"))
+    db.commit()
+    start = datetime(2026, 12, 15, 0, 0)
+    event = dict(
+        generation=project(db, 1, {}),
+        email="1.alice",
+        inbound_tag="NL",
+        event_id="bded4751-e117-4188-bb47-6328a928fb5a",
+        outbound_tag="TORRENT",
+        observed_at=1797292800,
+    )
+    assert ingest(db, 1, event, start, 1440) == "pending"
+    other = dict(event, event_id="246d929a-7aa4-476d-a4b1-10cd97c5bd14", inbound_tag="DE")
+    assert ingest(db, 1, other, start, 61) == "pending"
+    db.add(TorrentUserBlock(user_id=2, node_id=1, blocked_until=start + timedelta(days=5)))
+    db.commit()
+
+    def note(now):
+        settings = dict(
+            torrent_minutes=3,
+            sub_client_note="Обычная <tg_id>",
+            sub_torrent_block_announce_text="<tg_id> <torrent_duration> / <torrent_remaining> / <torrent_until> / <days_left>",
+        )
+        ctx = build_torrent_context(db, 1, is_revoked=False, is_expired=False, bot_settings=settings, now=now)
+        return resolve_announce_text(
+            SimpleNamespace(username="123_alice", expire=None),
+            is_revoked=False,
+            is_expired=False,
+            device_limited=False,
+            unsupported_blocks=False,
+            bs=BsContext(frozenset(), ""),
+            torrent=ctx,
+            bot_settings=settings,
+            get_user_note=get_user_note,
+        )
+
+    assert note(start + timedelta(minutes=30, seconds=1)) == "123 24 ч / 23 ч 30 мин / 16.12.2026 00:00:00 UTC / 0"
+    release(db.get(TorrentRestriction, (1, 3)), start + timedelta(minutes=31))
+    db.commit()
+    assert note(start + timedelta(hours=1, seconds=59)) == "123 1 ч 1 мин / 1 мин / 15.12.2026 01:01:00 UTC / 0"
+    assert note(start + timedelta(minutes=61)) == "Обычная 123"
+    db.add(TorrentUserBlock(user_id=1, node_id=1, blocked_until=start + timedelta(hours=2)))
+    db.commit()
+    assert note(start + timedelta(minutes=45)) == "123 — / 1 ч 15 мин / 15.12.2026 02:00:00 UTC / 0"
+    assert note(start + timedelta(minutes=90)) == "123 — / 30 мин / 15.12.2026 02:00:00 UTC / 0"

@@ -431,6 +431,7 @@
   "panelSettings.routingDefaultHint": "routing section for non-BS nodes. Empty = routing from the common template.",
   "panelSettings.routingBs": "Routing — BS nodes",
   "panelSettings.routingBsHint": "routing section for BS nodes (all traffic to proxy). Empty = routing from the common template.",
+  "panelSettings.torrentNoteHint": "<torrent_duration> مدت محدودیت، <torrent_remaining> زمان باقی‌مانده هنگام به‌روزرسانی اشتراک و <torrent_until> زمان پایان به UTC است. آخرین مهلت ملاک است. مدت نامشخص با «—» نشان داده می‌شود. پیش‌نمایش یک نمونه ۲۴ ساعته است.",
   "panelSettings.tabTorrent": "تورنت",
   "panelSettings.tabJwtKey": "JWT key",
   "panelSettings.primaryJwtSecret": "Panel signing key",
