@@ -30,6 +30,7 @@ def _render(
     pay_url: str = "",
     subscription_url: str = "",
     devices: list[dict] | None = None,
+    device_limit: int | None = None,
 ) -> str:
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(_DIR)), undefined=jinja2.ChainableUndefined)
     ctx = {
@@ -37,7 +38,7 @@ def _render(
         "token": "TOKEN",
         "devices_json": json.dumps(devices or []),
         "client_apps": {},
-        "user": {"subscription_url": subscription_url},
+        "user": {"subscription_url": subscription_url, "device_limit": device_limit},
         "devices": devices or [],
         "sub_path": "sub",
         "web_url": web_url,
@@ -513,12 +514,17 @@ def test_settings_header_cabinet_icon_not_duplicated(template, pay_url, has_cabi
 )
 def test_device_delete_only_where_server_allows(template, can_delete):
     # ключ устарел / подписка истекла — сервер отклоняет удаление (403), крестик не показываем
-    assert ('class="device-card__delete"' in _render(template)) is can_delete
+    html = _render(template, devices=[{"status": "limited"}])
+    assert ('class="device-card__delete"' in html) is can_delete
+    assert ('x-text="deviceAccessHint"' in html) is can_delete
 
 
-def test_tariff_device_count_is_live():
-    # после удаления устройства счётчик на «Тарифе» обновляется без перезагрузки
-    assert 'x-text="deviceLimit > 0 ? `${deviceCount} из ${deviceLimit}` : deviceCount"' in _render("index.html")
+@pytest.mark.parametrize(("limit", "expected"), [(2, "1 из 2"), (None, "1")])
+def test_tariff_device_count_is_live(limit, expected):
+    """На тарифе до и после загрузки JS занятые места считаются только по active."""
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}], device_limit=limit)
+    binding = 'x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount"'
+    assert f"<dd {binding}>{expected}</dd>" in html
 
 
 def test_linux_command_only_for_deb():

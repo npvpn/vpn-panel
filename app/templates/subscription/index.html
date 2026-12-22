@@ -1102,7 +1102,8 @@ get alternativeApps() {
                 <dd x-text="termText"></dd>
                 <dt>Устройства</dt>
                 {# живой счётчик: после удаления устройства обновляется без перезагрузки #}
-                <dd x-text="deviceLimit > 0 ? `${deviceCount} из ${deviceLimit}` : deviceCount">{% if user.device_limit %}{{ devices|length }} из {{ user.device_limit }}{% else %}{{ devices|length }}{% endif %}</dd>
+                {% set active_count = devices | selectattr("status", "equalto", "active") | list | length %}
+                <dd x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount">{{ active_count }}{% if user.device_limit %} из {{ user.device_limit }}{% endif %}</dd>
               </dl>
             </div>
             {% if page_state in ("expired", "revoked") %}{{ info_card(page_state) }}{% endif %}
@@ -1115,7 +1116,9 @@ get alternativeApps() {
                   <template x-if="group.status === 'limited'">
                     <header class="device-group__header">
                       <h3 class="device-group__title" x-text="`${isDeviceLimitReached ? 'Сверх лимита' : 'Без доступа к VPN'} · ${group.devices.length}`"></h3>
+                      {% if page_state not in ("revoked", "expired") %}
                       <p class="device-group__hint" x-text="deviceAccessHint"></p>
+                      {% endif %}
                     </header>
                   </template>
                   <div class="devices-list">
