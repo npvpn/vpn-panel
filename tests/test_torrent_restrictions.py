@@ -103,3 +103,66 @@ def test_manual_release_rechecks_disconnect_deadline_in_locked_row(engine):
         assert not operator.in_transaction()
         assert cached.revision == 1
         assert cached.state == "applied"
+
+
+def test_journal_migration_preserves_existing_restrictions_and_downgrade():
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    migration = run_path("app/db/migrations/versions/2554abcd0002_torrent_history.py")
+    with create_engine("sqlite://").begin() as conn:
+        for statement in (
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)",
+            "CREATE TABLE hosts (id INTEGER PRIMARY KEY, remark TEXT)",
+            "CREATE TABLE torrent_restrictions (user_id INTEGER, host_id INTEGER, reason TEXT, blocked_until DATETIME)",
+            "INSERT INTO users VALUES (1, 'alice')",
+            "INSERT INTO hosts VALUES (23, 'Finland')",
+            "INSERT INTO torrent_restrictions VALUES (1, 23, 'BOTNET', '2026-12-15 01:00:00')",
+        ):
+            conn.exec_driver_sql(statement)
+        with Operations.context(MigrationContext.configure(conn)):
+            migration["upgrade"]()
+            assert conn.exec_driver_sql(
+                "SELECT username, location, started_at, until FROM torrent_history h "
+                "JOIN torrent_restrictions r ON h.id=r.history_id"
+            ).one() == ("alice", "Finland", None, "2026-12-15 01:00:00")
+            migration["downgrade"]()
+            assert "torrent_history" not in sa.inspect(conn).get_table_names()
+            assert conn.exec_driver_sql("SELECT * FROM torrent_restrictions").one() == (
+                1,
+                23,
+                "BOTNET",
+                "2026-12-15 01:00:00",
+            )
+
+
+def test_journal_default_page_and_history_survive_removal(client, engine):
+    from app.db.models import TorrentHistory
+
+    with Session(engine) as db:
+        for i in range(12):
+            start = datetime(2026, 12, 1) + timedelta(days=i)
+            db.add(
+                TorrentHistory(
+                    id=f"ban-{i}",
+                    user_id=1,
+                    host_id=1,
+                    username="user-1",
+                    location="location-1",
+                    reason="TORRENT",
+                    sort_at=start,
+                    started_at=start,
+                    until=start + timedelta(hours=1),
+                )
+            )
+        db.commit()
+        db.query(TorrentRestriction).delete()
+        db.query(ProxyHost).delete()
+        db.query(User).delete()
+        db.commit()
+
+    first = client.get("/api/torrent-journal").json()
+    assert [r["id"] for r in first] == [f"ban-{i}" for i in range(11, 1, -1)]
+    assert all(r["state"] == "archived" and r["revision"] is None for r in first)
+    assert [r["id"] for r in client.get("/api/torrent-journal?offset=10").json()] == ["ban-1", "ban-0"]

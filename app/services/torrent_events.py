@@ -1,9 +1,9 @@
 """One transaction per delivery batch. Its caller owns commit and acknowledgement."""
 
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from app.db.models import TorrentEvent, TorrentIdentity, TorrentRestriction, User
+from app.db.models import ProxyHost, TorrentEvent, TorrentHistory, TorrentIdentity, TorrentRestriction, User
 from app.services.torrent_block import parse_log_email
 from app.services.torrent_projection import generation_for, topology
 from app.services.torrent_scope import resolve_scope
@@ -88,10 +88,15 @@ def ingest_batch(db, source, events, now, minutes, enabled_since=0):
         groups.setdefault((record.user_id, record.host_id), []).append((record, latest))
 
     # Concurrent polls must take user locks in the same order. No network I/O under locks.
+    locations = (
+        dict(db.query(ProxyHost.id, ProxyHost.remark).filter(ProxyHost.id.in_({h for _, h in groups})).all())
+        if groups
+        else {}
+    )
     locked = None
     for uid, host in sorted(groups):
         if uid != locked:
-            db.query(User.id).filter_by(id=uid).with_for_update().one()
+            (username,) = db.query(User.username).filter_by(id=uid).with_for_update().one()
             locked = uid
         row = db.get(TorrentRestriction, (uid, host), with_for_update=True, populate_existing=True)
         for record, latest in groups[uid, host]:
@@ -109,6 +114,20 @@ def ingest_batch(db, source, events, now, minutes, enabled_since=0):
             row.targets = sorted(previous.union(targets[host]))
             row.blocked_until = record.observed_at + duration
             row.reason = record.reason
+            row.history_id = str(uuid4())
+            db.add(
+                TorrentHistory(
+                    id=row.history_id,
+                    user_id=uid,
+                    host_id=host,
+                    username=username or "",
+                    location=locations[host],
+                    reason=row.reason,
+                    started_at=record.observed_at,
+                    sort_at=record.observed_at,
+                    until=row.blocked_until,
+                )
+            )
             record.result = row.state = "pending"
     db.add_all(r for r in records if r is not None)
     return [(r.result, r.user_id, r.host_id) if r is not None else ("duplicate", None, None) for r in records]
