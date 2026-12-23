@@ -298,6 +298,18 @@ Core settings (`xray_config.json`) плюс пользователей из БД
 выбором охвата; `app.xray.operations` по-прежнему владеет постановкой
 перезапуска в очередь и сетевым вызовом.
 
+### VLESS Encryption (NPVPN-2657)
+
+Сервер VLESS-инбаунда с шифрованием держит `settings.decryption`, клиентская пара
+лежит рядом в `settings.encryption`. Обе строки выдаёт `xray vlessenc`; xray-сервер
+неизвестное поле пропускает. `app.xray.vless_encryption` отдаёт клиентскую строку
+только при паре. `decryption` без `encryption` даёт `none` и ERROR в лог: такого
+клиента сервер не пустит, но уже заведённые инбаунды не роняют загрузку конфига.
+Ключ идёт в подписку через словарь инбаунда: ссылка v2ray получает параметр
+`encryption`, v2ray JSON — `users[].encryption`. Clash Meta и sing-box хосты такого
+инбаунда не получают. Каскад берёт ключ из того же инбаунда выхода, как и
+настройки XHTTP: outbound входа шлёт его в `users[].encryption`.
+
 ### Допуск запросов к БД
 
 Обе HTTP-зависимости сессии (`get_db`, `get_db_for_sync_handler`) сначала

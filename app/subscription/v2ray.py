@@ -87,6 +87,7 @@ class V2rayShareLink(str):
                 port=inbound["port"],
                 id=settings["id"],
                 flow=settings.get("flow", ""),
+                encryption=inbound.get("encryption", "none"),
                 net=net,
                 tls=inbound["tls"],
                 sni=inbound.get("sni", ""),
@@ -248,9 +249,13 @@ class V2rayShareLink(str):
         mode: str = "auto",
         heartbeatPeriod: int = 0,
         xhttp_extra: dict | None = None,
+        encryption: str = "none",
     ):
 
         payload = {"security": tls, "type": net, "headerType": type}
+        # NPVPN-2657: VLESS Encryption; при none ссылка прежняя — клиенты и так берут none.
+        if encryption and encryption != "none":
+            payload["encryption"] = encryption
         if flow and (tls in ("tls", "reality") and net in ("tcp", "raw", "kcp") and type != "http"):
             payload["flow"] = flow
 
@@ -863,11 +868,11 @@ class V2rayJsonConfig(str):
         }
 
     @staticmethod
-    def vless_config(address=None, port=None, id=None, flow="", *, network: str = "") -> dict:
+    def vless_config(address=None, port=None, id=None, flow="", *, network: str = "", encryption: str = "none") -> dict:
         user = {
             "id": id,
             "security": "auto",
-            "encryption": "none",
+            "encryption": encryption or "none",  # NPVPN-2657: ключ VLESS Encryption из инбаунда
             "email": "https://gozargah.github.io/marzban/",
             "alterId": 0,
         }
@@ -1048,7 +1053,12 @@ class V2rayJsonConfig(str):
             else:
                 flow = None
             outbound["settings"] = self.vless_config(
-                address=address, port=port, id=settings["id"], flow=flow, network=net
+                address=address,
+                port=port,
+                id=settings["id"],
+                flow=flow,
+                network=net,
+                encryption=inbound.get("encryption", "none"),
             )
         elif protocol == "trojan":
             outbound["settings"] = self.trojan_config(address=address, port=port, password=settings["password"])

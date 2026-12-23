@@ -103,6 +103,21 @@ def test_entry_adds_outbound_and_rule():
     assert rule == {"type": "field", "inboundTag": ["VLESS_TCP"], "outboundTag": tag}
 
 
+def test_entry_sends_vless_encryption_key_from_route():
+    """NPVPN-2657: выход с VLESS Encryption пускает служебного клиента только с ключом."""
+    r = route(exit_id=7)
+    r["encryption"] = "mlkem768x25519plus.native.0rtt.client-key"
+    result = cascade_config(base(), role="entry", entry_routes=[r])
+    user = result["outbounds"][-1]["settings"]["vnext"][0]["users"][0]
+    assert user["encryption"] == "mlkem768x25519plus.native.0rtt.client-key"
+    assert user["flow"] == "xtls-rprx-vision"
+
+
+def test_entry_without_encryption_key_sends_none():
+    result = cascade_config(base(), role="entry", entry_routes=[route(exit_id=7)])
+    assert result["outbounds"][-1]["settings"]["vnext"][0]["users"][0]["encryption"] == "none"
+
+
 def test_entry_uses_fingerprint_from_route():
     r = route(exit_id=7)
     r["fingerprint"] = "qq"
