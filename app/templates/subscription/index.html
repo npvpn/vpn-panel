@@ -260,7 +260,10 @@
           async revokeDevice(deviceId) {
             this.revokingId = deviceId;
             try {
-              const response = await fetch(`/{{ sub_path }}/{{ token }}/devices/${deviceId}/revoke`);
+              // Защитная страница CDN может прийти с кодом 200. Панель подтверждает отзыв только кодом 204.
+              const response = await fetch(`/{{ sub_path }}/{{ token }}/devices/${deviceId}/revoke`, {
+                referrerPolicy: 'no-referrer',
+              });
               if (response.status !== 204) throw new Error(`revoke failed: ${response.status}`);
               this.devices = this.devices.filter((device) => device.id !== deviceId);
               // Как в /info для status-poll.js, место занимают только активные устройства.

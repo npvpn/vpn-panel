@@ -13,7 +13,7 @@
   async function checkStatus() {
     let response;
     try {
-      response = await fetch(infoUrl);
+      response = await fetch(infoUrl, { referrerPolicy: 'no-referrer' });
     } catch {
       return; // Сеть недоступна — просто попробуем на следующем тике.
     }
@@ -25,7 +25,12 @@
       return;
     }
 
-    const data = await response.json();
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      return; // При HTML-ответе от CDN или обрыве связи повторим опрос на следующем тике.
+    }
     const statusChanged = data.status && data.status !== initialStatus;
 
     let deviceLimitTriggered = false;
