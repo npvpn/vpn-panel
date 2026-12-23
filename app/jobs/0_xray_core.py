@@ -35,15 +35,18 @@ def _should_force_reconnect(node_id: int, status: NodeStatus, now: float) -> boo
     return False
 
 
+def _start_api_cooldown(node_id: int, now: float) -> None:
+    """Операция на ноде могла перезапустить Xray: счёт неудач и пауза идут заново."""
+    _api_failures.pop(node_id, None)
+    _api_restart_last[node_id] = now
+
+
 def _silent_api_needs_restart(node_id: int, now: float) -> bool:
     """Xray запущен, но API не ответил: занят или завис? Рестарт рвёт всех клиентов."""
     if now - _api_restart_last.get(node_id, 0) < XRAY_NODE_API_RESTART_COOLDOWN:
         return False
-    failures = _api_failures.get(node_id, 0) + 1
-    if failures < XRAY_NODE_API_FAILURES_BEFORE_RESTART:
-        _api_failures[node_id] = failures
-        return False
-    return True
+    _api_failures[node_id] = _api_failures.get(node_id, 0) + 1
+    return _api_failures[node_id] >= XRAY_NODE_API_FAILURES_BEFORE_RESTART
 
 
 def _recover_pending_nodes(node_ids, *, deleting=False):
@@ -93,12 +96,15 @@ def core_health_check():
             continue
 
         if dbnode.status == NodeStatus.connected:
+            if xray.operations.is_connect_in_progress(node_id):
+                _start_api_cooldown(node_id, now)
+                continue
+
             if not node.connected:
+                _start_api_cooldown(node_id, now)
                 # Soft reconnect: try_restore / start without /connect when session is kept
                 # across a transient ping failure (avoids node takeover + Xray stop).
                 if reconnects_scheduled >= max_reconnects:
-                    continue
-                if xray.operations.is_connect_in_progress(node_id):
                     continue
                 logger.debug(
                     f"[health] node_id={node_id} ({dbnode.name}): DB=connected but ping failed → "
@@ -116,26 +122,32 @@ def core_health_check():
                     node.api.get_sys_stats(timeout=2)
             except (ConnectionError, NodeAPIError, xray_exc.XrayError) as exc:
                 if not _silent_api_needs_restart(node_id, now):
-                    logger.debug(
-                        f"[health] node_id={node_id} ({dbnode.name}): API silent "
-                        f"({type(exc).__name__}: {exc}) → wait, no restart"
-                    )
+                    if _api_failures.get(node_id) == 1:
+                        logger.warning(
+                            f"[health] node_id={node_id} ({dbnode.name}): API silent "
+                            f"({type(exc).__name__}: {exc}) → wait, no restart"
+                        )
                     continue
                 reason = (
                     f"API silent {XRAY_NODE_API_FAILURES_BEFORE_RESTART} checks in a row ({type(exc).__name__}: {exc})"
                 )
             else:
-                _api_failures.pop(node_id, None)
+                failures = _api_failures.pop(node_id, 0)
                 if xray_started:
+                    if failures:
+                        logger.info(
+                            f"[health] node_id={node_id} ({dbnode.name}): API answers again "
+                            f"after {failures} failed checks, no restart"
+                        )
                     continue
                 reason = "Xray core is not started on node"
 
             logger.warning(f"[health] node_id={node_id} ({dbnode.name}): {reason} → restart Xray")
-            _api_failures.pop(node_id, None)
-            _api_restart_last[node_id] = now
+            _start_api_cooldown(node_id, now)
             xray.operations.restart_node(node_id, manual=False)
             continue
 
+        _start_api_cooldown(node_id, now)
         if dbnode.status not in (NodeStatus.error, NodeStatus.connecting):
             continue
 
