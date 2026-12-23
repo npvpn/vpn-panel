@@ -12,6 +12,11 @@ from app.xray.cascade_config import PERSONAL_PREFIX as PREFIX
 from app.xray.cascade_config import _personal_rules
 
 BALANCER = "CASCADE_BAL_" + PREFIX
+RECONCILE_SUFFIX = "reconcile"
+
+
+def needs_reconcile(revision: str | None) -> bool:
+    return bool(revision and revision.partition(".")[2] == RECONCILE_SUFFIX)
 
 
 def plan(state, options, *, exit_only=False):
@@ -73,7 +78,7 @@ def compile_config(core, config):
     return compiled.outbound, router
 
 
-def apply_delta(api, core, state, options, *, exit_only=False):
+def apply_delta(api, core, state, options, *, exit_only=False, before_replace=None):
     import grpc
 
     from xray_api import exceptions
@@ -109,6 +114,7 @@ def apply_delta(api, core, state, options, *, exit_only=False):
     added_clients = []
     added_outbounds = []
     replacing_rules = False
+    restore_snapshot = None
     try:
         for tag, email in clients.keys() - old_clients:
             account = VLESSAccount(email=email, id=clients[tag, email], flow=state["flows"][tag])
@@ -127,26 +133,42 @@ def apply_delta(api, core, state, options, *, exit_only=False):
                         raise
                     continue
                 added_outbounds.append(ob.tag)
+            if before_replace is not None:
+                restore_snapshot = before_replace()
             # Xray replaces the complete rule list, including the node's API rule.
             replacing_rules = True
             router.AddRule(AddRuleRequest(config=rules, shouldAppend=False), timeout=30)
     except Exception:
+        routing_restored = not replacing_rules
         if replacing_rules:
             try:
                 router.AddRule(AddRuleRequest(config=rollback, shouldAppend=False), timeout=30)
             except Exception:
                 logger.exception("Could not restore pre-update cascade routing")
+            else:
+                routing_restored = True
+        if not routing_restored:
+            # The replacement rules may already be using the new resources.
+            raise
         # Only a successful add proves ownership. Reconcile ambiguous RPCs on the next sync.
+        cleanup_confirmed = True
         for tag in reversed(added_outbounds):
             try:
                 remove_outbound(tag)
             except Exception:
+                cleanup_confirmed = False
                 logger.exception("Could not roll back cascade outbound tag=%s", tag)
         for tag, email in reversed(added_clients):
             try:
                 remove_client(tag, email)
             except Exception:
+                cleanup_confirmed = False
                 logger.exception("Could not roll back cascade client inbound=%s email=%s", tag, email)
+        if cleanup_confirmed and restore_snapshot is not None:
+            try:
+                restore_snapshot()
+            except Exception:
+                logger.exception("Could not confirm restored cascade snapshot")
         raise
     for tag in old_tags - tags:
         remove_outbound(tag)
@@ -168,14 +190,45 @@ def sync(sessions, node_id, node, session, expected, revision):
     with _node_operation_lock(node_id):
         if xray.nodes.get(node_id) is not node or node._session_id != session:
             raise RuntimeError("Node session changed")
+        if needs_reconcile(expected):
+            raise RuntimeError("Unconfirmed cascade routing requires reconciliation")
         with sessions() as db:
             options = _cascade_kwargs(db, db.get(Node, node_id))
             if options.get("torrent_revision") != revision:
                 raise RuntimeError("Desired configuration changed")
         state = node.pilot_request(session, "/torrent-sync", expected=expected)
-        updated = apply_delta(
-            node.api, xray.core.executable_path, state, options, exit_only=revision == exit_revision(revision)
-        )
-        result = node.pilot_request(session, "/torrent-sync", expected=expected, revision=revision, state=updated)
-        if result.get("revision") != revision:
-            raise RuntimeError("Unconfirmed hot configuration")
+        snapshot_revision = expected
+
+        def commit_snapshot(current, target, snapshot):
+            result = node.pilot_request(session, "/torrent-sync", expected=current, revision=target, state=snapshot)
+            if result.get("revision") != target:
+                raise RuntimeError("Unconfirmed hot configuration")
+
+        def mark_pending():
+            nonlocal snapshot_revision
+            pending = f"{expected.partition('.')[0]}.{RECONCILE_SUFFIX}"
+            # Leave a process-bound marker before rules can diverge from the snapshot.
+            snapshot_revision = pending
+            commit_snapshot(expected, pending, state)
+
+            def restore_snapshot():
+                nonlocal snapshot_revision
+                commit_snapshot(pending, expected, state)
+                snapshot_revision = expected
+
+            return restore_snapshot
+
+        try:
+            updated = apply_delta(
+                node.api,
+                xray.core.executable_path,
+                state,
+                options,
+                exit_only=revision == exit_revision(revision),
+                before_replace=mark_pending,
+            )
+            commit_snapshot(snapshot_revision, revision, updated)
+        except Exception:
+            if snapshot_revision != expected:
+                node.torrent_revision = None
+            raise

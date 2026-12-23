@@ -1108,7 +1108,9 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
-def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool = True) -> User:
+def update_user(
+    db: Session, dbuser: User, modify: UserModify, *, commit: bool = True, revoked_subscription: bool = False
+) -> User:
     """
     Updates a user with new details.
 
@@ -1123,18 +1125,25 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
 
+    # A reset also reconciles old accounts when there are no configured proxies left.
+    proxy_changed = revoked_subscription
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
         for proxy_type, settings in modify.proxies.items():
             dbproxy = db.query(Proxy).where(Proxy.user == dbuser, Proxy.type == proxy_type).first()
+            new_settings = settings.dict(no_obj=True)
             if dbproxy:
-                dbproxy.settings = settings.dict(no_obj=True)
+                if dbproxy.settings != new_settings:
+                    dbproxy.settings = new_settings
+                    proxy_changed = True
             else:
-                new_proxy = Proxy(type=proxy_type, settings=settings.dict(no_obj=True))
+                proxy_changed = True
+                new_proxy = Proxy(type=proxy_type, settings=new_settings)
                 dbuser.proxies.append(new_proxy)
                 added_proxies.update({proxy_type: new_proxy})
         for proxy in dbuser.proxies:
             if proxy.type not in modify.proxies:
+                proxy_changed = True
                 db.delete(proxy)
     if modify.inbounds:
         for proxy_type, tags in modify.excluded_inbounds.items():
@@ -1142,7 +1151,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                 Proxy.user == dbuser, Proxy.type == proxy_type
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
-                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=commit) for tag in tags]
+                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=False) for tag in tags]
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1160,7 +1169,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                     ):
                         reminder = get_notification_reminder(db, dbuser.id, ReminderType.data_usage, threshold=percent)
                         if reminder:
-                            delete_notification_reminder(db, reminder, commit=commit)
+                            delete_notification_reminder(db, reminder, commit=False)
 
             else:
                 dbuser.status = UserStatus.limited
@@ -1179,7 +1188,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                             db, dbuser.id, ReminderType.expiration_date, threshold=days_left
                         )
                         if reminder:
-                            delete_notification_reminder(db, reminder, commit=commit)
+                            delete_notification_reminder(db, reminder, commit=False)
             else:
                 dbuser.status = UserStatus.expired
 
@@ -1224,10 +1233,21 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
 
     dbuser.edit_at = datetime.utcnow()
 
-    if commit:
-        db.commit()
-    else:
+    if proxy_changed or not commit:
         db.flush()
+    if proxy_changed:
+        from app.services.bot_access_delivery import record_user_access
+
+        record_user_access(db, dbuser)
+
+    if commit:
+        try:
+            db.commit()
+        finally:
+            if proxy_changed:
+                from app.services.bot_access_delivery import schedule_ready_nodes
+
+                schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 
@@ -1752,14 +1772,7 @@ def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     modify = UserModify.model_validate(
         {"proxies": {proxy_type: settings.dict(no_obj=True) for proxy_type, settings in user.proxies.items()}}
     )
-    dbuser = update_user(db, dbuser, modify, commit=commit)
-
-    if commit:
-        db.commit()
-    else:
-        db.flush()
-    db.refresh(dbuser)
-    return dbuser
+    return update_user(db, dbuser, modify, commit=commit, revoked_subscription=True)
 
 
 def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:

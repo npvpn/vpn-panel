@@ -8,21 +8,18 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from threading import BoundedSemaphore, Lock
-from typing import Any, Literal, cast
-from uuid import uuid4
+from typing import Literal, cast
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import inspect
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import logger, xray
 from app.db import GetDB, crud, get_db
-from app.db.models import Bot, BotAccessRevocation, Node, ProxyHost, User, UserDevice
+from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
 from app.services.bot_access_recovery import RecoveryQueue
 from app.services.user_delivery_lock import delivery_lock
@@ -571,39 +568,6 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
         dbuser = _lock_owned_user(db, bot_id, username)
         dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
         dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
-        email = f"{dbuser.id}.{username}"
-        values = [
-            {
-                "id": str(uuid4()),
-                "node_id": node_id,
-                "bot_id": bot_id,
-                "user_id": dbuser.id,
-                "email": email,
-                "created_at": datetime.utcnow(),
-            }
-            for (node_id,) in db.query(Node.id).all()
-        ]
-        if values:
-            table = cast(Any, BotAccessRevocation.__table__)
-            stmt: Any
-            if db.get_bind().dialect.name == "mysql":
-                stmt = mysql_insert(table).values(values)
-                stmt = stmt.on_duplicate_key_update(
-                    id=stmt.inserted.id,
-                    bot_id=stmt.inserted.bot_id,
-                    attempted_at=None,
-                )
-            else:
-                sqlite_stmt = sqlite_insert(table).values(values)
-                stmt = sqlite_stmt.on_conflict_do_update(
-                    index_elements=[table.c.node_id, table.c.user_id, table.c.email],
-                    set_={
-                        "id": sqlite_stmt.excluded.id,
-                        "bot_id": sqlite_stmt.excluded.bot_id,
-                        "attempted_at": None,
-                    },
-                )
-            db.execute(stmt)
         try:
             _commit_user(db, dbuser)
         finally:

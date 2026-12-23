@@ -53,7 +53,14 @@ export function TorrentRestrictions({
     { node: number; inbound: string; locations: string[] }[]
   >([]);
   const [pending, setPending] = useState<
-    { node: number; waiting_for: number[]; confirmed: boolean }[]
+    {
+      node: number;
+      waiting_for: number[];
+      confirmed: boolean;
+      source: string | null;
+      backlog: boolean;
+      current: boolean;
+    }[]
   >([]);
   const [checkFailed, setCheckFailed] = useState(false);
   useEffect(() => {
@@ -167,7 +174,7 @@ export function TorrentRestrictions({
       <Text fontSize="sm">
         Ограничение запрещает новые подключения. Нода пытается завершить
         подтверждённые TCP-соединения пользователя на этой локации. Остальные
-        передачи могут продолжаться. Первое включение и изменение схемы
+        передачи могут продолжаться. Включение, выключение и изменение схемы
         маршрутов могут перезапустить Xray на затронутых нодах.
       </Text>
       {settings.torrent_enabled && (
@@ -181,9 +188,24 @@ export function TorrentRestrictions({
         pending.map((item) => (
           <Text role="alert" key={item.node}>
             Нода №{item.node} ·{" "}
-            {item.confirmed
+            {!item.source
+              ? "нет подтверждения конфигурации"
+              : item.source === "lagging"
+              ? "чтение журнала отстаёт"
+              : item.source === "missing"
+              ? "файл access.log отсутствует"
+              : item.source === "disabled"
+              ? "журнал доступа Xray выключен"
+              : item.source === "paused"
+              ? "сбор событий приостановлен"
+              : item.source === "unknown"
+              ? "обновите ноду для проверки журнала"
+              : item.source !== "ready"
+              ? "ошибка чтения журнала доступа"
+              : !item.current
               ? "конфигурация устарела"
-              : "нет подтверждения конфигурации"}
+              : "идёт доставка событий"}
+            {item.backlog && " · в очереди есть ещё события"}
             {item.waiting_for.length > 0 &&
               " · ожидает выходы №" + item.waiting_for.join(", ")}
           </Text>

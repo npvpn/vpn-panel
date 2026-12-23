@@ -188,12 +188,21 @@ def rollout_status(db):
 
     _, _, _, dependencies, desired = snapshot(db)
     actual = {nid: getattr(node, "torrent_revision", None) for nid, node in list(xray.nodes.items())}
-    return [
-        {
-            "node": nid,
-            "waiting_for": sorted(waiting_for_exits(nid, desired, actual, dependencies)),
-            "confirmed": bool(actual.get(nid)),
-        }
-        for nid, revision in desired.items()
-        if actual.get(nid) != revision
-    ]
+    pending = []
+    for nid, revision in desired.items():
+        node = xray.nodes.get(nid)
+        source = getattr(node, "torrent_source", "unknown") if actual.get(nid) else None
+        backlog = bool(getattr(node, "torrent_backlog", False))
+        if actual.get(nid) == revision and source == "ready" and not backlog:
+            continue
+        pending.append(
+            {
+                "node": nid,
+                "waiting_for": sorted(waiting_for_exits(nid, desired, actual, dependencies)),
+                "confirmed": bool(actual.get(nid)) and source == "ready" and not backlog,
+                "source": source,
+                "backlog": backlog,
+                "current": actual.get(nid) == revision,
+            }
+        )
+    return pending

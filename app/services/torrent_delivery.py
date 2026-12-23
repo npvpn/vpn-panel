@@ -6,8 +6,9 @@ from app.services.panel_settings import lock_torrent_policy
 from app.services.torrent_events import ingest_batch
 
 
-def receive(sessions, source, request, now):
-    response = request("/torrent-events")
+def receive(sessions, source, request, now, *, response=None):
+    if response is None:
+        response = request("/torrent-events")
     events = []
     for event in response["events"]:
         if not isinstance(event, dict) or not isinstance(event.get("event_id"), str):

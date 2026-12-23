@@ -1,3 +1,10 @@
+"""Откат правил, клиентов и outbound при сбое горячего обновления Xray."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import grpc
 import pytest
 
@@ -97,6 +104,78 @@ def test_rejected_hot_update_removes_resources_from_failed_attempt(cascade):
     assert core.routing == "previous"
     assert core.outbounds == {"direct"}
     assert core.clients == {("exit-a", "ordinary-user")}
+
+
+def test_failed_rule_rollback_preserves_resources_for_active_rules(cascade, monkeypatch):
+    """После потери ответа AddRule ресурсы нужны до подтверждённого отката."""
+    core, state, options = cascade
+    config, _ = torrent_hot.plan(state, options)
+    outbound = config["outbounds"][0]["tag"]
+
+    def fail_rollback(request, *, timeout):
+        if request.config.type == "previous":
+            raise TimeoutError("rollback not applied")
+        core.routing = request.config.type
+        raise TimeoutError("update reply lost")
+
+    monkeypatch.setattr(core, "AddRule", fail_rollback)
+
+    with pytest.raises(TimeoutError, match="update reply lost"):
+        torrent_hot.apply_delta(core, "xray", state, options)
+
+    assert core.routing == "updated"
+    assert core.outbounds == {"direct", outbound}
+    assert core.clients == {("exit-a", "ordinary-user"), ("exit-a", "cascade-first")}
+
+
+@pytest.mark.parametrize("restore_rules", [True, False])
+def test_sync_marks_unconfirmed_routing_on_node(cascade, monkeypatch, restore_rules):
+    """Опрос увидит незавершённое обновление, даже если желаемая ревизия вернётся к прежней."""
+    from app import xray
+    from app.xray import operations
+
+    core, snapshot, options = cascade
+    previous = "gen.previous.entry"
+    target = "gen.updated.entry"
+    reported = previous
+    options["torrent_revision"] = target
+    add_rule = core.AddRule
+
+    def request(session, path, *, expected, revision=None, state=None):
+        nonlocal reported
+        assert session == "session"
+        assert path == "/torrent-sync"
+        assert expected == reported
+        if revision is None:
+            return snapshot
+        assert state == snapshot
+        reported = revision
+        return {"revision": reported}
+
+    def replace_rules(request, *, timeout):
+        assert torrent_hot.needs_reconcile(reported)
+        if not restore_rules and request.config.type == "previous":
+            raise TimeoutError("rollback not applied")
+        add_rule(request, timeout=timeout)
+
+    node = SimpleNamespace(_session_id="session", api=core, pilot_request=request, torrent_revision=previous)
+    monkeypatch.setattr(xray, "nodes", {1: node}, raising=False)
+    monkeypatch.setattr(xray, "core", SimpleNamespace(executable_path="xray"), raising=False)
+    monkeypatch.setattr(operations, "_node_operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(operations, "_cascade_kwargs", lambda *_: options)
+    monkeypatch.setattr(core, "AddRule", replace_rules)
+
+    def sessions():
+        return nullcontext(SimpleNamespace(get=lambda *_: None))
+
+    with pytest.raises(RejectedUpdate):
+        torrent_hot.sync(sessions, 1, node, "session", previous, target)
+
+    if restore_rules:
+        assert reported == previous
+    else:
+        assert reported == "gen.reconcile"
+        assert node.torrent_revision is None
 
 
 def test_rollback_preserves_resources_that_existed_before_the_attempt(cascade):

@@ -362,8 +362,11 @@ def _deliver_remote_account(write, api, inbound_tag, email, node_id, uid):
                     return
             write(api, inbound_tag, current)
     except SQLAlchemyError:
-        # Keep a single retry per destination without sleeping in the worker or
-        # retaining credentials. A replacement transport receives a full config.
+        from app.services.bot_access_delivery import schedule_node
+
+        # Proxy changes already recorded per-node work in their commit. Keep
+        # the delayed retry for ordinary delivery with no durable work.
+        schedule_node(node_id)
         scheduler.add_job(
             _retry_remote_account,
             trigger="date",

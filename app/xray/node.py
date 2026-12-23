@@ -599,8 +599,10 @@ class ReSTXRayNode:
         logger.debug(f"[node.start] POST /start ({self._node_tag()} {self._session_tag()})")
         try:
             res = self.make_request("/start", timeout=XRAY_NODE_REST_START_TIMEOUT, config=config_json)
+            self.torrent_idle_session = None
         except NodeAPIError as exc:
             if exc.detail == "Xray is started already":
+                self.torrent_idle_session = None
                 self._started = True
                 self._setup_api()
                 logger.debug(
@@ -645,6 +647,7 @@ class ReSTXRayNode:
         )
         res = self.make_request("/restart", timeout=XRAY_NODE_REST_RESTART_TIMEOUT, config=config_json)
 
+        self.torrent_idle_session = None
         self._started = True
         self._setup_api()
         logger.debug(f"[node.restart] /restart ok ({self._node_tag()} {self._session_tag()})")

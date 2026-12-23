@@ -55,7 +55,7 @@ def test_reciprocal_cascade_confirms_exit_accounts_before_switching_entries(monk
         if path == "/":
             return {"capabilities": {"torrent_events": 1, "torrent_hot": 1}}
         assert path == "/torrent-events"
-        return {"events": [], "revision": revisions.get(node_id)}
+        return {"events": [], "source_status": "ready", "revision": revisions.get(node_id)}
 
     def install(node_id, hot=False):
         with sessions() as db:
@@ -166,3 +166,110 @@ def test_poll_ignores_disabled_deleting_and_retired_sessions(monkeypatch):
     calls.clear()
     job.poll()
     assert calls[-2:] == [("2", "/"), ("2", "/torrent-events")]
+
+
+def test_disable_drains_then_reverts_cascade_and_recovers_source(monkeypatch):
+    from app.services import panel_settings
+    from app.services.torrent_projection import options
+    from app.xray.cascade_config import cascade_config, cascade_outbound_tag
+    from tests.test_cascade_config import route
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as db:
+        db.add_all(
+            Node(id=i, name=f"node-{i}", address=f"192.0.2.{i}", port=62050, api_port=62051, status="connected")
+            for i in (1, 2)
+        )
+        _add_route(db, 1, 2, "client", "exit")
+        db.add(User(id=1, username="first"))
+
+    setting = {"torrent_enabled": True}
+    installed = {}
+    calls = []
+    restarts = []
+    status = {1: "ready", 2: "ready"}
+    backlog = set()
+
+    def request(session, path, **kwargs):
+        nid = int(session)
+        if path == "/":
+            return {"capabilities": {"torrent_events": 1, "torrent_hot": 1, "torrent_control": 1}}
+        assert kwargs["collect"] == setting["torrent_enabled"]
+        calls.append(nid)
+        config = installed.get(nid, {})
+        return dict(
+            events=[],
+            revision=config.get("torrent_revision"),
+            generation=config.get("torrent_generation"),
+            source_status=status[nid],
+            backlog=nid in backlog,
+        )
+
+    def restart(nid, *, manual):
+        assert not manual
+        with sessions() as db:
+            installed[nid] = options(db, nid)
+        restarts.append(nid)
+
+    peers = {i: SimpleNamespace(_session_id=str(i), pilot_request=request) for i in (1, 2)}
+    monkeypatch.setattr(job.xray, "nodes", peers, raising=False)
+    monkeypatch.setattr(job, "GetDB", sessions)
+    monkeypatch.setattr(job, "get_panel_settings", lambda _: setting)
+    monkeypatch.setattr(panel_settings, "get_panel_settings", lambda _: setting)
+    monkeypatch.setattr(job, "restart_node", restart)
+    for _ in range(3):
+        job.poll()
+    assert "1.first" in installed[1]["personal"]["client"]
+    status[2] = "missing"
+    job.poll()
+    with sessions() as db:
+        (problem,) = rollout_status(db)
+        assert not problem["confirmed"] and problem["source"] == "missing"
+    status[2] = "ready"
+    backlog.add(2)
+    job.poll()
+    with sessions() as db:
+        assert rollout_status(db)[0]["backlog"]
+    backlog.clear()
+    job.poll()
+    with sessions() as db:
+        assert rollout_status(db) == []
+    assert restarts == [2, 1]
+    installed[1]["torrent_revision"] = installed[1]["torrent_generation"] + ".reconcile"
+    job.poll()
+    assert restarts == [2, 1, 1]
+    setting["torrent_enabled"] = False
+    backlog.add(1)
+    job.poll()
+    assert installed[1] and installed[2]
+    backlog.clear()
+    backlog.add(2)
+    job.poll()
+    assert installed[1] == {} and installed[2]
+    with sessions.begin() as db:
+        db.add(User(id=2, username="second"))
+    job.poll()
+    assert installed[2]
+    config = cascade_config(
+        {"inbounds": [], "outbounds": [], "routing": {"rules": []}},
+        role="entry",
+        entry_routes=[route(2, "client", "exit")],
+        **installed[1],
+    )
+    # A new subscriber matches the shared rule without a per-user allowlist.
+    assert config["routing"]["rules"] == [
+        {"type": "field", "inboundTag": ["client"], "outboundTag": cascade_outbound_tag(2, "exit")}
+    ]
+    backlog.clear()
+    job.poll()
+    job.poll()
+    calls.clear()
+    job.poll()
+    assert calls == [] and installed == {1: {}, 2: {}}
+    setting["torrent_enabled"] = True
+    for _ in range(3):
+        job.poll()
+    assert "2.second" in installed[1]["personal"]["client"]
+    engine.dispose()
