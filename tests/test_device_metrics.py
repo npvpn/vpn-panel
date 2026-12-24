@@ -27,7 +27,9 @@ def test_counts_active_devices_and_users_over_limit():
         other = Bot(username="other")
         db.add_all([bot, other])
         db.flush()
-        user = User(username="u", bot_id=bot.id, device_limit=1)
+        user = User(username="u", bot_id=bot.id, device_limit=2)
+        empty = User(username="empty", bot_id=bot.id, device_limit=3)
+        db.add(empty)
         unlimited = User(username="v", bot_id=other.id, device_limit=None)
         db.add_all([user, unlimited])
         db.flush()
@@ -41,7 +43,7 @@ def test_counts_active_devices_and_users_over_limit():
             ]
         )
         db.flush()
-        assert collect_counts(db) == {str(bot.id): (2, 1, 1), str(other.id): (1, 0, 0)}
+        assert collect_counts(db) == {str(bot.id): (2, 1, 1, 5), str(other.id): (1, 0, 0, 0)}
 
 
 @pytest.mark.parametrize("limited_count", [0, 3])
@@ -75,8 +77,8 @@ def test_counts_keep_over_limit_users_when_devices_become_limited(limited_count)
         )
         db.flush()
         assert collect_counts(db) == {
-            str(bot.id): (9 - limited_count, limited_count, 1),
-            "unassigned": (1, 0, 0),
+            str(bot.id): (9 - limited_count, limited_count, 1, 7),
+            "unassigned": (1, 0, 0, 0),
         }
 
 
@@ -98,16 +100,18 @@ def test_counts_exclude_hidden_statuses_and_emit_zero_for_user_without_devices()
             ]
         )
         db.flush()
-        assert collect_counts(db) == {str(bot.id): (0, 0, 0)}
+        assert collect_counts(db) == {str(bot.id): (0, 0, 0, 1)}
 
 
 def test_collector_exposes_snapshot_and_last_success(monkeypatch):
     from app.utils import device_metrics
 
-    monkeypatch.setattr(device_metrics, "_snapshot", {"1": (2, 3, 1)})
+    monkeypatch.setattr(device_metrics, "_snapshot", {"1": (2, 3, 1, 5)})
     monkeypatch.setattr(device_metrics, "_last_success", 123.0)
     families = {metric.name: metric for metric in device_metrics.DeviceMetricsCollector().collect()}
     assert families["marzban_devices_active"].samples[0].value == 2
+    assert families["marzban_devices_limit_total"].samples[0].value == 5
+    assert families["marzban_devices_limit_total"].samples[0].labels == {"bot_id": "1"}
     assert families["marzban_devices_limited"].samples[0].value == 3
     assert families["marzban_users_device_limit_exceeded"].samples[0].value == 1
     assert families["marzban_device_metrics_last_success_timestamp_seconds"].samples[0].value == 123
@@ -123,9 +127,9 @@ def test_failed_refresh_keeps_previous_snapshot_and_success_time(monkeypatch):
 
     monkeypatch.setattr(db, "GetDB", lambda: nullcontext(object()))
     monkeypatch.setattr(device_metrics, "collect_counts", fail)
-    monkeypatch.setattr(device_metrics, "_snapshot", {"1": (5, 3, 1)})
+    monkeypatch.setattr(device_metrics, "_snapshot", {"1": (5, 3, 1, 7)})
     monkeypatch.setattr(device_metrics, "_last_success", 123.0)
     with pytest.raises(RuntimeError, match="database unavailable"):
         device_metrics.refresh()
-    assert device_metrics._snapshot == {"1": (5, 3, 1)}
+    assert device_metrics._snapshot == {"1": (5, 3, 1, 7)}
     assert device_metrics._last_success == 123.0
