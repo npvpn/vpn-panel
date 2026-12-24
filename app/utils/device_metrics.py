@@ -34,16 +34,22 @@ def collect_counts(db):
                     else_=0,
                 )
             ),
+            func.sum(case((per_user.c.device_limit > 0, per_user.c.device_limit), else_=0)),
         ).group_by(per_user.c.bot_id)
     ).all()
     return {
-        str(bot_id) if bot_id is not None else "unassigned": (int(active), int(limited), int(exceeded))
-        for bot_id, active, limited, exceeded in rows
+        str(bot_id) if bot_id is not None else "unassigned": (
+            int(active),
+            int(limited),
+            int(exceeded),
+            int(limit_total),
+        )
+        for bot_id, active, limited, exceeded, limit_total in rows
     }
 
 
 _lock = Lock()
-_snapshot: dict[str, tuple[int, int, int]] = {}
+_snapshot: dict[str, tuple[int, int, int, int]] = {}
 _last_success = 0.0
 
 
@@ -70,13 +76,18 @@ class DeviceMetricsCollector:
         exceeded = GaugeMetricFamily(
             "marzban_users_device_limit_exceeded", "Users above their device limit", labels=["bot_id"]
         )
-        for bot_id, (devices, limited_devices, users) in counts.items():
+        limit_total = GaugeMetricFamily(
+            "marzban_devices_limit_total", "Sum of positive device limits", labels=["bot_id"]
+        )
+        for bot_id, (devices, limited_devices, users, limit) in counts.items():
             active.add_metric([bot_id], devices)
             limited.add_metric([bot_id], limited_devices)
             exceeded.add_metric([bot_id], users)
+            limit_total.add_metric([bot_id], limit)
         yield active
         yield limited
         yield exceeded
+        yield limit_total
         yield GaugeMetricFamily(
             "marzban_device_metrics_last_success_timestamp_seconds",
             "Last successful device metrics refresh",

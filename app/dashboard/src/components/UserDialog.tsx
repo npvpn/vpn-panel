@@ -40,7 +40,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { resetStrategy } from "constants/UserSettings";
 import { FilterUsageType, useDashboard } from "contexts/DashboardContext";
 import dayjs from "dayjs";
-import { FC, useEffect, useMemo, useState } from "react";
+import { FC, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactApexChart from "react-apexcharts";
 import ReactDatePicker from "react-datepicker";
 import { Controller, FormProvider, useForm, useWatch } from "react-hook-form";
@@ -275,11 +275,26 @@ export const UserDialog: FC<UserDialogProps> = () => {
   const isOpen = isCreatingNewUser || isEditing;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>("");
-  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [devicesOpen, setDevicesOpen] = useState<string | null>(null);
+  const pendingDeviceDelete = useRef(new Map<string, Promise<unknown>>());
+  const [showDeviceHistory, setShowDeviceHistory] = useState(false);
+  const deviceRequest = useRef(0);
+  const deviceUser = useRef(editingUser?.username);
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deletingDeviceId, setDeletingDeviceId] = useState<number | null>(null);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [devices, setDevices] = useState<UserDevice[]>([]);
+  useLayoutEffect(() => {
+    deviceUser.current = editingUser?.username;
+    deviceRequest.current++;
+    setDevicesOpen(null);
+    setDevices([]);
+    setDevicesError(null);
+    setShowDeviceHistory(false);
+    setDevicesLoading(false);
+    setDeletingDeviceId(null);
+  }, [editingUser?.username]);
+
   const [bots, setBots] = useState<Bot[]>([]);
   const [botsLoaded, setBotsLoaded] = useState(false);
   const botOptions = useMemo<BotOption[]>(
@@ -429,7 +444,8 @@ export const UserDialog: FC<UserDialogProps> = () => {
     onCreateUser(false);
     onEditingUser(null);
     setError(null);
-    setDevicesOpen(false);
+    deviceRequest.current++;
+    setDevicesOpen(null);
     setDevices([]);
     setDevicesError(null);
     setUsageVisible(false);
@@ -438,55 +454,95 @@ export const UserDialog: FC<UserDialogProps> = () => {
 
   const loadDevices = async () => {
     if (!editingUser) return;
+    const request = ++deviceRequest.current;
+    const username = editingUser.username;
     setDevicesLoading(true);
     setDevicesError(null);
     try {
       const res = await fetch<UserDevicesResponse>(
-        `/user/${editingUser.username}/devices`,
-        { method: "GET" }
+        `/user/${username}/devices`, { method: "GET" }
       );
-      setDevices(
-        (res.devices || []).filter(
-          (device) => device.status === "active" || device.status === "limited"
-        )
-      );
+      if (request === deviceRequest.current && deviceUser.current === username)
+        setDevices(res.devices || []);
     } catch (err: any) {
-      setDevicesError(
-        err?.response?._data?.detail || t("userDialog.devicesLoadError")
-      );
+      if (request === deviceRequest.current && deviceUser.current === username)
+        setDevicesError(err?.response?._data?.detail || t("userDialog.devicesLoadError"));
     } finally {
-      setDevicesLoading(false);
+      if (request === deviceRequest.current && deviceUser.current === username)
+        setDevicesLoading(false);
     }
   };
 
-  const openDevices = () => {
-    setDevicesOpen(true);
-    loadDevices();
+  const openDevices = async () => {
+    if (!editingUser) return;
+    const username = editingUser.username;
+    const request = ++deviceRequest.current;
+    setDevices([]);
+    setShowDeviceHistory(false);
+    setDevicesOpen(username);
+    const pending = pendingDeviceDelete.current.get(username);
+    if (pending) {
+      setDevicesLoading(true);
+      try {
+        await pending;
+      } catch {
+        // Закрытое окно уже не покажет ошибку. Новый GET отвечает только за список.
+        if (request === deviceRequest.current && deviceUser.current === username) {
+          toast({
+            title: t("userDialog.deviceDeleteError"),
+            status: "error",
+            isClosable: true,
+            position: "top",
+          });
+        }
+      }
+    }
+    if (request === deviceRequest.current && deviceUser.current === username)
+      await loadDevices();
+  };
+
+  const closeDevices = () => {
+    deviceRequest.current++;
+    setDevicesOpen(null);
+    setDevices([]);
+    setDevicesError(null);
+    setDevicesLoading(false);
+    setDeletingDeviceId(null);
   };
 
   const deleteDevice = async (deviceId: number) => {
     if (!editingUser) return;
+    const username = editingUser.username;
+    const request = deviceRequest.current;
     setDeletingDeviceId(deviceId);
     setDevicesError(null);
     try {
-      await fetch(`/user/${editingUser.username}/devices/${deviceId}`, {
-        method: "DELETE",
-      });
-      setDevices((prev) => prev.filter((device) => device.id !== deviceId));
-      toast({
-        title: t("userDialog.deviceDeleted"),
-        status: "success",
-        isClosable: true,
-        position: "top",
-        duration: 3000,
-      });
+      const promise = fetch(`/user/${username}/devices/${deviceId}`, { method: "DELETE" });
+      pendingDeviceDelete.current.set(username, promise);
+      try {
+        await promise;
+      } finally {
+        if (pendingDeviceDelete.current.get(username) === promise) {
+          pendingDeviceDelete.current.delete(username);
+        }
+      }
     } catch (err: any) {
-      setDevicesError(
-        err?.response?._data?.detail || t("userDialog.deviceDeleteError")
-      );
-    } finally {
-      setDeletingDeviceId(null);
+      if (request === deviceRequest.current && deviceUser.current === username)
+        setDevicesError(err?.response?._data?.detail || t("userDialog.deviceDeleteError"));
+      if (request === deviceRequest.current) setDeletingDeviceId(null);
+      return;
     }
+    if (request !== deviceRequest.current || deviceUser.current !== username) return;
+    setDevices((prev) => prev.filter((device) => device.id !== deviceId));
+    toast({
+      title: t("userDialog.deviceDeleted"),
+      status: "success",
+      isClosable: true,
+      position: "top",
+      duration: 3000,
+    });
+    setDeletingDeviceId(null);
+    await loadDevices();
   };
 
   const handleResetUsage = () => {
@@ -541,7 +597,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
         isOpen={isOpen}
         onClose={onClose}
         size="2xl"
-        blockScrollOnMount={!devicesOpen}
+        blockScrollOnMount={devicesOpen !== editingUser?.username || !devicesOpen}
       >
         <ModalOverlay bg="blackAlpha.300" backdropFilter="blur(10px)" />
         <FormProvider {...form}>
@@ -1175,8 +1231,8 @@ export const UserDialog: FC<UserDialogProps> = () => {
       {/* inside: прокручивается список устройств, а шапка и кнопки остаются на
           месте; с outside прокручивался внешний контейнер окна. */}
       <Modal
-        isOpen={devicesOpen}
-        onClose={() => setDevicesOpen(false)}
+        isOpen={!!devicesOpen && devicesOpen === editingUser?.username}
+        onClose={closeDevices}
         size="6xl"
         scrollBehavior="inside"
       >
@@ -1197,109 +1253,16 @@ export const UserDialog: FC<UserDialogProps> = () => {
           </ModalHeader>
           <ModalCloseButton mt={3} />
 
-          {/* <ModalBody overflowX="auto">
-            {devicesError && (
-              <Alert status="error" mb="3">
-                <AlertIcon />
-                {devicesError}
-              </Alert>
-            )}
-            {devicesLoading ? (
-              <Flex justifyContent="center" py="6">
-                <Spinner />
-              </Flex>
-            ) : devices.length ? (
-              <Box w="max-content" maxW="full" overflowX="auto">
-                <Table
-                  size="sm"
-                  w="auto"
-                  sx={{
-                    tableLayout: "auto",
-                    th: { whiteSpace: "nowrap", px: 2 },
-                    td: {
-                      whiteSpace: "nowrap",
-                      px: 2,
-                      verticalAlign: "top",
-                    },
-                  }}
-                >
-                <Thead>
-                  <Tr>
-                    <Th>HWID</Th>
-                    <Th>{t("userDialog.deviceOs")}</Th>
-                    <Th>{t("userDialog.deviceVerOs")}</Th>
-                    <Th>{t("userDialog.deviceModel")}</Th>
-                    <Th>User-Agent</Th>
-                    <Th>{t("userDialog.deviceFirstSeen")}</Th>
-                    <Th>{t("userDialog.deviceLastSeen")}</Th>
-                    <Th>Status</Th>
-                    <Th w="72px" textAlign="center" />
-                  </Tr>
-                </Thead>
-                <Tbody>
-                  {devices.map((device) => (
-                    <Tr key={device.id}>
-                      <Td>{device.hwid}</Td>
-                      <Td>{device.device_os || "-"}</Td>
-                      <Td>{device.ver_os || "-"}</Td>
-                      <Td>{device.device_model || "-"}</Td>
-                      <Td>{device.user_agent || "-"}</Td>
-                      <Td>
-                        {device.first_seen
-                          ? dayjs(device.first_seen).format("YYYY-MM-DD HH:mm")
-                          : "-"}
-                      </Td>
-                      <Td>
-                        {device.last_seen
-                          ? dayjs(device.last_seen).format("YYYY-MM-DD HH:mm")
-                          : "-"}
-                      </Td>
-                      <Td>
-                        <Text
-                          color={
-                            (device.status || "active").toLowerCase() === "active"
-                              ? "green.500"
-                              : (device.status || "").toLowerCase() === "revoked"
-                                ? "red.500"
-                                : "gray.500"
-                          }
-                          fontWeight="medium"
-                        >
-                          {device.status || "active"}
-                        </Text>
-                      </Td>
-                      <Td textAlign="center">
-                        <Tooltip label={t("delete")} placement="top">
-                          <IconButton
-                            aria-label={t("delete")}
-                            size="xs"
-                            variant="ghost"
-                            colorScheme="red"
-                            icon={<DeleteDeviceIcon />}
-                            isLoading={deletingDeviceId === device.id}
-                            onClick={() => deleteDevice(device.id)}
-                          />
-                        </Tooltip>
-                      </Td>
-                    </Tr>
-                  ))}
-                </Tbody>
-                </Table>
-              </Box>
-            ) : (
-              <Text color="gray.500">{t("userDialog.devicesEmpty")}</Text>
-            )}
-          </ModalBody> */}
           <DevicesModal
+            key={`${editingUser?.username ?? ""}:${devicesOpen}`}
             devicesError={devicesError}
             devicesLoading={devicesLoading}
-            devices={devices}
+            devices={devicesOpen === editingUser?.username ? devices : []}
             deletingDeviceId={deletingDeviceId}
-            editingUser={editingUser}
-            setDeletingDeviceId={setDeletingDeviceId}
-            setDevicesError={setDevicesError}
-            setDevices={setDevices}
-            toast={toast}
+            username={editingUser?.username ?? ""}
+            showHistory={showDeviceHistory}
+            setShowHistory={setShowDeviceHistory}
+            deleteDevice={deleteDevice}
           />
 
           <ModalFooter>
@@ -1307,6 +1270,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
               <Button
                 size="sm"
                 onClick={loadDevices}
+                isDisabled={deletingDeviceId !== null}
                 isLoading={devicesLoading}
               >
                 {t("userDialog.devicesRefresh")}

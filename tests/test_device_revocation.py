@@ -521,3 +521,44 @@ def test_reset_after_link_validation_does_not_change_devices_or_new_token(
     db.expire_all()
     assert device.user.subscription_token == "new-generation"
     assert device.status == ("active" if suffix.endswith("revoke") else "revoked")
+
+
+def test_limit_reduction_refresh_and_unlink_preserve_device(client, db):
+    from app.db import crud
+    from app.db.models import Bot, UserDevice
+    from app.utils.device_metrics import collect_counts
+
+    phone = _device(db)
+    owner = phone.user
+    bot = Bot(username="metrics-owner")
+    db.add(bot)
+    db.flush()
+    owner.bot_id = bot.id
+    bot_id = str(bot.id)
+    owner.device_limit = 3
+    db.add_all(
+        [
+            UserDevice(user_id=owner.id, hwid="second", first_seen=SEEN + timedelta(seconds=1)),
+            UserDevice(user_id=owner.id, hwid="third", first_seen=SEEN + timedelta(seconds=2)),
+        ]
+    )
+    db.commit()
+    owner.device_limit = 2
+    db.commit()
+    third = _device(db, "third")
+    device_id = third.id
+    crud.register_user_device(db, owner, "third", None, None, None, "Happ/1.0", hard_mode=True)
+    db.expire_all()
+    assert _device(db, "third").status == "limited"
+    assert collect_counts(db)[bot_id] == (2, 1, 1, 2)
+    db.rollback()
+    assert client.delete(f"/api/user/owner/devices/{device_id}").status_code == 200
+    response = client.get("/api/user/owner/devices")
+    assert response.status_code == 200
+    assert any(d["id"] == device_id and d["status"] == "unlinked" for d in response.json()["devices"])
+    db.rollback()
+    crud.register_user_device(db, owner, "third", None, None, None, "Happ/1.0", hard_mode=True)
+    db.expire_all()
+    assert _device(db, "third").id == device_id
+    assert _device(db, "third").status == "unlinked"
+    assert collect_counts(db)[bot_id] == (2, 0, 0, 2)
