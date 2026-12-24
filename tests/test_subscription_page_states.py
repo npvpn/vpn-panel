@@ -461,8 +461,8 @@ def test_limited_shows_limit_and_hides_add_device():
     [
         # обычная: перезагрузка при достижении лимита и при отзыве токена
         ("index.html", ['data-device-limit-mode="reached"', 'data-reload-on-gone="true"'], []),
-        # лимит: перезагрузка, когда устройство освободилось; «reached» здесь перезагружал бы вечно
-        ("limited.html", ['data-device-limit-mode="cleared"'], ["reached", "data-reload-on-gone"]),
+        # лимит: перезагрузка, когда место освободилось или токен отозвали
+        ("limited.html", ['data-device-limit-mode="cleared"', 'data-reload-on-gone="true"'], ["reached"]),
         # истекла: только смена статуса
         ("expired.html", [], ["data-device-limit-mode", "data-reload-on-gone"]),
     ],

@@ -31,16 +31,16 @@
     <script defer src="{{ sub_statics }}scripts/qr-code.js?v={{ static_v }}"></script>
     <script defer src="/statics/vendor/js/alpinejs.js"></script>
     <script defer src="{{ sub_statics }}scripts/cabinet-link.js?v={{ static_v }}"></script>
-    {# Опрос статуса — по состоянию, как было на отдельных страницах: обычная перезагружается при
-       достижении лимита и отзыве токена, «лимит» — когда устройство освободилось, «истекла» — при
-       смене статуса. «Устарел» не опрашиваем: /info отвечает 404, и страница перезагружалась бы вечно. #}
+    {# Смена статуса перезагружает страницу. При достижении или освобождении лимита
+       обновляем вкладки. На страницах, где виден ключ, 404 также означает, что страницу
+       нужно обновить. «Ключ устарел» не опрашиваем: /info продолжит отвечать 404. #}
     {% if page_state != "revoked" %}
     <script defer src="{{ sub_statics }}scripts/status-poll.js?v={{ static_v }}"
       data-info-url="/{{ sub_path }}/{{ token }}/info"
       data-initial-status="{{ user.status.value }}"
       {% if page_state == "limited" %}data-device-limit-mode="cleared"
       {% elif not page_state %}data-device-limit-mode="reached"
-      data-reload-on-gone="true"
+      {% endif %}{% if page_state in ("", "limited") %}data-reload-on-gone="true"
       {% endif %}data-interval-ms="30000"></script>
     {% endif %}
     <script id="devices-data" type="application/json">{{ devices_json | safe }}</script>
