@@ -246,3 +246,7 @@ npvpn panel основан на [Marzban](https://github.com/Gozargah/Marzban) (
 ## Контакты
 
 Баги и предложения — [GitHub Issues](https://github.com/npvpn/vpn-panel/issues). Вопросы — [t.me/npvpn](https://t.me/npvpn).
+
+## npvpn
+
+[Командный процесс и настройка агентов](https://github.com/npvpn/process) доступны участникам команды.

@@ -1,7 +1,7 @@
 """Тесты конфигурации CodeRabbit для панели.
 
 Отличие от бота: общие конвенции подключаются кросс-репными записями
-`npvpn/telegram_bot:...`. Локальные пути проверяются на существование,
+`npvpn/process:...`. Локальные пути проверяются на существование,
 кросс-репные — на форму: опечатка в имени репозитория молча лишает
 ревьюера всех общих правил.
 """
@@ -13,7 +13,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG = REPO_ROOT / ".coderabbit.yaml"
 
-BOT_REPO = "npvpn/telegram_bot"
+PROCESS_REPO = "npvpn/process"
 
 
 def _config() -> dict:
@@ -67,10 +67,10 @@ def test_local_guideline_patterns_resolve():
     assert not dangling, f"локальные filePatterns указывают в никуда: {dangling}"
 
 
-def test_shared_conventions_come_from_the_bot_repo():
-    """Общие правила не копируются в панель — они читаются из репо бота."""
+def test_shared_conventions_come_from_process():
+    """Общие правила не копируются в панель — они читаются из process."""
     patterns = _file_pattern_values(_config()["knowledge_base"]["code_guidelines"]["filePatterns"])
-    cross_repo = [p for p in patterns if p.startswith(f"{BOT_REPO}:")]
+    cross_repo = [p for p in patterns if p.startswith(f"{PROCESS_REPO}:")]
     assert cross_repo, "нет кросс-репных ссылок на конвенции бота"
     assert any("docs/conventions/" in p for p in cross_repo)
 
