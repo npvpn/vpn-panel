@@ -857,11 +857,10 @@ get alternativeApps() {
               {% endif %}
             </div>
           {% endmacro %}
-          {# В состояниях на «Настройках» заглушка сама говорит, что случилось: заголовка нет (макет),
-             на мобилке остаются значки поддержки и кабинета, на ПК шапки нет совсем. #}
-          <div x-show="currentPage === 'settings'" class="page-header{{ ' page-header--mobile-only' if page_state }}">
-            <div class="page-header__top{{ ' page-header__top--actions-only' if page_state }}">
-              {% if not page_state %}
+          {% set show_setup = page_state not in ("expired", "revoked") %}
+          <div x-show="currentPage === 'settings'" class="page-header{{ ' page-header--mobile-only' if not show_setup }}">
+            <div class="page-header__top{{ ' page-header__top--actions-only' if not show_setup }}">
+              {% if show_setup %}
                 <h2 class="page-title">Как настроить VPN</h2>
                 {{ header_actions }}
               {% elif page_state == "expired" and pay_url %}
@@ -902,9 +901,7 @@ get alternativeApps() {
             </p>
           </div>
     
-          {% if page_state %}
-          {# Заглушка «Настроек» в состояниях: QR и инструкции тут не сработают (ключ устарел, подписка
-             истекла, лимит) — говорим, что сделать. Вид — как «Нет активной подписки» в вебе. #}
+          {% if not show_setup %}
           <main x-show="currentPage === 'settings'" class="state-fallback-main">
             <div class="state-fallback">
               <div class="state-fallback__icon">
@@ -915,16 +912,14 @@ get alternativeApps() {
                 </svg>
               </div>
               <h3 class="state-fallback__title">
-                {%- if page_state == "revoked" %}Ключ доступа устарел{% elif page_state == "expired" %}Подписка истекла{% else %}Лимит устройств достигнут{% endif -%}
+                {%- if page_state == "revoked" %}Ключ доступа устарел{% else %}Подписка истекла{% endif -%}
               </h3>
               <p class="state-fallback__text">
                 {%- set has_cabinet = web_url or bot_url -%}
                 {%- if page_state == "revoked" -%}
                   {%- if has_cabinet %}Войдите в&nbsp;личный кабинет, чтобы получить новый ключ{% else %}Получите новый ключ, чтобы подключить устройство{% endif -%}
-                {%- elif page_state == "expired" -%}
-                  Оплатите подписку, чтобы подключить устройство
                 {%- else -%}
-                  {%- if has_cabinet %}Освободите место во вкладке «Устройства» или увеличьте лимит в&nbsp;личном кабинете.{% else %}Освободите место во вкладке «Устройства».{% endif %} Затем добавьте или обновите подписку в&nbsp;VPN-приложении
+                  Оплатите подписку, чтобы подключить устройство
                 {%- endif -%}
               </p>
               {{ main_action(page_state) }}

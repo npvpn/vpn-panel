@@ -107,7 +107,6 @@ def _fallback(html: str) -> str:
     [
         ("revoked.html", "Ключ доступа устарел", "data-cabinet-link>Войти в личный кабинет"),
         ("expired.html", "Подписка истекла", 'href="https://pay.example/TOKEN" class="primary-btn"'),
-        ("limited.html", "Лимит устройств достигнут", "data-cabinet-link>Войти в личный кабинет"),
     ],
 )
 def test_settings_replaced_by_fallback_in_states(template, title, button):
@@ -124,6 +123,25 @@ def test_regular_page_keeps_settings():
     html = _render("index.html")
     assert 'id="qrcode-main"' in html
     assert "state-fallback" not in html
+
+
+def test_limited_page_keeps_full_setup_including_qr_and_download_links():
+    html = _render(
+        "limited.html",
+        subscription_url="https://sub.example.test/sub/TOKEN",
+        devices=[{"status": "active"}],
+        device_limit=1,
+    )
+
+    assert "Как настроить VPN" in html
+    assert "state-fallback" not in html
+    assert 'x-show="selectedOs === \'QR\'" class="qr-wrapper"' in html
+    assert 'id="qrcode-main"' in html
+    assert "Отправить ключ" in html
+    assert 'x-show="selectedOs !== \'QR\'" class="setup-steps"' in html
+    assert "Скачайте приложение" in html
+    assert ':href="link.url"' in html
+    assert ':href="`${selectedApp.scheme}://add/${user.subscription_url}`"' in html
 
 
 def test_qr_scripts_load_before_alpine():
@@ -412,11 +430,8 @@ def test_card_without_cabinet_link_has_no_cabinet_button():
         ),
         (
             "limited.html",
-            ["Чтобы подключить больше устройств&nbsp;— войдите", "увеличьте лимит в&nbsp;личном кабинете"],
-            [
-                "освободите место в&nbsp;лимите",
-                "Освободите место во вкладке «Устройства». Затем добавьте или обновите подписку в&nbsp;VPN-приложении",
-            ],
+            ["Чтобы подключить больше устройств&nbsp;— войдите"],
+            ["освободите место в&nbsp;лимите"],
         ),
     ],
 )
@@ -427,7 +442,8 @@ def test_texts_mention_cabinet_only_when_it_exists(template, with_cabinet, witho
     assert not any(text in html for text in without_cabinet)
     html = _render(template, web_url="")
     assert "личн" not in html.split('class="state-card__text"', 1)[1].split("</p>", 1)[0]
-    assert "личн" not in _fallback(html).split('class="state-fallback__text"', 1)[1].split("</p>", 1)[0]
+    if template == "revoked.html":
+        assert "личн" not in _fallback(html).split('class="state-fallback__text"', 1)[1].split("</p>", 1)[0]
     assert all(text in html for text in without_cabinet)
 
 
@@ -547,9 +563,9 @@ def _settings_header(html: str) -> str:
     ("template", "pay_url", "has_cabinet_icon"),
     [
         ("index.html", "", True),
+        ("limited.html", "", True),
         # в заглушке кнопка «Войти в личный кабинет» — иконку кабинета в шапке не дублируем
         ("revoked.html", "", False),
-        ("limited.html", "", False),
         ("expired.html", "", False),
         # в заглушке «Оплатить» — кабинет остаётся в шапке
         ("expired.html", "https://pay.example", True),
