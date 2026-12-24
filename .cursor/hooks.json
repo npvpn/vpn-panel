@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "echo '{\"continue\": false, \"user_message\": \"Запустите агента из общей папки после workspace-setup в process.\"}'"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "echo '{\"permission\": \"deny\", \"user_message\": \"Запустите агента из общей папки после workspace-setup в process.\"}'"
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "command": "echo '{\"permission\": \"deny\", \"user_message\": \"Запустите агента из общей папки после workspace-setup в process.\"}'"
+      }
+    ]
+  },
+  "version": 1
+}

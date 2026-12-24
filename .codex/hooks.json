@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Запустите агента из общей папки после workspace-setup в process.' >&2; exit 2"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Запустите агента из общей папки после workspace-setup в process.' >&2; exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}
