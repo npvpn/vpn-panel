@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -8,7 +9,22 @@ from tests.test_host_balancing_db import db as _load_panel  # noqa: F401
 # isort: split
 from app.db.models import Base, ManagedRoute, Node, ProxyHost, User
 from app.jobs import torrent_events as job
+from app.services import torrent_plan
 from app.services.torrent_projection import project, rollout_status
+
+
+@pytest.fixture(autouse=True)
+def scheduler(monkeypatch):
+    def schedule(fn, *, args, **kwargs):
+        assert fn is job.synchronize and kwargs["max_instances"] == 1
+        job.scheduler.pending = lambda: fn(*args)
+
+    monkeypatch.setattr(job, "scheduler", SimpleNamespace(add_job=schedule))
+
+
+def _tick():
+    job.poll()
+    job.scheduler.pending()
 
 
 def _add_route(db, source, destination, entry_tag, exit_tag):
@@ -92,15 +108,15 @@ def test_reciprocal_cascade_confirms_exit_accounts_before_switching_entries(monk
     monkeypatch.setattr(job, "restart_node", restart)
     monkeypatch.setattr(job, "sync", sync)
 
-    job.poll()
-    job.poll()
+    _tick()
+    _tick()
     assert set(entries[1]["client-a"]) == {"1.first"}
 
     with sessions.begin() as db:
         _add_route(db, 2, 1, "client-b", "exit-a")
 
     for _ in range(5):
-        job.poll()
+        _tick()
     assert set(entries[1]["client-a"]) == {"1.first"}
     assert set(entries[2].get("client-b", {})) == {"1.first"}
     with sessions() as db:
@@ -111,11 +127,11 @@ def test_reciprocal_cascade_confirms_exit_accounts_before_switching_entries(monk
     with sessions.begin() as db:
         db.add(User(id=2, username="second"))
 
-    job.poll()
+    _tick()
     assert set(entries[1]["client-a"]) == {"1.first"}
     assert set(entries[2]["client-b"]) == {"1.first"}
     for _ in range(4):
-        job.poll()
+        _tick()
 
     assert restarts == preceding_restarts
     assert set(hot_updates[preceding_updates:]) == {1, 2}
@@ -158,13 +174,13 @@ def test_poll_ignores_disabled_deleting_and_retired_sessions(monkeypatch):
     monkeypatch.setattr(job.xray, "nodes", peers, raising=False)
     monkeypatch.setattr(job, "GetDB", sessions)
     monkeypatch.setattr(job, "get_panel_settings", lambda _: {"torrent_enabled": True})
-    job.poll()
+    _tick()
     assert calls == [("1", "/"), ("1", "/torrent-events")]
     assert all(peers[i].torrent_revision is None for i in range(2, 7))
     with sessions.begin() as db:
         db.get(Node, 2).status = "connected"
     calls.clear()
-    job.poll()
+    _tick()
     assert calls[-2:] == [("2", "/"), ("2", "/torrent-events")]
 
 
@@ -220,37 +236,37 @@ def test_disable_drains_then_reverts_cascade_and_recovers_source(monkeypatch):
     monkeypatch.setattr(panel_settings, "get_panel_settings", lambda _: setting)
     monkeypatch.setattr(job, "restart_node", restart)
     for _ in range(3):
-        job.poll()
+        _tick()
     assert "1.first" in installed[1]["personal"]["client"]
     status[2] = "missing"
-    job.poll()
+    _tick()
     with sessions() as db:
         (problem,) = rollout_status(db)
         assert not problem["confirmed"] and problem["source"] == "missing"
     status[2] = "ready"
     backlog.add(2)
-    job.poll()
+    _tick()
     with sessions() as db:
         assert rollout_status(db)[0]["backlog"]
     backlog.clear()
-    job.poll()
+    _tick()
     with sessions() as db:
         assert rollout_status(db) == []
     assert restarts == [2, 1]
     installed[1]["torrent_revision"] = installed[1]["torrent_generation"] + ".reconcile"
-    job.poll()
+    _tick()
     assert restarts == [2, 1, 1]
     setting["torrent_enabled"] = False
     backlog.add(1)
-    job.poll()
+    _tick()
     assert installed[1] and installed[2]
     backlog.clear()
     backlog.add(2)
-    job.poll()
+    _tick()
     assert installed[1] == {} and installed[2]
     with sessions.begin() as db:
         db.add(User(id=2, username="second"))
-    job.poll()
+    _tick()
     assert installed[2]
     config = cascade_config(
         {"inbounds": [], "outbounds": [], "routing": {"rules": []}},
@@ -263,13 +279,88 @@ def test_disable_drains_then_reverts_cascade_and_recovers_source(monkeypatch):
         {"type": "field", "inboundTag": ["client"], "outboundTag": cascade_outbound_tag(2, "exit")}
     ]
     backlog.clear()
-    job.poll()
-    job.poll()
+    _tick()
+    _tick()
     calls.clear()
-    job.poll()
+    _tick()
     assert calls == [] and installed == {1: {}, 2: {}}
     setting["torrent_enabled"] = True
     for _ in range(3):
-        job.poll()
+        _tick()
     assert "2.second" in installed[1]["personal"]["client"]
     engine.dispose()
+
+
+def test_poll_delivers_without_running_slow_work(monkeypatch):
+    """Получение события не ждёт ни пересборки маршрутов, ни блокировки ноды."""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as db:
+        db.add(Node(id=1, name="n", address="192.0.2.1", port=62050, api_port=62051, status="connected"))
+    seen = []
+
+    def request(session, path, **params):
+        if path == "/":
+            return {"capabilities": {"torrent_events": 1}}
+        return {"events": [], "revision": "reported"}
+
+    peer = SimpleNamespace(_session_id="s", pilot_request=request)
+    monkeypatch.setattr(job.xray, "nodes", {1: peer}, raising=False)
+    monkeypatch.setattr(job, "GetDB", sessions)
+    monkeypatch.setattr(job, "get_panel_settings", lambda _: {"torrent_enabled": True})
+    monkeypatch.setattr(job, "receive", lambda *a, **kw: seen.append("received") or "reported")
+    monkeypatch.setattr(torrent_plan, "snapshot", lambda _: seen.append("snapshot") or (None, None, None, {}, {}))
+    monkeypatch.setattr(job, "reconcile", lambda *_: seen.append("reconcile"))
+    job.poll()
+    job.poll()
+    assert seen == ["received", "received"]
+    apply = job._apply
+    pending = job.scheduler.pending
+    monkeypatch.setattr(job, "_apply", lambda *_: job.poll())
+    pending()
+    monkeypatch.setattr(job, "_apply", apply)
+    assert job.scheduler.pending is pending
+    assert seen == ["received"] * 3
+    job.poll()
+    peer._session_id = "replacement"
+    job.scheduler.pending()
+    assert seen == ["received"] * 4
+
+
+def test_skip_idle_projection_and_refresh_on_changes(monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    now = [0]
+    monkeypatch.setattr(torrent_plan, "monotonic", lambda: now[0])
+    calls = []
+    original = torrent_plan.snapshot
+
+    def snapshot(db):
+        calls.append(now[0])
+        return original(db)
+
+    monkeypatch.setattr(torrent_plan, "snapshot", snapshot)
+
+    def plan():
+        with sessions() as db:
+            return torrent_plan.rollout_plan(db)[1]
+
+    with sessions.begin() as db:
+        _add_route(db, 1, 2, "a", "b")
+        db.add(User(id=1, username="first"))
+    first = plan()
+    assert first == plan() and len(calls) == 1
+    with sessions.begin() as db:
+        db.get(User, 1).username = "renamed"
+    renamed = plan()
+    assert first[1] != renamed[1] and first[2] == renamed[2]
+    with sessions.begin() as db:
+        db.query(User).filter_by(id=1).update({"status": "disabled"})
+    assert plan() != renamed
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE users SET status='active'")
+    now[0] += 121
+    assert plan() == renamed
+    assert len(calls) == 4
