@@ -134,7 +134,7 @@ def _apply(enabled, sessions, polled, actual, hot, draining):
         if not polled.keys() <= _pollable(db):
             return
         if enabled:
-            dependencies, desired = rollout_plan(db)
+            dependencies, desired = rollout_plan(db, actual)
 
     if not enabled:
         if polled:
