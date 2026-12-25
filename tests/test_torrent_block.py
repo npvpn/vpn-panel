@@ -1282,6 +1282,7 @@ def test_subscription_torrent_announce_from_panel_settings(client, db, monkeypat
             yield session
 
     client.app.dependency_overrides[get_db] = request_db
+    client.app.dependency_overrides[sub.get_db_for_sync_handler] = request_db
 
     monkeypatch.setattr(jwt, "get_secret_key", lambda: "torrent-announce-test-secret")
     monkeypatch.setattr(jwt, "get_subscription_secret_keys", lambda: [jwt.get_secret_key()])
