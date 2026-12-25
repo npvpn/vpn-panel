@@ -11,11 +11,10 @@ from datetime import datetime
 from time import time
 from typing import Any
 
-from sqlalchemy import Row, and_, func, or_, select
+from sqlalchemy import Row, and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import Bot, BotBsDaily, ProxyHost, User, UserDevice, host_bot_association
-from app.models.user import UserStatus
 from app.xray.host_addresses import visible_nodes
 
 
@@ -77,17 +76,11 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
         .all()
     )
 
+    current_subscription = User.active_subscription_at(int(time()))
     subscription_rows = db.execute(
         select(Bot.username, Bot.source_bot_id, Bot.external_bot, func.count(User.id))
         .select_from(Bot)
-        .outerjoin(
-            User,
-            and_(
-                User.bot_id == Bot.id,
-                User.status == UserStatus.active,
-                or_(User.expire.is_(None), User.expire == 0, User.expire > int(time())),
-            ),
-        )
+        .outerjoin(User, and_(User.bot_id == Bot.id, current_subscription))
         .group_by(Bot.username, Bot.source_bot_id, Bot.external_bot)
     ).all()
 
@@ -96,7 +89,7 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
         .select_from(UserDevice)
         .join(User, User.id == UserDevice.user_id)
         .join(Bot, Bot.id == User.bot_id)
-        .where(UserDevice.status == "active")
+        .where(UserDevice.status == "active", current_subscription)
         .group_by(Bot.username)
     ).all()
 

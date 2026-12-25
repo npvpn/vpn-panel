@@ -354,6 +354,33 @@ def test_bot_with_only_nonbillable_traffic_and_nothing_else_is_absent(db, seeded
     assert next(r for r in rows if r["bot_username"] == "LonelyPartnerBot")["bs_bytes"] == 0
 
 
+def test_billing_counts_active_devices_only_for_current_subscriptions(db):
+    """Истёкшая и выключенная подписки не дают устройств даже со статусом active."""
+    bot = Bot(username="billing")
+    inactive = Bot(username="inactive")
+    db.add_all([bot, inactive])
+    db.flush()
+    for name, owner, status, expire in [
+        ("valid", bot, "active", 4102444800),
+        ("no_expiry", bot, "active", 0),
+        ("past_due", bot, "active", 1),
+        ("disabled", bot, "disabled", 4102444800),
+        ("expired", inactive, "expired", None),
+    ]:
+        user = User(username=name, bot_id=owner.id, status=status, expire=expire)
+        db.add(user)
+        db.flush()
+        db.add_all(
+            UserDevice(user_id=user.id, hwid=device_status, status=device_status)
+            for device_status in ("active", "limited", "unlinked", "revoked")
+        )
+    rows = collect_bot_usage(db, datetime(2026, 9, 1), datetime(2026, 10, 1))
+    assert {r["bot_username"]: (r["subscriptions_active"], r["devices_active"]) for r in rows} == {
+        "billing": (2, 2),
+        "inactive": (0, 0),
+    }
+
+
 def test_active_subscriptions_include_valid_panel_users_and_zero_counts(db):
     from time import time
 
