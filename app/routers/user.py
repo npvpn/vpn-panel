@@ -2,7 +2,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Annotated, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
@@ -455,9 +455,9 @@ def reset_user_data_usage(
 )
 def revoke_user_subscription(
     bg: BackgroundTasks,
-    db: Session = Depends(get_db),
-    dbuser: DBUser = Depends(get_validated_user),
-    admin: Admin = Depends(Admin.get_current),
+    db: Annotated[Session, Depends(get_db)],
+    dbuser: Annotated[DBUser, Depends(get_validated_user)],
+    admin: Annotated[Admin, Depends(Admin.get_current)],
 ):
     """Revoke users subscription (Subscription link and proxies)"""
     return _revoke_subscription(bg, db, dbuser, admin, reject_disabled=False)
@@ -466,9 +466,9 @@ def revoke_user_subscription(
 @router.post("/user/{username}/revoke_sub_if_enabled", status_code=204)
 def revoke_user_subscription_if_enabled(
     bg: BackgroundTasks,
-    db: Session = Depends(get_db),
-    dbuser: DBUser = Depends(get_validated_user),
-    admin: Admin = Depends(Admin.get_current),
+    db: Annotated[Session, Depends(get_db)],
+    dbuser: Annotated[DBUser, Depends(get_validated_user)],
+    admin: Annotated[Admin, Depends(Admin.get_current)],
 ):
     """Reset from the web cabinet only if the owner is still enabled."""
     _revoke_subscription(bg, db, dbuser, admin, reject_disabled=True)

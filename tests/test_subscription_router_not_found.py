@@ -438,8 +438,8 @@ def test_disabled_info_does_not_expose_connection_data(sub, monkeypatch):
         subscription_url="secret",
         subscription_token="secret",
     )
-    monkeypatch.setattr(sub.SubscriptionUserResponse, "model_validate", lambda user: data)
-    monkeypatch.setattr(sub.crud, "count_active_devices", lambda db, user: 0)
+    monkeypatch.setattr(sub.SubscriptionUserResponse, "model_validate", lambda _user: data)
+    monkeypatch.setattr(sub.crud, "count_active_devices", lambda _db, _user: 0)
     result = sub.user_subscription_info(data, None)
     assert result.status == UserStatus.disabled
     assert not result.links and not result.proxies and not result.subscription_url and not result.subscription_token
@@ -451,12 +451,12 @@ def test_disabled_html_priority_and_safe_context(sub, monkeypatch, revoked, expe
     from app.models.user import UserStatus
 
     user = MagicMock(expire=1, status=UserStatus.disabled)
-    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (user, revoked, None))
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda _token, _db: (user, revoked, None))
     crud = MagicMock()
     monkeypatch.setattr(sub, "crud", crud)
     context = MagicMock(return_value={})
     monkeypatch.setattr(sub, "build_subscription_page_context", context)
-    monkeypatch.setattr(sub, "render_template", lambda name, ctx: name)
+    monkeypatch.setattr(sub, "render_template", lambda name, _ctx: name)
     request = MagicMock(headers={"Accept": "text/html"})
     response = sub.user_subscription(request, _TOKEN, MagicMock(), MagicMock(), "", None, None, None, None)
     assert (response.status_code, response.body) == (200, expected.encode())
@@ -488,7 +488,7 @@ def test_disabled_device_revoke_is_forbidden(sub, monkeypatch):
     from app.models.user import UserStatus
 
     user = MagicMock(status=UserStatus.disabled, expire=None)
-    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (user, False, None))
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda _token, _db: (user, False, None))
     crud = MagicMock()
     monkeypatch.setattr(sub, "crud", crud)
     with pytest.raises(HTTPException) as exc:
@@ -530,8 +530,8 @@ def test_disabled_context_and_delivery_only_emit_status_stub(sub, monkeypatch, c
     share = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(share)
     monkeypatch.setattr(sub, "generate_subscription", share.generate_subscription)
-    monkeypatch.setattr(sub, "get_client_ip", lambda request: None)
-    monkeypatch.setattr(sub, "device_ip", lambda ip, nodes: None)
+    monkeypatch.setattr(sub, "get_client_ip", lambda _request: None)
+    monkeypatch.setattr(sub, "device_ip", lambda _ip, _nodes: None)
     monkeypatch.setattr(sub.xray, "nodes", {}, raising=False)
     monkeypatch.setattr(sub.xray, "hosts", {}, raising=False)
     from app.subscription import user_info

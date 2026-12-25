@@ -603,7 +603,7 @@ def test_disabled_after_link_validation_does_not_change_devices_or_token(
     _isolate_subscription_render(sub, monkeypatch)
     monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_: pytest.fail("stale background update"))
 
-    def render(db, ctx, plan):
+    def render(_db, ctx, _plan):
         assert ctx.is_disabled and not ctx.is_revoked and not ctx.user.proxies and not ctx.user.inbounds
         return sub.Response("disabled")
 
