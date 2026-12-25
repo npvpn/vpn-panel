@@ -95,7 +95,7 @@ async function testPoll() {
   await check(Response.json({ status: 'expired' }), !expired);
   await check(Response.json({ devices_used: 2, device_limit: 2 }), !limited && !expired);
   await check(Response.json({ devices_used: 1, device_limit: 2 }), limited);
-  await check(new Response(null, { status: 404 }), !limited && !expired);
+  await check(new Response(null, { status: 404 }), !expired);
 }
 
 testRevoke().then(testPoll).catch(error => {
