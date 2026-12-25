@@ -364,3 +364,20 @@ def test_skip_idle_projection_and_refresh_on_changes(monkeypatch):
     now[0] += 121
     assert plan() == renamed
     assert len(calls) == 4
+
+
+def test_new_node_revision_after_external_import_refreshes_plan():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as db:
+        _add_route(db, 1, 2, "a", "b")
+        db.add(User(id=1, username="first"))
+    with sessions() as db:
+        _, previous = torrent_plan.rollout_plan(db)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE users SET username='changed'")
+    with sessions() as db:
+        current = torrent_plan.snapshot(db)[-1]
+        assert previous != current
+        assert torrent_plan.rollout_plan(db, current)[1] == current
