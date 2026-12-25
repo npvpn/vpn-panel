@@ -2502,3 +2502,138 @@ def test_unknown_runtime_runs_real_restart_before_ack(client, db, monkeypatch):
     assert db.query(BotAccessRevocation).count() == 0
     assert ("retired-tag", old.email) not in api.users
     assert api.users[("default-vless", old.email)].id != old.id
+
+
+@pytest.mark.parametrize("revoke", [True, False], ids=["subscription-reset", "proxy-edit"])
+def test_panel_key_change_survives_database_failure_and_soft_restore(client, db, monkeypatch, revoke):
+    """Мягкое восстановление после перезапуска панели доставляет последний ключ."""
+    from uuid import uuid4
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app import scheduler
+    from app.db.models import BotAccessRevocation, Node
+    from app.models.node import NodeStatus
+    from app.models.user import UserModify
+    from app.services import bot_access_delivery
+    from app.xray.node_operations import NodeOperationScheduler
+    from tests.test_node_operations import Executor
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    user.bot = None
+    node_id = 101
+    db.add(
+        Node(
+            id=node_id,
+            name="edge",
+            address="127.0.0.1",
+            port=62050,
+            api_port=62051,
+            status=NodeStatus.connecting,
+            control_session_id="session",
+        )
+    )
+    db.commit()
+    tag = "default-vless"
+    old = operations.user_projection(user).accounts[tag]
+    api = ProjectionClient("edge")
+    api.users[(tag, old.email)] = old
+    first_transport = SimpleNamespace(api=api, _started=True, _session_id="session")
+    monkeypatch.setattr(xray, "nodes", {node_id: first_transport})
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
+    if revoke:
+        crud.revoke_user_sub(db, user)
+    else:
+        crud.update_user(db, user, UserModify.model_validate({"proxies": {"vless": {"id": str(uuid4())}}}))
+    first_rotation = operations.user_projection(user).accounts[tag]
+
+    def database_unavailable():
+        raise SQLAlchemyError("temporary pool failure")
+
+    monkeypatch.setattr(operations, "GetDB", database_unavailable)
+    # Scheduled retries from the old process are discarded when the panel restarts.
+    monkeypatch.setattr(scheduler, "add_job", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bot_access_delivery, "schedule_node", lambda _node_id: None)
+    operations._alter_inbound_user.__wrapped__(api, tag, first_rotation, node_id, user.id)
+    assert not api.events
+    assert api.users[(tag, old.email)].id == old.id
+    sessions = sessionmaker(bind=db.get_bind())
+    with sessions() as session:
+        debt = session.query(BotAccessRevocation).filter_by(node_id=node_id, user_id=user.id).one()
+        assert debt.email == old.email
+
+    # The worker must load the current key rather than replay the failed attempt.
+    crud.revoke_user_sub(db, user)
+    current = operations.user_projection(user).accounts[tag]
+    assert current.id not in (old.id, first_rotation.id)
+
+    restored_transport = SimpleNamespace(
+        api=api,
+        _started=True,
+        _session_id="session",
+        connected=True,
+        try_restore=lambda: True,
+        get_version=lambda: "test",
+        restart=lambda *, config_json: api.users.clear(),
+    )
+    monkeypatch.setattr(xray, "nodes", {node_id: restored_transport})
+    monkeypatch.setattr(operations, "GetDB", sessions)
+    monkeypatch.setattr(operations, "_change_node_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(operations, "_cascade_kwargs", lambda *_args: {"role": "direct"})
+    monkeypatch.setattr(operations, "_blocked_user_ids", lambda *_args: set())
+    monkeypatch.setattr(
+        operations, "node_config_json", lambda *_args: '{"inbounds":[{"protocol":"vless","tag":"default-vless"}]}'
+    )
+    executor = Executor()
+    node_scheduler = NodeOperationScheduler(executor, operations._execute_node_operation, lambda: {}, concurrency=1)
+    monkeypatch.setattr(operations, "get_node_scheduler", lambda: node_scheduler)
+    scheduled = []
+    monkeypatch.setattr(bot_access_delivery, "schedule_node", scheduled.append)
+
+    assert operations._connect_node_impl(node_id) is True
+    assert api.users[(tag, old.email)].id == old.id
+    assert scheduled == [node_id]
+    assert bot_access_delivery.drain_node(scheduled.pop(), sessions) is False
+    assert len(executor.jobs) == 1
+    executor.run()
+    assert scheduled == [node_id]
+    assert bot_access_delivery.drain_node(scheduled.pop(), sessions) is True
+    assert api.users[(tag, old.email)].id == current.id
+    with sessions() as session:
+        assert session.query(BotAccessRevocation).count() == 0
+
+
+def test_proxy_edit_rolls_back_if_durable_delivery_cannot_be_recorded(client, db):
+    """Ошибка записи задания откатывает ключ даже при создании записи инбаунда."""
+    from uuid import uuid4
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.db.models import BotAccessRevocation, Node, ProxyInbound
+    from app.models.user import UserModify
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    db.add(Node(id=101, name="edge", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    old_settings = dict(user.proxies[0].settings)
+    assert db.query(ProxyInbound).filter_by(tag="default-vless").count() == 0
+
+    def fail_insert(_conn, _cursor, statement, *args):
+        if statement.startswith("INSERT INTO bot_access_revocations"):
+            raise SQLAlchemyError("delivery write failed")
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", fail_insert)
+    try:
+        edit = UserModify.model_validate({"proxies": {"vless": {"id": str(uuid4())}}, "inbounds": {"vless": []}})
+        with pytest.raises(SQLAlchemyError, match="delivery write failed"):
+            crud.update_user(db, user, edit)
+        db.rollback()
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_insert)
+
+    assert user.proxies[0].settings == old_settings
+    assert db.query(ProxyInbound).filter_by(tag="default-vless").count() == 0
+    assert db.query(BotAccessRevocation).count() == 0

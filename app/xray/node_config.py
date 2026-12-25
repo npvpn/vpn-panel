@@ -68,6 +68,20 @@ def node_signature(
     )
 
 
+def restrict_inbounds(cfg, denied):
+    if not denied:
+        return cfg
+    import copy
+
+    cfg = copy.deepcopy(cfg)
+    for inbound in cfg["inbounds"]:
+        ids = {str(uid) for uid in denied.get(inbound.get("tag"), ())}
+        settings = inbound.get("settings", {})
+        if ids and "clients" in settings:
+            settings["clients"] = [c for c in settings["clients"] if c.get("email", "").partition(".")[0] not in ids]
+    return cfg
+
+
 def build_node_config_json(
     base_config,
     node_inbound_tags: Iterable[str] | None,
@@ -75,10 +89,19 @@ def build_node_config_json(
     blocked_user_ids: Iterable[int] | None,
 ) -> str:
     """Собрать конфиг под ноду и сериализовать в JSON (без кэша)."""
+    cascade_kwargs = dict(cascade_kwargs or {})
+    denied = cascade_kwargs.pop("torrent_denied", {})
+    revision = cascade_kwargs.pop("torrent_revision", None)
+    generation = cascade_kwargs.pop("torrent_generation", None)
     cfg = strip_blocked_clients(
         cascade_config(apply_inbound_filter(base_config, node_inbound_tags), **(cascade_kwargs or {})),
         blocked_user_ids,
     )
+    cfg = restrict_inbounds(cfg, denied)
+    if generation:
+        cfg = cfg.copy()
+        cfg["torrentGeneration"] = generation
+        cfg["torrentRevision"] = revision
     return cfg.to_json()
 
 

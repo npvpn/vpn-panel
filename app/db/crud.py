@@ -43,6 +43,7 @@ from app.db.models import (
     ProxyInbound,
     ProxyTypes,
     System,
+    TorrentRestriction,
     User,
     UserDevice,
     UserNodePin,
@@ -514,9 +515,32 @@ def update_hosts(
         if host.id is None:
             db.add(target)
 
-    for host_id, host in existing.items():
-        if host_id not in incoming_id_set:
-            db.delete(host)
+    removed = sorted(set(existing) - incoming_id_set)
+    if removed:
+        # Serialize deletion with the FK insert. Do not cascade away outstanding Xray work.
+        db.query(ProxyHost.id).filter(ProxyHost.id.in_(removed)).order_by(ProxyHost.id).with_for_update().all()
+        pending = (
+            db.query(TorrentRestriction.host_id, TorrentRestriction.reason, TorrentRestriction.blocked_until)
+            .filter(TorrentRestriction.host_id.in_(removed), TorrentRestriction.state != "released")
+            .order_by(TorrentRestriction.host_id)
+            .with_for_update()
+            .all()
+        )
+        if pending:
+            host_id = pending[0].host_id
+            message = f"Нельзя удалить локацию «{existing[host_id].remark}» (№{host_id})."
+            now = datetime.now(UTC).replace(tzinfo=None)
+            reasons = {row.reason for row in pending if row.host_id == host_id and row.blocked_until > now}
+            if reasons:
+                labels = {"TORRENT": "торренты", "BOTNET": "ботнет-трафик"}
+                cause = " и ".join(labels.get(reason, reason) for reason in sorted(reasons))
+                raise ValueError(
+                    f"{message} У пользователей действуют ограничения за {cause}. "
+                    "Снимите ограничения в журнале настроек панели и дождитесь восстановления доступа."
+                )
+            raise ValueError(f"{message} Ограничения уже сняты. Дождитесь восстановления доступа на нодах.")
+        for host_id in removed:
+            db.delete(existing[host_id])
 
     if commit:
         db.commit()
@@ -1084,7 +1108,9 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
-def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool = True) -> User:
+def update_user(
+    db: Session, dbuser: User, modify: UserModify, *, commit: bool = True, revoked_subscription: bool = False
+) -> User:
     """
     Updates a user with new details.
 
@@ -1099,18 +1125,25 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
 
+    # A reset also reconciles old accounts when there are no configured proxies left.
+    proxy_changed = revoked_subscription
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
         for proxy_type, settings in modify.proxies.items():
             dbproxy = db.query(Proxy).where(Proxy.user == dbuser, Proxy.type == proxy_type).first()
+            new_settings = settings.dict(no_obj=True)
             if dbproxy:
-                dbproxy.settings = settings.dict(no_obj=True)
+                if dbproxy.settings != new_settings:
+                    dbproxy.settings = new_settings
+                    proxy_changed = True
             else:
-                new_proxy = Proxy(type=proxy_type, settings=settings.dict(no_obj=True))
+                proxy_changed = True
+                new_proxy = Proxy(type=proxy_type, settings=new_settings)
                 dbuser.proxies.append(new_proxy)
                 added_proxies.update({proxy_type: new_proxy})
         for proxy in dbuser.proxies:
             if proxy.type not in modify.proxies:
+                proxy_changed = True
                 db.delete(proxy)
     if modify.inbounds:
         for proxy_type, tags in modify.excluded_inbounds.items():
@@ -1118,7 +1151,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                 Proxy.user == dbuser, Proxy.type == proxy_type
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
-                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=commit) for tag in tags]
+                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=False) for tag in tags]
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1136,7 +1169,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                     ):
                         reminder = get_notification_reminder(db, dbuser.id, ReminderType.data_usage, threshold=percent)
                         if reminder:
-                            delete_notification_reminder(db, reminder, commit=commit)
+                            delete_notification_reminder(db, reminder, commit=False)
 
             else:
                 dbuser.status = UserStatus.limited
@@ -1155,7 +1188,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
                             db, dbuser.id, ReminderType.expiration_date, threshold=days_left
                         )
                         if reminder:
-                            delete_notification_reminder(db, reminder, commit=commit)
+                            delete_notification_reminder(db, reminder, commit=False)
             else:
                 dbuser.status = UserStatus.expired
 
@@ -1200,10 +1233,21 @@ def update_user(db: Session, dbuser: User, modify: UserModify, *, commit: bool =
 
     dbuser.edit_at = datetime.utcnow()
 
-    if commit:
-        db.commit()
-    else:
+    if proxy_changed or not commit:
         db.flush()
+    if proxy_changed:
+        from app.services.bot_access_delivery import record_user_access
+
+        record_user_access(db, dbuser)
+
+    if commit:
+        try:
+            db.commit()
+        finally:
+            if proxy_changed:
+                from app.services.bot_access_delivery import schedule_ready_nodes
+
+                schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 
@@ -1728,14 +1772,7 @@ def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     modify = UserModify.model_validate(
         {"proxies": {proxy_type: settings.dict(no_obj=True) for proxy_type, settings in user.proxies.items()}}
     )
-    dbuser = update_user(db, dbuser, modify, commit=commit)
-
-    if commit:
-        db.commit()
-    else:
-        db.flush()
-    db.refresh(dbuser)
-    return dbuser
+    return update_user(db, dbuser, modify, commit=commit, revoked_subscription=True)
 
 
 def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:
@@ -2538,6 +2575,20 @@ def remove_node(db: Session, dbnode: Node) -> Node:
         .where(PilotOperation.node_id == dbnode.id, PilotOperation.archived_at.is_(None))
         .values(archived_at=datetime.utcnow(), pending_node_id=None)
     )
+    # Retire targets only on final deletion, never when the transport goes offline.
+    restrictions = (
+        db.query(TorrentRestriction)
+        .filter(TorrentRestriction.state != "released")
+        .order_by(TorrentRestriction.user_id, TorrentRestriction.host_id)
+        .populate_existing()
+        .with_for_update()
+    )
+    for row in restrictions:
+        remaining = [pair for pair in row.targets if pair[0] != dbnode.id]
+        if len(remaining) != len(row.targets):
+            row.targets = remaining
+            row.revision += 1
+            row.state = "pending"
     db.delete(dbnode)
     db.commit()
     return dbnode

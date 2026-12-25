@@ -553,14 +553,65 @@ class V2rayJsonConfig(str):
 
     def add_composed(self, remark, endpoints, client_config_id=None, balancing=None):
         outbounds = []
-        participants = [tag for tag, _ in endpoints]
+        blocked = {tag for tag, endpoint in endpoints if endpoint.denied}
+        participants = [tag for tag, _ in endpoints if tag not in blocked]
         for index, (tag, endpoint) in enumerate(endpoints):
+            if tag in blocked:
+                continue
             outbounds.extend(self.build_endpoint_outbounds(endpoint, tag, helper_tag=f"__npvpn_dialer_{index}"))
         config = self._assemble_config(remark, outbounds, client_config_id)
-        tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
+        # A manual template still owns routing if its last balancer is removed below.
+        balancing = self._composed_balancing(config, balancing)
+        tags = [outbound["tag"] for outbound in config["outbounds"] if outbound.get("tag")]
+        if blocked:
+            # Do not let a prefix selector include the placeholder.
+            routing = config.get("routing") or {}
+            prefixes = set(participants)
+            for balancer in routing.get("balancers", []):
+                prefixes.update(balancer.get("selector", []))
+            deny = "__npvpn_torrent_denied"
+            reserved = set(tags) | blocked
+            # A suffix alone cannot escape a prefix selector.
+            if deny in reserved or deny.startswith(tuple(prefixes)):
+                initials = {tag[0] for tag in reserved | prefixes if tag}
+                for code in range(ord("a"), 0xD800):
+                    if chr(code) not in initials:
+                        deny = chr(code) + deny
+                        break
+                else:
+                    raise InjectionError("outbound_prefix_collision")
+            for outbound in config["outbounds"]:
+                proxy = outbound.get("proxySettings") or {}
+                if proxy.get("tag") in blocked:
+                    proxy["tag"] = deny
+                sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
+                if sockopt.get("dialerProxy") in blocked:
+                    sockopt["dialerProxy"] = deny
+            denied_balancers = set()
+            remaining_balancers = []
+            if balancing is None:
+                for balancer in routing.get("balancers", []):
+                    selectors = tuple(balancer.get("selector", []))
+                    if any(tag.startswith(selectors) for tag in blocked) and not any(
+                        tag.startswith(selectors) for tag in tags
+                    ):
+                        denied_balancers.add(balancer["tag"])
+                        continue
+                    if balancer.get("fallbackTag") in blocked:
+                        balancer["fallbackTag"] = deny
+                    remaining_balancers.append(balancer)
+                if denied_balancers:
+                    routing["balancers"] = remaining_balancers
+            for rule in routing.get("rules", []):
+                if rule.get("balancerTag") in denied_balancers:
+                    rule.pop("balancerTag")
+                    rule["outboundTag"] = deny
+                elif rule.get("outboundTag") in blocked:
+                    rule["outboundTag"] = deny
+            config["outbounds"].append({"tag": deny, "protocol": "blackhole"})
+            tags.append(deny)
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")
-        balancing = self._composed_balancing(config, balancing)
         if balancing is not None:
             others = set(tags) - set(participants)
             if any(other.startswith(tag) for tag in participants for other in others):

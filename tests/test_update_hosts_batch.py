@@ -457,3 +457,61 @@ def test_http_archived_config_assignment(api, db, catalog):
     assert info.is_placeholder is True
     assert info.client_config_id is None
     assert db.get(ProxyHost, catalog.moving.id).client_config_id == archived.id
+
+
+def test_delete_waits_for_torrent_restore(db, catalog):
+    from app.db.models import TorrentRestriction
+
+    row = TorrentRestriction(
+        user_id=catalog.pin.user_id,
+        host_id=catalog.moving.id,
+        revision=1,
+        state="pending",
+        reason="TORRENT",
+        targets=[[catalog.node.id, "SOURCE"]],
+        blocked_until=datetime(2020, 1, 1),
+    )
+    db.add(row)
+    db.commit()
+    request = {"SOURCE": [payload(catalog.staying)]}
+    with pytest.raises(ValueError, match="восстанов"):
+        crud.update_hosts_batch(db, request)
+    assert db.get(ProxyHost, catalog.moving.id)
+    row.state = "released"
+    db.commit()
+    crud.update_hosts_batch(db, request)
+    assert not db.get(ProxyHost, row.host_id)
+
+
+@pytest.mark.parametrize(
+    ("reason", "active", "expected"),
+    [
+        ("TORRENT", True, "за торренты"),
+        ("BOTNET", True, "за ботнет-трафик"),
+        ("BOTNET", False, "Дождитесь восстановления доступа"),
+    ],
+)
+def test_delete_explains_restriction_in_admin_notification(api, db, catalog, reason, active, expected):
+    """Текст detail попадает в уведомление редактора локаций без преобразования."""
+    from app.db.models import TorrentRestriction
+
+    client, cached = api
+    db.add(
+        TorrentRestriction(
+            user_id=catalog.pin.user_id,
+            host_id=catalog.moving.id,
+            revision=1,
+            state="applied" if active else "pending",
+            reason=reason,
+            targets=[[catalog.node.id, "SOURCE"]],
+            blocked_until=datetime(2099 if active else 2020, 1, 1),
+        )
+    )
+    db.commit()
+    response = client.put("/api/hosts", json={"SOURCE": [payload(catalog.staying).model_dump(mode="json")]})
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert f"Нельзя удалить локацию «Moving» (№{catalog.moving.id})" in detail
+    assert expected in detail
+    assert ("Снимите ограничения" in detail) == active
+    assert not cached

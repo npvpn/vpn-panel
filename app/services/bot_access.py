@@ -8,23 +8,21 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from threading import BoundedSemaphore, Lock
-from typing import Any, Literal, cast
-from uuid import uuid4
+from typing import Literal, cast
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import inspect
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import logger, xray
 from app.db import GetDB, crud, get_db
-from app.db.models import Bot, BotAccessRevocation, Node, ProxyHost, User, UserDevice
+from app.db.models import Bot, ProxyHost, User, UserDevice
 from app.models.user import USERNAME_REGEXP, UserCreate, UserModify
 from app.services.bot_access_recovery import RecoveryQueue
+from app.services.user_delivery_lock import delivery_lock
 from app.utils.concurrency import get_xray_executor
 from app.xray.host_addresses import host_allowed_for_bot
 from config import XRAY_THREAD_POOL_SIZE
@@ -34,7 +32,6 @@ _VISION_FLOW = "xtls-rprx-vision"
 _strict_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_slots = BoundedSemaphore(max(1, XRAY_THREAD_POOL_SIZE))
 _delivery_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-access-delivery")
-_delivery_locks = [Lock() for _ in range(256)]
 _recovery_slots = BoundedSemaphore(4096)
 _recovery_queue = RecoveryQueue(_recovery_slots.release)
 
@@ -475,7 +472,7 @@ def project_user_access(
     authoritative_targets=False,
 ):
     """Apply the latest committed state without holding a DB session during RPC."""
-    with _delivery_locks[user_id % len(_delivery_locks)]:
+    with delivery_lock(user_id):
         previous = None
         previous_state: tuple[object, ...] | None = None
         failed = None
@@ -512,6 +509,7 @@ def project_user_access(
                         frozenset(blocked_node_ids),
                     )
                     projection = xray.operations.StrictUserProjection(user, previous=None)
+                    state += (frozenset(projection.denied),)
             if stale_projection is not None:
                 stale_failed = stale_projection.apply_available(
                     targets_only=targets_only,
@@ -570,39 +568,6 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
         dbuser = _lock_owned_user(db, bot_id, username)
         dbuser = crud.revoke_user_sub(db, dbuser, commit=False)
         dbuser = crud.ensure_subscription_token(db, dbuser, commit=False)
-        email = f"{dbuser.id}.{username}"
-        values = [
-            {
-                "id": str(uuid4()),
-                "node_id": node_id,
-                "bot_id": bot_id,
-                "user_id": dbuser.id,
-                "email": email,
-                "created_at": datetime.utcnow(),
-            }
-            for (node_id,) in db.query(Node.id).all()
-        ]
-        if values:
-            table = cast(Any, BotAccessRevocation.__table__)
-            stmt: Any
-            if db.get_bind().dialect.name == "mysql":
-                stmt = mysql_insert(table).values(values)
-                stmt = stmt.on_duplicate_key_update(
-                    id=stmt.inserted.id,
-                    bot_id=stmt.inserted.bot_id,
-                    attempted_at=None,
-                )
-            else:
-                sqlite_stmt = sqlite_insert(table).values(values)
-                stmt = sqlite_stmt.on_conflict_do_update(
-                    index_elements=[table.c.node_id, table.c.user_id, table.c.email],
-                    set_={
-                        "id": sqlite_stmt.excluded.id,
-                        "bot_id": sqlite_stmt.excluded.bot_id,
-                        "attempted_at": None,
-                    },
-                )
-            db.execute(stmt)
         try:
             _commit_user(db, dbuser)
         finally:

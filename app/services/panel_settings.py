@@ -18,6 +18,20 @@ from app.models.settings import (
 _SESSION_CACHE_KEY = "_panel_settings"
 
 
+def torrent_enabled_since(db):
+    raw = crud.get_global_setting(db, PANEL_SETTINGS_KEY) or {}
+    return raw.get("_torrent_since", 0)
+
+
+def lock_torrent_policy(db: Session) -> tuple[int, float]:
+    """Serialize a fetched batch with admin changes, bypassing the request cache."""
+    row = _panel_settings_row_for_update(db)
+    data = dict(row.data) if row is not None and row.data else {}
+    if not data.get("torrent_enabled"):
+        return 0, 0
+    return int(data.get("torrent_minutes", 1440)), float(data.get("_torrent_since", 0))
+
+
 def get_panel_settings(db: Session) -> dict[str, Any]:
     """Текущие настройки панели, дополненные дефолтами. Кэш на сессию — один запрос на запрос."""
     cached = db.info.get(_SESSION_CACHE_KEY)
@@ -85,7 +99,13 @@ def add_legacy_subscription_secret_key(db: Session, secret_key: str, bot_usernam
 
 def _panel_settings_row_for_update(db: Session) -> GlobalSetting | None:
     """Единая точка сериализации всех записей JSON-настроек панели."""
-    return db.query(GlobalSetting).filter(GlobalSetting.key == PANEL_SETTINGS_KEY).with_for_update().first()
+    return (
+        db.query(GlobalSetting)
+        .filter(GlobalSetting.key == PANEL_SETTINGS_KEY)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
 
 
 def _stored_legacy_secret_key_records(existing: dict[str, Any]) -> list[dict[str, str]]:
@@ -100,6 +120,13 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
     row = _panel_settings_row_for_update(db)
     existing = dict(row.data) if row is not None and row.data else {}
     data = payload.model_dump()
+    for key in ("torrent_enabled", "torrent_minutes"):
+        if key not in payload.model_fields_set and key in existing:
+            data[key] = existing[key]
+    if data.get("torrent_enabled"):
+        from time import time
+
+        data["_torrent_since"] = existing.get("_torrent_since") or time()
     if LEGACY_SECRET_KEYS_SETTING not in payload.model_fields_set:
         data[LEGACY_SECRET_KEYS_SETTING] = _stored_legacy_secret_key_records(existing)
     elif payload.subscription_legacy_secret_keys_baseline is not None:

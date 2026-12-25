@@ -1,3 +1,4 @@
+import { TorrentRestrictions } from "./TorrentRestrictions";
 import {
   Alert,
   AlertDescription,
@@ -66,6 +67,8 @@ const GB_IN_BYTES = 1073741824;
 
 const emptySettings: PanelSettings = {
   sub_custom_headers: "",
+  torrent_enabled: false,
+  torrent_minutes: 1440,
   bs_monthly_limit: 0,
   sub_routing_happ: "",
   sub_routing_v2raytun: "",
@@ -211,6 +214,9 @@ const normalizeLegacyKeys = (keys: LegacySubscriptionSecretKey[]) => {
 const isSubscriptionDirty = (a: PanelSettings, b: PanelSettings) =>
   SUBSCRIPTION_FIELDS.some((field) => a[field] !== b[field]);
 
+const isTorrentDirty = (a: PanelSettings, b: PanelSettings) =>
+  a.torrent_enabled !== b.torrent_enabled || a.torrent_minutes !== b.torrent_minutes;
+
 const isMessagesDirty = (a: PanelSettings, b: PanelSettings) =>
   MESSAGE_TEXT_FIELDS.some((field) => a[field] !== b[field]) ||
   SERVER_TEXT_FIELDS.some((field) => !sameList(a[field], b[field]));
@@ -224,7 +230,7 @@ const isJwtDirty = (a: PanelSettings, b: PanelSettings) =>
 type ResetDiffValue = { short: string; full?: string };
 
 type ResetDiffRow = {
-  tab: "subscription" | "messages" | "jwt";
+  tab: "torrent" | "subscription" | "messages" | "jwt";
   label: string;
   from: ResetDiffValue[];
   to: ResetDiffValue[];
@@ -235,6 +241,7 @@ const RESET_DIFF_TABS = [
   { tab: "subscription", labelKey: "panelSettings.tabSubscription" },
   { tab: "messages", labelKey: "panelSettings.tabMessages" },
   { tab: "jwt", labelKey: "panelSettings.tabJwtKey" },
+  { tab: "torrent", labelKey: "panelSettings.tabTorrent" },
 ] as const;
 
 const PREVIEW_LENGTH = 60;
@@ -311,11 +318,12 @@ export const PanelSettingsDialog: FC = () => {
   const cancelDiscardRef = useRef<HTMLButtonElement>(null);
 
   const subscriptionDirty = isSubscriptionDirty(settings, initial);
+  const torrentDirty = isTorrentDirty(settings, initial);
   const messagesDirty = isMessagesDirty(settings, initial);
   const jwtDirty = isJwtDirty(settings, initial);
   // isDirty — то, что сохраняет общий футер; v2ray-json сохраняется сам и
   // докладывает о правках отдельно, но закрыть окно молча нельзя ни с теми, ни с другими.
-  const isDirty = subscriptionDirty || messagesDirty || jwtDirty;
+  const isDirty = subscriptionDirty || torrentDirty || messagesDirty || jwtDirty;
   const [v2rayDirty, setV2rayDirty] = useState(false);
   const hasUnsaved = isDirty || v2rayDirty;
 
@@ -406,6 +414,7 @@ export const PanelSettingsDialog: FC = () => {
         const defaults = mergeSettings(data, primary);
         if (
           !isSubscriptionDirty(settings, defaults) &&
+          !isTorrentDirty(settings, defaults) &&
           !isMessagesDirty(settings, defaults) &&
           !isJwtDirty(settings, defaults)
         ) {
@@ -474,6 +483,24 @@ export const PanelSettingsDialog: FC = () => {
     addText("sub_routing_v2raytun", "panelSettings.subRoutingV2raytun");
     addText("sub_custom_headers", "panelSettings.subCustomHeaders");
     addText("sub_update_interval", "panelSettings.subUpdateInterval");
+    const flag = (value: boolean) =>
+      t(value ? "panelSettings.switchOn" : "panelSettings.switchOff");
+    if (settings.torrent_enabled !== target.torrent_enabled) {
+      rows.push({
+        tab: "torrent",
+        label: t("panelSettings.torrentEnabled"),
+        from: [{ short: flag(settings.torrent_enabled) }],
+        to: [{ short: flag(target.torrent_enabled) }],
+      });
+    }
+    if (settings.torrent_minutes !== target.torrent_minutes) {
+      rows.push({
+        tab: "torrent",
+        label: t("panelSettings.torrentMinutes"),
+        from: [{ short: String(settings.torrent_minutes) }],
+        to: [{ short: String(target.torrent_minutes) }],
+      });
+    }
     const addMessageText = (
       field: (typeof MESSAGE_TEXT_FIELDS)[number],
       labelKey: string
@@ -558,8 +585,6 @@ export const PanelSettingsDialog: FC = () => {
     if (
       settings.sub_device_limit_hard_mode !== target.sub_device_limit_hard_mode
     ) {
-      const flag = (value: boolean) =>
-        t(value ? "panelSettings.switchOn" : "panelSettings.switchOff");
       rows.push({
         tab: "subscription",
         label: t("botSettings.subDeviceLimitHardMode"),
@@ -707,7 +732,7 @@ export const PanelSettingsDialog: FC = () => {
                 zIndex={2}
                 bg="white"
                 _dark={{ bg: "gray.700" }}
-                // на телефоне все четыре вкладки помещаются без прокрутки
+                flexWrap="wrap"
                 sx={{
                   "& > button": {
                     px: { base: 1.5, md: 4 },
@@ -730,6 +755,10 @@ export const PanelSettingsDialog: FC = () => {
                 <Tab>
                   {t("panelSettings.tabJwtKey")}
                   {jwtDirty && dirtyDot}
+                </Tab>
+                <Tab>
+                  {t("panelSettings.tabTorrent")}
+                  {torrentDirty && dirtyDot}
                 </Tab>
               </TabList>
               <TabPanels>
@@ -994,6 +1023,9 @@ export const PanelSettingsDialog: FC = () => {
                                 })
                               }
                             />
+                            <FormHelperText>
+                              {t("panelSettings.torrentNoteHint")}
+                            </FormHelperText>
                           </FormControl>
                         </VStack>
                       </Box>
@@ -1261,6 +1293,9 @@ export const PanelSettingsDialog: FC = () => {
                       </VStack>
                     </FormControl>
                   </VStack>
+                </TabPanel>
+                <TabPanel px={0}>
+                  <TorrentRestrictions settings={settings} update={updateSettings} />
                 </TabPanel>
               </TabPanels>
             </Tabs>
