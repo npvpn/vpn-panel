@@ -269,3 +269,28 @@ def test_exit_rapid_renewal_after_lost_snapshot(cascade, monkeypatch):
     assert next_apply({1: previous}, {1: reported}, {}) == [1]
     assert torrent_hot.needs_reconcile(reported)
     assert node.torrent_revision is None
+
+
+def test_snapshot_wire_reuses_token_and_sends_only_changed_range():
+    rules = [{"user": [str(i)]} for i in range(30000)]
+    state = dict(instance="a", routing={"rules": rules}, clients=[], outbounds=[], flows={})
+    calls = []
+
+    def request(session, path, **params):
+        calls.append(params)
+        if "revision" in params:
+            return dict(revision=params["revision"], sync_token="second")
+        if params.get("known_token") == "second":
+            return dict(unchanged=True, sync_token="second")
+        return dict(state, sync_token="first")
+
+    node = SimpleNamespace(pilot_request=request)
+    wire = torrent_hot.SnapshotWire(node, "s", "old")
+    updated = dict(state, routing={"rules": rules[:5] + rules[6:]})
+    wire.commit("old", "new", updated)
+    assert calls[-1]["patch"] == {"rules": [5, 6, []]}
+    assert calls[-1]["known_token"] == "first" and "state" not in calls[-1]
+    assert torrent_hot.SnapshotWire(node, "s", "new").state == updated
+    assert calls[-1]["known_token"] == "second"
+    assert torrent_hot.SnapshotWire(node, "different", "new").state == state
+    assert "known_token" not in calls[-1]
