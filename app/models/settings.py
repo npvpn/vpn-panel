@@ -32,6 +32,7 @@ PANEL_SETTINGS_KEY = "panel"
 
 SUBSCRIPTION_MESSAGE_ANNOUNCE_KEYS: tuple[str, ...] = (
     "sub_client_note",
+    "sub_disabled_announce_text",
     "sub_revoked_announce_text",
     "sub_expired_announce_text",
     "sub_device_limit_announce_text",
@@ -40,6 +41,7 @@ SUBSCRIPTION_MESSAGE_ANNOUNCE_KEYS: tuple[str, ...] = (
     "sub_torrent_block_announce_text",
 )
 SUBSCRIPTION_MESSAGE_SERVER_KEYS: tuple[str, ...] = (
+    "sub_disabled_server_text",
     "sub_revoked_server_text",
     "sub_expired_server_text",
     "sub_device_limit_server_text",
@@ -85,12 +87,14 @@ DEFAULT_PANEL_SETTINGS: dict[str, Any] = {
     "sub_routing_v2raytun": SUB_ROUTING_V2RAYTUN,
     "subscription_legacy_secret_keys": list(SUBSCRIPTION_LEGACY_SECRET_KEYS),
     "sub_client_note": SUB_CLIENT_NOTE,
+    "sub_disabled_announce_text": "Подписка выключена",
     "sub_revoked_announce_text": SUB_REVOKED_ANNOUNCE_TEXT,
     "sub_expired_announce_text": SUB_EXPIRED_ANNOUNCE_TEXT,
     "sub_device_limit_announce_text": SUB_DEVICE_LIMIT_ANNOUNCE_TEXT,
     "sub_unsupported_client_announce_text": SUB_UNSUPPORTED_CLIENT_ANNOUNCE_TEXT,
     "sub_bs_limit_announce_text": SUB_BS_LIMIT_ANNOUNCE_TEXT,
     "sub_torrent_block_announce_text": SUB_TORRENT_BLOCK_ANNOUNCE_TEXT,
+    "sub_disabled_server_text": ["Подписка выключена"],
     "sub_revoked_server_text": normalize_server_text(SUB_REVOKED_SERVER_TEXT),
     "sub_expired_server_text": normalize_server_text(SUB_EXPIRED_SERVER_TEXT),
     "sub_device_limit_server_text": normalize_server_text(SUB_DEVICE_LIMIT_SERVER_TEXT),
@@ -325,12 +329,14 @@ class PanelSettingsPayload(BaseModel):
     # сохранение отличает правку ключей от списка, устаревшего из-за импорта.
     subscription_legacy_secret_keys_baseline: list[dict[str, str]] | None = Field(default=None, exclude=True)
     sub_client_note: str = ""
+    sub_disabled_announce_text: str = ""
     sub_revoked_announce_text: str = ""
     sub_expired_announce_text: str = ""
     sub_device_limit_announce_text: str = ""
     sub_unsupported_client_announce_text: str = ""
     sub_bs_limit_announce_text: str = ""
     sub_torrent_block_announce_text: str = ""
+    sub_disabled_server_text: list[str] = Field(default_factory=list)
     sub_revoked_server_text: list[str] = Field(default_factory=list)
     sub_expired_server_text: list[str] = Field(default_factory=list)
     sub_device_limit_server_text: list[str] = Field(default_factory=list)
@@ -353,6 +359,7 @@ class PanelSettingsPayload(BaseModel):
         return normalize_legacy_secret_key_records(value)
 
     @field_validator(
+        "sub_disabled_server_text",
         "sub_revoked_server_text",
         "sub_expired_server_text",
         "sub_device_limit_server_text",

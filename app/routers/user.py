@@ -2,10 +2,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Annotated, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -455,12 +455,31 @@ def reset_user_data_usage(
 )
 def revoke_user_subscription(
     bg: BackgroundTasks,
-    db: Session = Depends(get_db),
-    dbuser: UserResponse = Depends(get_validated_user),
-    admin: Admin = Depends(Admin.get_current),
+    db: Annotated[Session, Depends(get_db)],
+    dbuser: Annotated[DBUser, Depends(get_validated_user)],
+    admin: Annotated[Admin, Depends(Admin.get_current)],
 ):
     """Revoke users subscription (Subscription link and proxies)"""
-    dbuser = crud.revoke_user_sub(db=db, dbuser=dbuser)
+    return _revoke_subscription(bg, db, dbuser, admin, reject_disabled=False)
+
+
+@router.post("/user/{username}/revoke_sub_if_enabled", status_code=204)
+def revoke_user_subscription_if_enabled(
+    bg: BackgroundTasks,
+    db: Annotated[Session, Depends(get_db)],
+    dbuser: Annotated[DBUser, Depends(get_validated_user)],
+    admin: Annotated[Admin, Depends(Admin.get_current)],
+):
+    """Reset from the web cabinet only if the owner is still enabled."""
+    _revoke_subscription(bg, db, dbuser, admin, reject_disabled=True)
+    return Response(status_code=204)
+
+
+def _revoke_subscription(bg: BackgroundTasks, db: Session, dbuser: DBUser, admin: Admin, *, reject_disabled: bool):
+    try:
+        dbuser = crud.revoke_user_sub(db=db, dbuser=dbuser, reject_disabled=reject_disabled)
+    except crud.SubscriptionDisabled as error:
+        raise HTTPException(status_code=409, detail="Subscription disabled") from error
 
     if dbuser.status in [UserStatus.active, UserStatus.on_hold]:
         bg.add_task(xray.operations.update_user, dbuser=dbuser)

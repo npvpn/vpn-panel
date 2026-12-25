@@ -78,10 +78,13 @@ def pick_status_stub_text_list(
     device_limited_hard: bool,
     unsupported_client: bool,
     settings: Mapping[str, Sequence[str]],
+    disabled: bool = False,
 ) -> list[str]:
     """Приоритет статусов как в generate_subscription."""
     if revoked:
         return list(settings["sub_revoked_server_text"])
+    if disabled:
+        return list(settings["sub_disabled_server_text"])
     if expired:
         return list(settings["sub_expired_server_text"])
     if device_limited_hard:

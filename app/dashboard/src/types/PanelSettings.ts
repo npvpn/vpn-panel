@@ -11,12 +11,14 @@ export type PanelSettings = {
   subscription_legacy_secret_keys: LegacySubscriptionSecretKey[];
   primary_jwt_secret?: string;
   sub_client_note: string;
+  sub_disabled_announce_text: string;
   sub_revoked_announce_text: string;
   sub_expired_announce_text: string;
   sub_device_limit_announce_text: string;
   sub_unsupported_client_announce_text: string;
   sub_bs_limit_announce_text: string;
   sub_torrent_block_announce_text: string;
+  sub_disabled_server_text: string[];
   sub_revoked_server_text: string[];
   sub_expired_server_text: string[];
   sub_device_limit_server_text: string[];
@@ -28,6 +30,7 @@ export type PanelSettings = {
 };
 
 export type SubscriptionMessageServerField =
+  | "sub_disabled_server_text"
   | "sub_revoked_server_text"
   | "sub_expired_server_text"
   | "sub_device_limit_server_text"

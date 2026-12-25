@@ -29,16 +29,18 @@ def resolve_pay_url(bot_settings: dict) -> str:
     return value
 
 
-def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked: bool = False) -> dict:
+def build_subscription_page_context(
+    db: Session, dbuser, token: str, *, revoked: bool = False, disabled: bool = False
+) -> dict:
     """Контекст jinja-шаблона страницы подписки (HTML-ветка)."""
     bot_settings = resolve_bot_settings(dbuser)
     devices = crud.get_user_registered_devices(db, dbuser)
     serialized_devices = devices_json(devices)
-    if revoked:
+    if revoked or disabled:
         # Кастомные шаблоны тоже получают только поля для отображения.
         page_user: SimpleNamespace | UserResponse = SimpleNamespace(
             username=dbuser.username,
-            status=dbuser.status,
+            status=None if revoked else dbuser.status,
             used_traffic=dbuser.used_traffic,
             data_limit=dbuser.data_limit,
             expire=dbuser.expire,

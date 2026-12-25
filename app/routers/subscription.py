@@ -14,7 +14,7 @@ from app.db import GetDB, Session, checkout_db_connection, crud, get_db, get_db_
 from app.db.models import User
 from app.dependencies import get_validated_sub, validate_dates
 from app.models.settings import overlay_subscription_messages
-from app.models.user import SubscriptionUserResponse, UserResponse
+from app.models.user import SubscriptionUserResponse, UserResponse, UserStatus
 from app.services.panel_settings import get_panel_settings
 from app.subscription.address_context import collect_rotation_periods
 from app.subscription.address_context_builder import build_address_context
@@ -121,11 +121,14 @@ def resolve_subscription_context(token: str, db: Session):
 
 def _resolve_render_user(token: str, db: Session) -> tuple[User | None, bool]:
     dbuser, is_revoked, _ = resolve_subscription_context(token, db)
-    if dbuser is not None and not is_revoked:
+    if dbuser is not None and not is_revoked and dbuser.status != UserStatus.disabled:
         try:
             crud.backfill_validated_subscription_token(db, dbuser)
         except crud.SubscriptionChanged:
             is_revoked = True
+        except crud.SubscriptionDisabled:
+            # Rollback сбросил снимок, в том числе поколение ссылки.
+            dbuser, is_revoked, _ = resolve_subscription_context(token, db)
     return dbuser, is_revoked
 
 
@@ -183,6 +186,8 @@ def build_render_context(
 ) -> SubscriptionRenderContext:
     """Общий контекст обоих /sub-эндпоинтов: лимиты устройств, БС-контекст, заголовки."""
     bot_settings = overlay_subscription_messages(bot_settings, panel_settings)
+    is_disabled = not is_revoked and bool(dbuser.status == UserStatus.disabled)
+    is_inactive = is_expired or is_disabled
     # NPVPN-2148: IP устройства для панели. Снимок реестра нод — джобы меняют словарь в других потоках.
     node_addresses = {node.address for node in list(xray.nodes.values())}
     client_ip = device_ip(get_client_ip(request), node_addresses)
@@ -192,7 +197,7 @@ def build_render_context(
             db,
             dbuser,
             is_revoked,
-            is_expired,
+            is_inactive,
             bot_settings,
             user_agent=user_agent,
             x_hwid=x_hwid,
@@ -201,18 +206,20 @@ def build_render_context(
             x_device_model=x_device_model,
             client_ip=client_ip,
         )
-    except crud.SubscriptionChanged:
-        is_revoked = True
+    except (crud.SubscriptionChanged, crud.SubscriptionDisabled) as error:
+        is_revoked = isinstance(error, crud.SubscriptionChanged)
+        is_disabled = not is_revoked
+        is_inactive = is_expired or is_disabled
         user = get_empty_subscription_user(user)
         device_limited = device_limited_hard = unsupported_blocks = False
     # Хосты заблокированной БС-ноды (матч по связям host→nodes) остаются в подписке на
     # своих местах, но рендерятся как мёртвые заглушки (см. generate_subscription).
-    bs = build_bs_context(db, dbuser, is_revoked=is_revoked, is_expired=is_expired, bot_settings=bot_settings)
+    bs = build_bs_context(db, dbuser, is_revoked=is_revoked, is_expired=is_inactive, bot_settings=bot_settings)
     torrent = build_torrent_context(
         db,
         cast(int, dbuser.id),
         is_revoked=is_revoked,
-        is_expired=is_expired,
+        is_expired=is_inactive,
         bot_settings=bot_settings,
     )
     # NPVPN-2072: периоды ротации берём из кэша хостов — настройка живёт на хосте, и у
@@ -221,13 +228,14 @@ def build_render_context(
         db,
         dbuser,
         is_revoked=is_revoked,
-        is_expired=is_expired,
+        is_expired=is_inactive,
         rotation_periods=collect_rotation_periods(xray.hosts.values()),
     )
     announce_text = resolve_announce_text(
         user,
         is_revoked=is_revoked,
         is_expired=is_expired,
+        is_disabled=is_disabled,
         device_limited=device_limited,
         unsupported_blocks=unsupported_blocks,
         bs=bs,
@@ -264,6 +272,7 @@ def build_render_context(
         subset=subset,
         response_headers=response_headers,
         user_id=cast(int, dbuser.id),
+        is_disabled=is_disabled,
     )
 
 
@@ -275,7 +284,7 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
     клиентского конфига (app.services.xray_templates, NPVPN-2024) через процессный
     кэш; привязка документа к серверу лежит прямо на хосте (host["client_config_id"]).
     """
-    if ctx.is_revoked and plan.config_format not in ("v2ray", "v2ray-json", "incy"):
+    if (ctx.is_revoked or ctx.is_disabled) and plan.config_format not in ("v2ray", "v2ray-json", "incy"):
         return Response(status_code=403, headers=ctx.response_headers)
     if ctx.bot_settings.get("subscription_delivery_mode") == "per_tunnel":
         plan = SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
@@ -288,6 +297,7 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
         as_base64=plan.as_base64,
         reverse=plan.reverse,
         revoked=ctx.is_revoked,
+        disabled=ctx.is_disabled,
         expired=ctx.is_expired,
         device_limited=ctx.device_limited,
         device_limited_hard=ctx.device_limited_hard,
@@ -340,9 +350,12 @@ def user_subscription(
     accept_header = request.headers.get("Accept", "")
     if "text/html" in accept_header:
         # HTML-ветка (страница подписки) обрабатывается отдельно от генерации конфигов.
-        html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked)
+        is_disabled = not is_revoked and bool(dbuser.status == UserStatus.disabled)
+        html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked, disabled=is_disabled)
         if is_revoked:
             return HTMLResponse(render_template("revoked.html", html_context))
+        if is_disabled:
+            return HTMLResponse(render_template("disabled.html", html_context))
         if is_expired:
             return HTMLResponse(render_template("expired.html", html_context))
         if crud.is_device_limit_reached(db, dbuser):
@@ -371,7 +384,7 @@ def user_subscription(
     )
 
     # 3) Фоновый апдейт sub_updated_at / sub_last_user_agent — только на этом эндпоинте.
-    if not ctx.is_revoked and not is_expired:
+    if not ctx.is_revoked and not ctx.is_disabled and not is_expired:
         background_tasks.add_task(_update_user_sub_bg, ctx.user_id, user_agent)
 
     # 4) Выбор плана рендера по User-Agent и возврат ответа.
@@ -399,7 +412,7 @@ def revoke_subscription_device(
         return render_not_found(request, db, token)
 
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
-    if is_revoked or is_expired:
+    if is_revoked or dbuser.status == UserStatus.disabled or is_expired:
         raise HTTPException(status_code=403, detail="Subscription is not active")
 
     dbdevice = crud.get_user_device(db, dbuser, device_id)
@@ -408,7 +421,7 @@ def revoke_subscription_device(
 
     try:
         crud.unlink_user_device(db, dbdevice, subscription_owner=dbuser)
-    except crud.SubscriptionChanged as error:
+    except (crud.SubscriptionChanged, crud.SubscriptionDisabled) as error:
         raise HTTPException(status_code=403, detail="Subscription is not active") from error
 
     return Response(status_code=204)
@@ -422,6 +435,10 @@ def user_subscription_info(
     """Retrieves detailed information about the user's subscription."""
     data = SubscriptionUserResponse.model_validate(dbuser)
     data.devices_used = crud.count_active_devices(db, cast(User, dbuser))
+    if data.status == UserStatus.disabled:
+        data = data.model_copy(
+            update={"links": [], "proxies": {}, "inbounds": {}, "subscription_url": "", "subscription_token": None}
+        )
     return data
 
 

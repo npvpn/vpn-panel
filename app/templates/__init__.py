@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 
 import jinja2
 
@@ -28,4 +29,13 @@ env.globals["static_v"] = subscription_statics_version()
 
 
 def render_template(template: str, context: dict | None = None) -> str:
-    return env.get_template(template).render(context or {})
+    try:
+        page = env.get_template(template)
+    except jinja2.TemplateNotFound:
+        if template != "disabled.html":
+            raise
+        # Older custom folders have no disabled state. Load the complete built-in
+        # page, including its index, so a custom active page cannot offer setup.
+        builtin = Path(__file__).parent / "subscription"
+        page = env.overlay(loader=jinja2.FileSystemLoader(builtin)).get_template(template)
+    return page.render(context or {})

@@ -72,12 +72,14 @@ const emptySettings: PanelSettings = {
   subscription_legacy_secret_keys: [],
   primary_jwt_secret: "",
   sub_client_note: "",
+  sub_disabled_announce_text: "",
   sub_revoked_announce_text: "",
   sub_expired_announce_text: "",
   sub_device_limit_announce_text: "",
   sub_unsupported_client_announce_text: "",
   sub_bs_limit_announce_text: "",
   sub_torrent_block_announce_text: "",
+  sub_disabled_server_text: [],
   sub_revoked_server_text: [],
   sub_expired_server_text: [],
   sub_device_limit_server_text: [],
@@ -89,6 +91,7 @@ const emptySettings: PanelSettings = {
 };
 
 const SERVER_TEXT_FIELDS: SubscriptionMessageServerField[] = [
+  "sub_disabled_server_text",
   "sub_revoked_server_text",
   "sub_expired_server_text",
   "sub_device_limit_server_text",
@@ -116,6 +119,7 @@ const serverTextList = (field: SubscriptionMessageServerField, value: string) =>
     ? toSingleServerName(value)
     : toList(value);
 const toListFieldTexts = (settings: PanelSettings): ListFieldTexts => ({
+  sub_disabled_server_text: toText(settings.sub_disabled_server_text),
   sub_revoked_server_text: toText(settings.sub_revoked_server_text),
   sub_expired_server_text: toText(settings.sub_expired_server_text),
   sub_device_limit_server_text: toText(settings.sub_device_limit_server_text),
@@ -155,6 +159,7 @@ const mergeSettings = (
   subscription_legacy_secret_keys: toLegacyKeys(
     data.subscription_legacy_secret_keys
   ),
+  sub_disabled_server_text: copyList(data.sub_disabled_server_text),
   sub_revoked_server_text: copyList(data.sub_revoked_server_text),
   sub_expired_server_text: copyList(data.sub_expired_server_text),
   sub_device_limit_server_text: copyList(data.sub_device_limit_server_text),
@@ -182,6 +187,7 @@ const SUBSCRIPTION_FIELDS = [
 
 const MESSAGE_TEXT_FIELDS = [
   "sub_client_note",
+  "sub_disabled_announce_text",
   "sub_revoked_announce_text",
   "sub_expired_announce_text",
   "sub_device_limit_announce_text",
@@ -488,6 +494,10 @@ export const PanelSettingsDialog: FC = () => {
     };
     addMessageText("sub_client_note", "botSettings.subClientNote");
     addMessageText(
+      "sub_disabled_announce_text",
+      "botSettings.subDisabledAnnounceText"
+    );
+    addMessageText(
       "sub_revoked_announce_text",
       "botSettings.subRevokedAnnounceText"
     );
@@ -523,6 +533,10 @@ export const PanelSettingsDialog: FC = () => {
         to: [preview(toText(target[field]), empty)],
       });
     };
+    addMessageList(
+      "sub_disabled_server_text",
+      "botSettings.subDisabledServerText"
+    );
     addMessageList(
       "sub_revoked_server_text",
       "botSettings.subRevokedServerText"
@@ -621,6 +635,7 @@ export const PanelSettingsDialog: FC = () => {
       subscription_legacy_secret_keys_baseline: normalizeLegacyKeys(
         initial.subscription_legacy_secret_keys
       ),
+      sub_disabled_server_text: toList(listFieldTexts.sub_disabled_server_text),
       sub_revoked_server_text: toList(listFieldTexts.sub_revoked_server_text),
       sub_expired_server_text: toList(listFieldTexts.sub_expired_server_text),
       sub_device_limit_server_text: toList(
@@ -889,6 +904,23 @@ export const PanelSettingsDialog: FC = () => {
                             />
                           </FormControl>
                           <FormControl
+                            display={fieldDisplay("sub_disabled_announce_text")}
+                          >
+                            <FormLabel>
+                              {t("botSettings.subDisabledAnnounceText")}
+                            </FormLabel>
+                            <AutoResizeTextarea
+                              value={settings.sub_disabled_announce_text}
+                              minH="90px"
+                              onChange={(e) =>
+                                updateSettings({
+                                  sub_disabled_announce_text: e.target.value,
+                                })
+                              }
+                            />
+                          <FormHelperText>{t("botSettings.subDisabledDefaultHint")}</FormHelperText>
+                          </FormControl>
+                          <FormControl
                             display={fieldDisplay("sub_revoked_announce_text")}
                           >
                             <FormLabel>
@@ -1016,6 +1048,26 @@ export const PanelSettingsDialog: FC = () => {
                           >
                             {t("botSettings.serverResponses")}
                           </Text>
+                          <FormControl
+                            display={fieldDisplay("sub_disabled_server_text")}
+                          >
+                            <FormLabel>
+                              {t("botSettings.subDisabledServerText")}
+                            </FormLabel>
+                            <AutoResizeTextarea
+                              value={listFieldTexts.sub_disabled_server_text}
+                              onChange={(e) =>
+                                updateListField(
+                                  "sub_disabled_server_text",
+                                  e.target.value
+                                )
+                              }
+                            />
+                            <FormHelperText>
+                              {t("botSettings.serverTextHint")}
+                            </FormHelperText>
+                          <FormHelperText>{t("botSettings.subDisabledDefaultHint")}</FormHelperText>
+                          </FormControl>
                           <FormControl
                             display={fieldDisplay("sub_revoked_server_text")}
                           >

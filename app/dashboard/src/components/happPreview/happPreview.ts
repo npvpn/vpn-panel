@@ -3,6 +3,7 @@ import { PanelSettings, SubscriptionMessageServerField } from "types/PanelSettin
 export type HappPreviewScenario =
   | "normal"
   | "expired"
+  | "disabled"
   | "revoked"
   | "unsupported"
   | "device"
@@ -27,6 +28,7 @@ const SCENARIO_SERVER_FIELD: Record<
   SubscriptionMessageServerField
 > = {
   expired: "sub_expired_server_text",
+  disabled: "sub_disabled_server_text",
   revoked: "sub_revoked_server_text",
   unsupported: "sub_unsupported_client_server_text",
   device: "sub_device_limit_server_text",
@@ -37,6 +39,7 @@ const SCENARIO_ANNOUNCE_FIELD: Record<
   keyof PanelSettings
 > = {
   expired: "sub_expired_announce_text",
+  disabled: "sub_disabled_announce_text",
   revoked: "sub_revoked_announce_text",
   unsupported: "sub_unsupported_client_announce_text",
   device: "sub_device_limit_announce_text",
@@ -48,6 +51,8 @@ export const FIELD_SCENARIO: Record<string, HappPreviewScenario> = {
   sub_client_note: "normal",
   sub_expired_announce_text: "expired",
   sub_expired_server_text: "expired",
+  sub_disabled_announce_text: "disabled",
+  sub_disabled_server_text: "disabled",
   sub_revoked_announce_text: "revoked",
   sub_revoked_server_text: "revoked",
   sub_unsupported_client_announce_text: "unsupported",
@@ -81,6 +86,8 @@ export function previewAnnounce(
 ): string {
   const fallback = substitutePlaceholders(settings.sub_client_note);
   if (scenario === "normal") return fallback;
+  if (scenario === "disabled" && !settings.sub_disabled_announce_text.trim())
+    return "Подписка выключена";
   const key = SCENARIO_ANNOUNCE_FIELD[scenario];
   const text = substitutePlaceholders(String(settings[key] || ""));
   return text.trim() ? text : fallback;
@@ -116,6 +123,8 @@ export function previewServers(
     );
   }
   const lines = settings[SCENARIO_SERVER_FIELD[scenario]] || [];
+  if (scenario === "disabled" && !lines.some((line) => line.trim()))
+    return [{ name: "Подписка выключена", isStub: true }];
   const stubs: HappPreviewServer[] = (lines.length ? lines : ["—"]).map(
     (name) => ({ name, isStub: true })
   );

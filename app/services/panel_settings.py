@@ -110,6 +110,9 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
             data[LEGACY_SECRET_KEYS_SETTING],
             _stored_legacy_secret_key_records(existing),
         )
+    for key in ("sub_disabled_announce_text", "sub_disabled_server_text"):
+        if key not in payload.model_fields_set and key in existing:
+            data[key] = existing[key]
     if "sub_device_limit_hard_mode" not in payload.model_fields_set:
         if "sub_device_limit_hard_mode" in existing:
             data["sub_device_limit_hard_mode"] = bool(existing["sub_device_limit_hard_mode"])
