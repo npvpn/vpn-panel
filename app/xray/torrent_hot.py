@@ -10,6 +10,7 @@ from app import logger
 from app.services.torrent_scope import exit_revision
 from app.xray.cascade_config import PERSONAL_PREFIX as PREFIX
 from app.xray.cascade_config import _personal_rules
+from app.xray.torrent_wire import SnapshotWire
 
 BALANCER = "CASCADE_BAL_" + PREFIX
 RECONCILE_SUFFIX = "reconcile"
@@ -196,13 +197,10 @@ def sync(sessions, node_id, node, session, expected, revision):
             options = _cascade_kwargs(db, db.get(Node, node_id))
             if options.get("torrent_revision") != revision:
                 raise RuntimeError("Desired configuration changed")
-        state = node.pilot_request(session, "/torrent-sync", expected=expected)
+        wire = SnapshotWire(node, session, expected)
+        state = wire.state
         snapshot_revision = expected
-
-        def commit_snapshot(current, target, snapshot):
-            result = node.pilot_request(session, "/torrent-sync", expected=current, revision=target, state=snapshot)
-            if result.get("revision") != target:
-                raise RuntimeError("Unconfirmed hot configuration")
+        commit_snapshot = wire.commit
 
         def mark_pending():
             nonlocal snapshot_revision
