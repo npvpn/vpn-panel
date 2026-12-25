@@ -1,4 +1,5 @@
 import sys
+import time
 import types
 from contextlib import nullcontext
 
@@ -101,6 +102,48 @@ def test_counts_exclude_hidden_statuses_and_emit_zero_for_user_without_devices()
         )
         db.flush()
         assert collect_counts(db) == {str(bot.id): (0, 0, 0, 1)}
+
+
+def test_only_current_subscriptions_contribute_to_all_device_metrics(monkeypatch):
+    """По окончании последней подписки бот остаётся в снимке с четырьмя нулями."""
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        bot = Bot(username="expired_only")
+        db.add(bot)
+        db.flush()
+        for status, expire in [
+            ("active", now - 1),
+            ("active", now),
+            ("expired", None),
+            ("disabled", now + 60),
+            ("on_hold", 0),
+            ("limited", None),
+            ("active", now + 1),
+        ]:
+            user = User(username=f"{status}_{expire}", bot_id=bot.id, status=status, expire=expire, device_limit=1)
+            db.add(user)
+            db.flush()
+            db.add_all(
+                [
+                    UserDevice(user_id=user.id, hwid="a", status="active"),
+                    UserDevice(user_id=user.id, hwid="b", status="limited"),
+                ]
+            )
+        unlimited_time = User(username="no_expiry", status="active", expire=0, device_limit=1)
+        db.add(unlimited_time)
+        db.add_all(
+            [
+                UserDevice(user=unlimited_time, hwid="phone", status="active"),
+                UserDevice(user=unlimited_time, hwid="tablet", status="limited"),
+            ]
+        )
+        db.flush()
+        assert collect_counts(db) == {str(bot.id): (1, 1, 1, 1), "unassigned": (1, 1, 1, 1)}
+        now += 1
+        assert collect_counts(db) == {str(bot.id): (0, 0, 0, 0), "unassigned": (1, 1, 1, 1)}
 
 
 def test_collector_exposes_snapshot_and_last_success(monkeypatch):

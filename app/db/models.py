@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     Date,
     DateTime,
     Enum,
@@ -19,7 +20,10 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     func,
+    literal,
+    or_,
 )
 from sqlalchemy.dialects.mysql import DATETIME, LONGTEXT
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -279,6 +283,14 @@ class User(Base):
 
     next_plan = relationship("NextPlan", uselist=False, back_populates="user", cascade="all, delete-orphan")
     devices = relationship("UserDevice", back_populates="user", cascade="all, delete-orphan")
+
+    @classmethod
+    def active_subscription_at(cls, timestamp: int) -> ColumnElement[bool]:
+        """SQL-условие действующей подписки для срезов панели. NULL и 0 означают бессрочную."""
+        return and_(
+            cls.status == UserStatus.active,
+            or_(cls.expire.is_(None), cls.expire == 0, cls.expire > literal(timestamp)),
+        )
 
     @hybrid_property
     def reseted_usage(self) -> int:
