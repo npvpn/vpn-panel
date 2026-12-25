@@ -1,6 +1,12 @@
-{# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked.html задают
+{# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked/disabled.html задают
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
+{% set state_title = {
+  "disabled": "Подписка выключена",
+  "expired": "Подписка истекла",
+  "revoked": "Ключ доступа устарел"
+}.get(page_state) %}
+{% set disabled_hint = "Пока подписка выключена, подключиться к VPN нельзя. Повторно настраивать устройство не нужно." %}
 {% from "apple-install.html" import app_install_list, ios_install, mac_install %}
 {% macro copy_key_button(label='Копировать ключ', show_manual_copy=false) %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url{% if show_manual_copy %}, undefined, true{% endif %})">
@@ -40,7 +46,8 @@
       data-initial-status="{{ user.status.value }}"
       {% if page_state == "limited" %}data-device-limit-mode="cleared"
       {% elif not page_state %}data-device-limit-mode="reached"
-      data-reload-on-gone="true"
+      {% endif %}
+      {% if not page_state or page_state == "disabled" %}data-reload-on-gone="true"
       {% endif %}data-interval-ms="30000"></script>
     {% endif %}
     <script id="devices-data" type="application/json">{{ devices_json | safe }}</script>
@@ -56,8 +63,8 @@
       }).then(res => {
         let supportAccount = res.headers.get("X-Custom-SUPPORT_ACCOUNT");
       });
-      {# NPVPN-2499: на отозванном адресе текущий ключ не показываем — ни в HTML, ни в скрипте. #}
-      {% if page_state == "revoked" %}
+      {# NPVPN-2499: при отзыве или выключении текущий ключ не показываем — ни в HTML, ни в скрипте. #}
+      {% if page_state in ("revoked", "disabled") %}
       const sub = "";
       let fullUrl = "";
       {% else %}
@@ -72,7 +79,7 @@
         username: "{{ user.username }}",
         subscription_url: fullUrl,
         status: {
-          value: "{{ user.status.value }}"
+          value: "{{ user.status.value if page_state != 'revoked' else '' }}"
         },
         used_traffic: "{{ user.used_traffic or 0 }}",
         data_limit: "{% if not user.data_limit %}0{% else %}{{ user.data_limit }}{% endif %}",
@@ -95,8 +102,8 @@
           user: userData,
           selectedOs: 'QR',
           pageState: '{{ page_state }}',
-          // вкладка по макету: истекла/устарел — «Тариф», лимит — «Устройства»
-          currentPage: '{{ "tariff" if page_state in ("expired", "revoked") else ("devices" if page_state == "limited" else "settings") }}',
+          // вкладка по макету: при недоступной подписке — «Тариф», лимит — «Устройства»
+          currentPage: '{{ "tariff" if state_title else ("devices" if page_state == "limited" else "settings") }}',
           clientApps: {{ client_apps | tojson }},
 
           devices: initialDevices,
@@ -574,7 +581,7 @@ get alternativeApps() {
             const limit = +this.user.bs_monthly_limit_total ? bytesFormat(this.user.bs_monthly_limit_total) : 'Безлимит';
             return `${used}/${limit}`;
           },
-          // «2 дня • 23.05.26»; истекла / ключ устарел — только дата
+          // «2 дня • 23.05.26»; для недоступной подписки — только дата
           get termText() {
             if (this.user.expire == 0) return 'Бессрочно';
             const date = new Date(this.user.expire * 1000).toLocaleDateString('ru-RU', {
@@ -582,7 +589,7 @@ get alternativeApps() {
               month: '2-digit',
               year: '2-digit'
             });
-            const ended = this.pageState === 'expired' || this.pageState === 'revoked' || this.user.expire * 1000 < Date.now();
+            const ended = ['expired', 'revoked', 'disabled'].includes(this.pageState) || this.user.expire * 1000 < Date.now();
             return ended ? date : `${this.remainingDays} • ${date}`;
           },
           get expirationText() {
@@ -835,7 +842,9 @@ get alternativeApps() {
               </svg>
               <p class="state-card__text">
                 {#- без кабинета (не заданы web_url и bot_url) не отправляем туда, где нет кнопки -#}
-                {%- if kind == "revoked" -%}
+                {%- if kind == "disabled" -%}
+                  {{ disabled_hint }}
+                {%- elif kind == "revoked" -%}
                   Чтобы продолжить пользоваться сервисом, вставьте новый ключ в&nbsp;приложение
                   {%- if web_url or bot_url %}&nbsp;— для этого войдите в&nbsp;личный кабинет{% endif %}
                 {%- elif kind == "expired" -%}
@@ -876,7 +885,7 @@ get alternativeApps() {
           <div x-show="currentPage === 'tariff'" class="page-header">
             <div class="page-header__top">
               <h2 class="page-title">
-                {%- if page_state == "expired" %}Подписка истекла{% elif page_state == "revoked" %}Ключ доступа устарел{% else %}Тариф{% endif -%}
+                {{- state_title or "Тариф" -}}
               </h2>
               {{ header_actions }}
             </div>
@@ -894,12 +903,16 @@ get alternativeApps() {
               <h2 class="page-title">Мои устройства</h2>
               {{ header_actions }}
             </div>
+            {% if page_state == "disabled" %}
+            <p class="device-count">Подписка выключена</p>
+            {% else %}
             <p class="device-count">
               Подключено <span x-text="activeDeviceCount"></span><span x-show="deviceLimit > 0">
                 из <span x-text="deviceLimit"></span></span><span
                 x-show="isDeviceLimitReached"
               >&nbsp;— лимит устройств <span x-text="activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'"></span></span>
             </p>
+            {% endif %}
           </div>
     
           {% if page_state %}
@@ -915,11 +928,13 @@ get alternativeApps() {
                 </svg>
               </div>
               <h3 class="state-fallback__title">
-                {%- if page_state == "revoked" %}Ключ доступа устарел{% elif page_state == "expired" %}Подписка истекла{% else %}Лимит устройств достигнут{% endif -%}
+                {{- state_title or "Лимит устройств достигнут" -}}
               </h3>
               <p class="state-fallback__text">
                 {%- set has_cabinet = web_url or bot_url -%}
-                {%- if page_state == "revoked" -%}
+                {%- if page_state == "disabled" -%}
+                  {{ disabled_hint }}
+                {%- elif page_state == "revoked" -%}
                   {%- if has_cabinet %}Войдите в&nbsp;личный кабинет, чтобы получить новый ключ{% else %}Получите новый ключ, чтобы подключить устройство{% endif -%}
                 {%- elif page_state == "expired" -%}
                   Оплатите подписку, чтобы подключить устройство
@@ -1093,12 +1108,14 @@ get alternativeApps() {
             <div class="tariff-card">
               {# заголовок карточки — только когда у страницы другой («Подписка истекла» / «Ключ доступа устарел»),
                  иначе дубль «Тариф» под «Тарифом» #}
-              {% if page_state in ("expired", "revoked") %}<h3 class="tariff-card__title">Тариф</h3>{% endif %}
+              {% if state_title %}<h3 class="tariff-card__title">Тариф</h3>{% endif %}
               <dl class="tariff-card__rows">
                 <dt>ID</dt>
                 <dd x-text="user.username"></dd>
+                {% if page_state != "revoked" %}
                 <dt>Статус</dt>
                 <dd :style="{ color: statusColor }" x-text="statusText"></dd>
+                {% endif %}
                 <dt x-show="isBsActive">Трафик (белый список)</dt>
                 <dd x-show="isBsActive" x-text="bsTrafficText"></dd>
                 <dt>Срок действия</dt>
@@ -1109,7 +1126,7 @@ get alternativeApps() {
                 <dd x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount">{{ active_count }}{% if user.device_limit %} из {{ user.device_limit }}{% endif %}</dd>
               </dl>
             </div>
-            {% if page_state in ("expired", "revoked") %}{{ info_card(page_state) }}{% endif %}
+            {% if state_title %}{{ info_card(page_state) }}{% endif %}
           </main>
     
           <main x-show="currentPage === 'devices'" :class="{ 'main--centered': deviceCount === 0 }">
@@ -1119,7 +1136,7 @@ get alternativeApps() {
                   <template x-if="group.status === 'limited'">
                     <header class="device-group__header">
                       <h3 class="device-group__title" x-text="`${isDeviceLimitReached ? 'Сверх лимита' : 'Без доступа к VPN'} · ${group.devices.length}`"></h3>
-                      {% if page_state not in ("revoked", "expired") %}
+                      {% if not state_title %}
                       <p class="device-group__hint" x-text="deviceAccessHint"></p>
                       {% endif %}
                     </header>
@@ -1156,7 +1173,7 @@ get alternativeApps() {
                         </div>
 
                         {# ключ устарел / подписка истекла — сервер удаление отклоняет (403), кнопку не показываем #}
-                        {% if page_state not in ("revoked", "expired") %}
+                        {% if not state_title %}
                         <button
                           type="button"
                           class="device-card__delete"
@@ -1186,11 +1203,15 @@ get alternativeApps() {
                 <rect x="5" y="8.33325" width="30" height="20" rx="1.66667" stroke="black" stroke-width="3.33333" />
                 <path d="M23.3334 10H16.6667" stroke="black" stroke-width="3.33333" stroke-linecap="round" />
               </svg>
+              {% if page_state == "disabled" %}
+              <p x-show="devices.length === 0">Подписка выключена</p>
+              {% else %}
               <p x-show="devices.length === 0">
                 Подключенных<br>
                 устройств нет
               </p>
               <button class="dark-btn" @click="currentPage = 'settings'">Добавить устройство</button>
+              {% endif %}
             </div>
           </main>
     

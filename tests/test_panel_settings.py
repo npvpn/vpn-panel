@@ -423,3 +423,43 @@ def test_overlay_subscription_messages_prefers_panel_texts():
 def test_overlay_empty_announce_falls_back_to_factory():
     merged = overlay_subscription_messages({}, {"sub_client_note": ""})
     assert merged["sub_client_note"] == DEFAULT_PANEL_SETTINGS["sub_client_note"]
+
+
+def test_disabled_messages_old_settings_and_roundtrip():
+    """Старые настройки получают дефолты, новые сохраняются и читаются."""
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine, tables=[GlobalSetting.__table__])
+    with Session(engine) as db:
+        db.add(GlobalSetting(key=PANEL_SETTINGS_KEY, data={"bs_monthly_limit": 12}))
+        db.commit()
+        old = panel_svc.get_panel_settings(db)
+        assert old["sub_disabled_announce_text"] == DEFAULT_PANEL_SETTINGS["sub_disabled_announce_text"]
+        assert old["sub_disabled_server_text"] == DEFAULT_PANEL_SETTINGS["sub_disabled_server_text"]
+        assert old["sub_disabled_announce_text"]
+        assert old["sub_disabled_server_text"]
+        payload = PanelSettingsPayload.model_validate(
+            {**old, "sub_disabled_announce_text": "Disabled", "sub_disabled_server_text": [" one ", "two"]}
+        )
+        panel_svc.save_panel_settings(db, payload)
+        saved = panel_svc.get_panel_settings(db)
+        assert saved["sub_disabled_announce_text"] == "Disabled"
+        assert saved["sub_disabled_server_text"] == ["one", "two"]
+        assert overlay_subscription_messages({}, saved)["sub_disabled_announce_text"] == "Disabled"
+
+
+def test_old_put_preserves_disabled_messages_and_explicit_clear_restores_defaults():
+    """Старый PUT сохраняет тексты; явная очистка возвращает дефолты."""
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine, tables=[GlobalSetting.__table__])
+    with Session(engine) as db:
+        panel_svc.save_panel_settings(
+            db, PanelSettingsPayload(sub_disabled_announce_text="Custom", sub_disabled_server_text=["Server"])
+        )
+        saved = panel_svc.save_panel_settings(db, PanelSettingsPayload(bs_monthly_limit=2))
+        assert saved["sub_disabled_announce_text"] == "Custom"
+        assert saved["sub_disabled_server_text"] == ["Server"]
+        cleared = panel_svc.save_panel_settings(
+            db, PanelSettingsPayload(sub_disabled_announce_text="", sub_disabled_server_text=[])
+        )
+        assert cleared["sub_disabled_announce_text"] == DEFAULT_PANEL_SETTINGS["sub_disabled_announce_text"]
+        assert cleared["sub_disabled_server_text"] == DEFAULT_PANEL_SETTINGS["sub_disabled_server_text"]

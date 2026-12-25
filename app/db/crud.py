@@ -1308,6 +1308,10 @@ class SubscriptionChanged(Exception):
     """The subscription was reset between validating its link and locking the owner."""
 
 
+class SubscriptionDisabled(Exception):
+    """The subscription owner was disabled before a link operation acquired its lock."""
+
+
 class _LinkGeneration(NamedTuple):
     revoked_at: datetime | None
     token: str | None
@@ -1326,6 +1330,9 @@ class _LinkGeneration(NamedTuple):
         if current.revoked_at is not None and current != self:
             db.rollback()
             raise SubscriptionChanged
+        if user.status == UserStatus.disabled:
+            db.rollback()
+            raise SubscriptionDisabled
 
 
 def _locked_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice | None:
@@ -1693,7 +1700,7 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     return dbuser
 
 
-def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
+def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True, reject_disabled: bool = False) -> User:
     """
     Revokes the subscription of a user and updates proxies settings.
 
@@ -1709,6 +1716,10 @@ def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     # Standalone resets must acquire the same owner-before-devices lock order.
     if commit:
         _lock_device_owner(db, dbuser)
+    if reject_disabled and dbuser.status == UserStatus.disabled:
+        if commit:
+            db.rollback()
+        raise SubscriptionDisabled
     dbuser.sub_revoked_at = datetime.utcnow()
     # Clear stored subscription token to force regeneration on next request
     dbuser.subscription_token = None

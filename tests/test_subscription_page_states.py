@@ -41,7 +41,7 @@ def _render(
         "user": {
             "subscription_url": subscription_url,
             "device_limit": device_limit,
-            "status": {"value": "expired" if template == "expired.html" else "active"},
+            "status": {"value": template.split(".")[0] if template in ("expired.html", "disabled.html") else "active"},
         },
         "devices": devices or [],
         "sub_path": "sub",
@@ -654,3 +654,59 @@ def test_revoke_only_hides_device_after_panel_confirmation():
     )
     result = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("cabinet", [_CABINET, ""])
+def test_disabled_page_explains_status_without_setup_or_key(cabinet):
+    """Выключение не требует оплаты, нового ключа или настройки устройства."""
+    secret = "https://sub.example/private-key"
+    html = _render("disabled.html", web_url=cabinet, pay_url="https://pay.example", subscription_url=secret)
+    assert _start_tab(html) == "tariff"
+    assert '<h2 class="page-title">Подписка выключена</h2>' in html
+    assert '<h3 class="state-fallback__title">Подписка выключена</h3>' in _fallback(html)
+    assert 'class="state-card"' in html
+    assert ("Войти в личный кабинет" in html) == bool(cabinet)
+    for forbidden in (secret, 'id="qrcode-main"', "Добавить устройство", "новый ключ", "устарел", "Оплатить"):
+        assert forbidden not in html
+    poll = _poll_script(html)
+    assert poll and 'data-initial-status="disabled"' in poll
+    assert 'data-reload-on-gone="true"' in poll
+
+
+def test_revoked_page_hides_live_status():
+    html = _render("revoked.html")
+    assert "<dt>Статус</dt>" not in html
+    assert 'value: "active"' not in html
+
+
+def test_disabled_devices_show_reason_instead_of_limit():
+    html = _render("disabled.html", devices=[{"status": "active"}], device_limit=1)
+    assert "лимит устройств <span" not in html
+    assert '<p class="device-count">Подписка выключена</p>' in html
+    assert '<p x-show="devices.length === 0">Подписка выключена</p>' in html
+
+
+def test_disabled_page_without_custom_template_uses_builtin(monkeypatch, tmp_path):
+    """Папки с прежней версией шаблонов не содержат disabled.html."""
+    import importlib.util
+    import sys
+
+    # Тесты рендера конфигов подменяют app.templates. Здесь нужен настоящий
+    # пакет со своим загрузчиком и изолированным поиском шаблонов.
+    spec = importlib.util.spec_from_file_location("app.templates", _DIR.parent / "__init__.py")
+    templates = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "app.templates", templates)
+    spec.loader.exec_module(templates)
+    (tmp_path / "index.html").write_text("Старые инструкции")
+    monkeypatch.setattr(templates, "env", templates.env.overlay(loader=jinja2.FileSystemLoader(str(tmp_path))))
+    html = templates.render_template(
+        "disabled.html",
+        {
+            "user": {"status": {"value": "disabled"}, "data_limit_reset_strategy": {"value": "no_reset"}},
+            "devices": [],
+            "devices_json": "[]",
+            "client_apps": {},
+            "service_name": "VPN",
+        },
+    )
+    assert "Подписка выключена" in html and "Старые инструкции" not in html

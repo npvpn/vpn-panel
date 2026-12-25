@@ -211,7 +211,7 @@ def test_subscription_releases_connection_before_background_update(sub, monkeypa
     monkeypatch.setattr(sub, "UserResponse", MagicMock())
     monkeypatch.setattr(sub, "resolve_bot_settings", lambda user: {})
     monkeypatch.setattr(sub, "get_panel_settings", lambda db: {})
-    render_context = MagicMock(is_revoked=False, user_id=dbuser.id)
+    render_context = MagicMock(is_revoked=False, is_disabled=False, user_id=dbuser.id)
     monkeypatch.setattr(sub, "build_render_context", lambda *args, **kwargs: render_context)
     monkeypatch.setattr(sub, "render_subscription", lambda db, ctx, plan: Response("subscription"))
     monkeypatch.setattr(sub, "_update_user_sub_bg", update_background)
@@ -317,7 +317,13 @@ def test_foreign_route_on_subscription_path_is_detected(sub, suffix):
 @pytest.mark.parametrize("mode,expected", [("standard", "v2ray"), ("per_tunnel", "v2ray-json")])
 def test_checker_format_depends_on_subscription_owner(sub, monkeypatch, suffix, mode, expected):
     dbuser = MagicMock(expire=None)
-    ctx = MagicMock(bot_settings={"subscription_delivery_mode": mode}, panel_settings={}, response_headers={})
+    ctx = MagicMock(
+        is_revoked=False,
+        is_disabled=False,
+        bot_settings={"subscription_delivery_mode": mode},
+        panel_settings={},
+        response_headers={},
+    )
     generate = MagicMock(return_value="payload")
     monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (dbuser, False, None))
     monkeypatch.setattr(sub, "crud", MagicMock())
@@ -370,7 +376,9 @@ def test_revoked_non_v2ray_skips_config_generator(sub, monkeypatch, config_forma
 def test_config_generator_keeps_supported_subscription_behaviour(
     sub, monkeypatch, config_format, revoked, bot_settings, expected_format
 ):
-    ctx = MagicMock(is_revoked=revoked, bot_settings=bot_settings, panel_settings={}, response_headers={})
+    ctx = MagicMock(
+        is_revoked=revoked, is_disabled=False, bot_settings=bot_settings, panel_settings={}, response_headers={}
+    )
     generator = MagicMock(return_value="test config")
     monkeypatch.setattr(sub, "generate_subscription", generator)
     plan = sub.SubscriptionRenderPlan(config_format, False, False, "application/json")
@@ -416,3 +424,182 @@ def test_old_subscription_generation_is_revoked_when_timestamps_round_to_same_se
     assert sub.resolve_subscription_context("legacy-valid", None)[1] is False
     user.sub_revoked_at = None
     assert sub.resolve_subscription_context("old-generation", None)[1] is False
+
+
+def test_disabled_info_does_not_expose_connection_data(sub, monkeypatch):
+    """Опрос статуса выключенного пользователя не раскрывает данные подключения."""
+    from app.models.user import SubscriptionUserResponse, UserStatus
+
+    data = SubscriptionUserResponse.model_construct(
+        status=UserStatus.disabled,
+        links=["secret"],
+        proxies={"vless": {"id": "secret"}},
+        inbounds={"vless": ["in"]},
+        subscription_url="secret",
+        subscription_token="secret",
+    )
+    monkeypatch.setattr(sub.SubscriptionUserResponse, "model_validate", lambda user: data)
+    monkeypatch.setattr(sub.crud, "count_active_devices", lambda db, user: 0)
+    result = sub.user_subscription_info(data, None)
+    assert result.status == UserStatus.disabled
+    assert not result.links and not result.proxies and not result.subscription_url and not result.subscription_token
+
+
+@pytest.mark.parametrize(("revoked", "expected"), [(False, "disabled.html"), (True, "revoked.html")])
+def test_disabled_html_priority_and_safe_context(sub, monkeypatch, revoked, expected):
+    """Отзыв скрывает disabled, disabled опережает истечение и лимит."""
+    from app.models.user import UserStatus
+
+    user = MagicMock(expire=1, status=UserStatus.disabled)
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (user, revoked, None))
+    crud = MagicMock()
+    monkeypatch.setattr(sub, "crud", crud)
+    context = MagicMock(return_value={})
+    monkeypatch.setattr(sub, "build_subscription_page_context", context)
+    monkeypatch.setattr(sub, "render_template", lambda name, ctx: name)
+    request = MagicMock(headers={"Accept": "text/html"})
+    response = sub.user_subscription(request, _TOKEN, MagicMock(), MagicMock(), "", None, None, None, None)
+    assert (response.status_code, response.body) == (200, expected.encode())
+    assert context.call_args.kwargs == {"revoked": revoked, "disabled": not revoked}
+    crud.backfill_validated_subscription_token.assert_not_called()
+    crud.is_device_limit_reached.assert_not_called()
+
+
+@pytest.mark.parametrize("config_format", ["clash", "clash-meta", "sing-box", "outline"])
+def test_disabled_unsupported_formats_are_forbidden(sub, monkeypatch, config_format):
+    """Неподдерживаемые форматы не получают профиль даже в per_tunnel."""
+    ctx = MagicMock(
+        is_revoked=False,
+        is_disabled=True,
+        bot_settings={"subscription_delivery_mode": "per_tunnel"},
+        response_headers={},
+    )
+    generator = MagicMock()
+    monkeypatch.setattr(sub, "generate_subscription", generator)
+    response = sub.render_subscription(None, ctx, sub.SubscriptionRenderPlan(config_format, False, False, "text/plain"))
+    assert response.status_code == 403
+    generator.assert_not_called()
+
+
+def test_disabled_device_revoke_is_forbidden(sub, monkeypatch):
+    """Выключенная подписка не меняет устройства."""
+    from fastapi import HTTPException
+
+    from app.models.user import UserStatus
+
+    user = MagicMock(status=UserStatus.disabled, expire=None)
+    monkeypatch.setattr(sub, "resolve_subscription_context", lambda token, db: (user, False, None))
+    crud = MagicMock()
+    monkeypatch.setattr(sub, "crud", crud)
+    with pytest.raises(HTTPException) as exc:
+        sub.revoke_subscription_device(None, _TOKEN, 1, None)
+    assert exc.value.status_code == 403
+    crud.get_user_device.assert_not_called()
+
+
+@pytest.mark.parametrize("config_format", ["v2ray", "v2ray-json", "incy"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_disabled_context_and_delivery_only_emit_status_stub(sub, monkeypatch, config_format, expired):
+    """Общий контекст и генератор не регистрируют устройство и отдают только заглушку."""
+    import base64
+    from types import SimpleNamespace
+
+    import app.subscription as package
+    import app.utils.system
+    from app.models.settings import DEFAULT_PANEL_SETTINGS
+    from app.models.user import UserStatus
+    from app.subscription.clash import ClashConfiguration, ClashMetaConfiguration
+    from app.subscription.outline import OutlineConfiguration
+    from app.subscription.singbox import SingBoxConfiguration
+    from app.subscription.v2ray import V2rayJsonConfig, V2rayShareLink
+
+    for cls in (
+        ClashConfiguration,
+        ClashMetaConfiguration,
+        OutlineConfiguration,
+        SingBoxConfiguration,
+        V2rayJsonConfig,
+        V2rayShareLink,
+    ):
+        monkeypatch.setattr(package, cls.__name__, cls, raising=False)
+    monkeypatch.setattr(app.utils.system, "get_public_ip", lambda: "192.0.2.1")
+    monkeypatch.setattr(app.utils.system, "get_public_ipv6", lambda: "::1")
+    spec = importlib.util.spec_from_file_location(
+        "app.subscription.real_share_test", _ROOT / "app/subscription/share.py"
+    )
+    share = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(share)
+    monkeypatch.setattr(sub, "generate_subscription", share.generate_subscription)
+    monkeypatch.setattr(sub, "get_client_ip", lambda request: None)
+    monkeypatch.setattr(sub, "device_ip", lambda ip, nodes: None)
+    monkeypatch.setattr(sub.xray, "nodes", {}, raising=False)
+    monkeypatch.setattr(sub.xray, "hosts", {}, raising=False)
+    from app.subscription import user_info
+
+    register = MagicMock(side_effect=AssertionError("disabled не регистрирует устройство"))
+    monkeypatch.setattr(user_info.crud, "register_subscription_device", register)
+    empty_user = SimpleNamespace(username="123_test", expire=1, used_traffic=0, data_limit=0, proxies={}, inbounds={})
+    user = MagicMock(username="123_test", expire=1, used_traffic=0, data_limit=0)
+    user.model_copy.return_value = empty_user
+    dbuser = SimpleNamespace(id=1, status=UserStatus.disabled)
+    bot_settings = {
+        "sub_client_note": "обычное объявление",
+        "sub_profile_url": "",
+        "sub_profile_title": "test",
+        "bot_url": "https://example.test",
+        "sub_support_url": "",
+        "subscription_delivery_mode": "standard",
+    }
+    panel_settings = {
+        **DEFAULT_PANEL_SETTINGS,
+        "sub_disabled_announce_text": "Выключена",
+        "sub_disabled_server_text": ["Доступ выключен"],
+    }
+    request = MagicMock(url="https://example.test/sub/token")
+    ctx = sub.build_render_context(
+        request,
+        None,
+        dbuser,
+        user,
+        bot_settings,
+        panel_settings,
+        token="token",
+        is_revoked=False,
+        is_expired=expired,
+        user_agent="",
+        x_hwid="device",
+        x_device_os=None,
+        x_ver_os=None,
+        x_device_model=None,
+    )
+    assert base64.b64decode(ctx.response_headers["announce"].removeprefix("base64:")).decode() == "Выключена"
+    response = sub.render_subscription(
+        None, ctx, sub.SubscriptionRenderPlan(config_format, config_format == "v2ray", False, "text/plain")
+    )
+    assert response.status_code == 200
+    body = response.body
+    if config_format in ("v2ray", "incy"):
+        body = base64.b64decode(body)
+    import json
+    from urllib.parse import unquote
+
+    if config_format == "v2ray-json":
+        assert "Доступ выключен" in json.dumps(json.loads(body), ensure_ascii=False)
+    else:
+        assert "Доступ выключен" in unquote(body.decode())
+    assert b"123_test" not in body
+    assert b"0.0.0.0" in body or b"198.18.0.1" in body
+    register.assert_not_called()
+
+
+def test_backfill_revalidates_presented_link_after_disabled_rollback(sub, monkeypatch):
+    """Между откатом заполнения токена и повторным чтением ссылку могли отозвать."""
+    user = MagicMock(status="active")
+    resolve = MagicMock(side_effect=[(user, False, None), (user, True, None)])
+    monkeypatch.setattr(sub, "resolve_subscription_context", resolve)
+    monkeypatch.setattr(
+        sub.crud, "backfill_validated_subscription_token", MagicMock(side_effect=sub.crud.SubscriptionDisabled)
+    )
+    db = MagicMock()
+    assert sub._resolve_render_user("legacy", db) == (user, True)
+    resolve.assert_called_with("legacy", db)

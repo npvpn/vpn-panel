@@ -153,8 +153,11 @@ def test_response_headers_take_profile_update_interval_from_panel():
     assert _response_headers({}, interval=7)["profile-update-interval"] == "7"
 
 
-@pytest.mark.parametrize(("revoked", "mode", "has_chat"), [(False, "menu", True), (True, "telegram", False)])
-def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mode, has_chat):
+@pytest.mark.parametrize(
+    ("revoked", "disabled", "mode", "has_chat"),
+    [(False, False, "menu", True), (True, False, "telegram", False), (False, True, "menu", True)],
+)
+def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, disabled, mode, has_chat):
     import sys
     import types
     from types import SimpleNamespace
@@ -180,7 +183,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     dbuser = SimpleNamespace(
         bot=SimpleNamespace(source_bot_id=7, title="  Test VPN  "),
         username="test",
-        status="active",
+        status="disabled" if disabled else "active",
         used_traffic=42,
         data_limit=None,
         expire=None,
@@ -196,7 +199,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     device.user = dbuser
     monkeypatch.setattr(page.crud, "get_user_registered_devices", lambda *_a: [device])
 
-    ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
+    ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked, disabled=disabled)
 
     assert ctx["service_name"] == "Test VPN"
     assert ctx["support"]["mode"] == mode
@@ -206,7 +209,8 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
         assert ctx["support"]["chat"]["bot_id"] == 7
 
     assert ctx["user"].username == "test"
-    if revoked:
+    if revoked or disabled:
+        assert ctx["user"].status == (None if revoked else "disabled")
         assert not hasattr(ctx["user"], "subscription_url")
         assert not hasattr(ctx["user"], "subscription_token")
         assert not hasattr(ctx["user"], "links")

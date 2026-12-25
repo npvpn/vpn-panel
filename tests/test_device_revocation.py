@@ -562,3 +562,143 @@ def test_limit_reduction_refresh_and_unlink_preserve_device(client, db):
     assert _device(db, "third").id == device_id
     assert _device(db, "third").status == "unlinked"
     assert collect_counts(db)[bot_id] == (2, 0, 0, 2)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("suffix", ["", "/v2ray", "/devices/{id}/revoke"])
+def test_disabled_after_link_validation_does_not_change_devices_or_token(
+    routes, client, db, monkeypatch, suffix, legacy
+):
+    """Выключение до блокировки запрещает изменение устройства и заполнение токена."""
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserStatus
+    from app.utils.jwt import create_subscription_token
+
+    _, sub = routes
+    device = _device(db)
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    token = create_subscription_token("owner")
+    device.user.subscription_token = None if legacy else token
+    db.commit()
+    device_id = device.id
+    before = _device_response(device)
+    resolve = sub.resolve_subscription_context
+
+    def disable_after_validation(token, session):
+        context = resolve(token, session)
+        with Session(session.get_bind()) as other:
+            owner = _device(other).user
+            owner.status = UserStatus.disabled
+            other.commit()
+        return context
+
+    monkeypatch.setattr(sub, "resolve_subscription_context", disable_after_validation)
+    _isolate_subscription_render(sub, monkeypatch)
+    monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_: pytest.fail("stale background update"))
+
+    def render(db, ctx, plan):
+        assert ctx.is_disabled and not ctx.is_revoked and not ctx.user.proxies and not ctx.user.inbounds
+        return sub.Response("disabled")
+
+    monkeypatch.setattr(sub, "render_subscription", render)
+    response = client.get(f"/sub/{token}{suffix.format(id=device_id)}", headers={"x-hwid": "phone"})
+    if suffix.endswith("revoke"):
+        assert response.status_code == 403
+    else:
+        assert (response.status_code, response.text) == (200, "disabled")
+    db.expire_all()
+    assert device.user.status == UserStatus.disabled
+    assert device.user.subscription_token == (None if legacy else token)
+    assert _device_response(device) == before
+
+
+def test_link_generation_revocation_precedes_disabled(db):
+    """При одновременном отзыве и выключении раскрывается только отзыв."""
+    from app.db import crud
+    from app.models.user import UserStatus
+
+    owner = _device(db).user
+    generation = crud._LinkGeneration.capture(owner)
+    with Session(db.get_bind()) as other:
+        changed = _device(other).user
+        changed.status = UserStatus.disabled
+        changed.sub_revoked_at = datetime.utcnow()
+        changed.subscription_token = "new-generation"
+        other.commit()
+    with pytest.raises(crud.SubscriptionChanged):
+        generation.lock_and_check(db, owner)
+
+
+def test_web_reset_disabled_keeps_current_key_and_devices(client, db):
+    """Только условный сброс кабинета запрещён для выключенной подписки."""
+    from app.models.user import UserStatus
+
+    device = _device(db)
+    device.user.status = UserStatus.disabled
+    device.user.subscription_token = "current"
+    db.commit()
+    response = client.post("/api/user/owner/revoke_sub_if_enabled")
+    assert response.status_code == 409
+    db.expire_all()
+    assert device.user.subscription_token == "current"
+    assert device.status == "active"
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_info_returns_live_status_and_omits_disabled_credentials(client, db, disabled):
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserStatus
+    from app.utils.jwt import create_subscription_token
+
+    device = _device(db)
+    token = create_subscription_token("owner")
+    device.user.subscription_token = token
+    device.user.status = UserStatus.disabled if disabled else UserStatus.active
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    db.commit()
+    response = client.get(f"/sub/{token}/info")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == ("disabled" if disabled else "active")
+    if disabled:
+        assert data["links"] == [] and data["proxies"] == {} and not data["subscription_url"]
+        assert token not in response.text
+    else:
+        assert data["proxies"] and token in data["subscription_url"]
+
+
+def test_web_reset_enabled_returns_no_content(client, db, routes, monkeypatch):
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+
+    user_route, _ = routes
+    monkeypatch.setattr(user_route.xray, "operations", MagicMock(), raising=False)
+    device = _device(db)
+    device.user.subscription_token = "current"
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    db.commit()
+    response = client.post("/api/user/owner/revoke_sub_if_enabled")
+    assert (response.status_code, response.content) == (204, b"")
+    db.expire_all()
+    assert device.user.subscription_token != "current"
+    assert device.status == "revoked"
