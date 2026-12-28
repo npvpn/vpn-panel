@@ -781,14 +781,31 @@ def test_poll_orders_exit_before_entry(lab, monkeypatch):
                 "revision": loaded.get(n),
             },
         )
-    job.poll()
+    # Опрос только ставит синхронизацию в очередь. Исполняем именно запланированную задачу.
+    pending = []
+
+    def schedule(fn, *, args, **options):
+        assert fn is job.synchronize
+        pending.append((fn, args))
+
+    monkeypatch.setattr(job, "scheduler", SimpleNamespace(add_job=schedule))
+    hot = []
+
+    def tick():
+        before = (calls.copy(), hot.copy())
+        job.poll()
+        assert (calls, hot) == before
+        assert len(pending) == 1
+        fn, args = pending.pop()
+        fn(*args)
+
+    tick()
     assert calls == [2]
-    job.poll()
-    job.poll()
+    tick()
+    tick()
     assert calls == [2, 1]
     with lab.factory.begin() as s:
         s.add(User(id=2, username="second"))
-    hot = []
 
     def sync(sessions, node_id, peer, session, expected, revision):
         assert loaded[node_id] == expected
@@ -796,9 +813,9 @@ def test_poll_orders_exit_before_entry(lab, monkeypatch):
         loaded[node_id] = revision
 
     monkeypatch.setattr(job, "sync", sync, raising=False)
-    job.poll()
-    job.poll()
-    job.poll()
+    tick()
+    tick()
+    tick()
     assert calls == [2, 1]
     assert hot == [2, 1]
 
