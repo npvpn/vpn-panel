@@ -28,6 +28,7 @@ from config import (
     XRAY_THREAD_POOL_SIZE,
 )
 from xray_api import XRay as XRayAPI
+from xray_api.telemetry import stats_node
 
 usage_state.configure(
     periods={"user": JOB_RECORD_USER_USAGES_INTERVAL, "node": JOB_RECORD_NODE_USAGES_INTERVAL},
@@ -296,6 +297,14 @@ def record_node_stats(params: dict, node_id: int | None):
         safe_execute(db, update_stmt, params)
 
 
+def _read_stats(node_id, reader, api):
+    token = stats_node.set("local" if node_id is None else str(node_id))
+    try:
+        return reader(api)
+    finally:
+        stats_node.reset(token)
+
+
 def get_users_stats(api: XRayAPI):
     params = defaultdict(int)
     for stat in filter(attrgetter("value"), api.get_users_stats(reset=True, timeout=30)):
@@ -427,7 +436,9 @@ def record_user_usages():
         tasks = (
             (
                 node_id,
-                lambda node=node_id, api=api: usage_state.collect(node, tokens.get(node), lambda: get_users_stats(api)),
+                lambda node=node_id, api=api: usage_state.collect(
+                    node, tokens.get(node), lambda: _read_stats(node, get_users_stats, api)
+                ),
             )
             for node_id, (api, _factor) in apis.items()
         )
@@ -469,7 +480,7 @@ def record_node_usages():
             (
                 node_id,
                 lambda node=node_id, api=api: usage_state.collect(
-                    node, tokens.get(node), lambda: get_outbounds_stats(api)
+                    node, tokens.get(node), lambda: _read_stats(node, get_outbounds_stats, api)
                 ),
             )
             for node_id, (api, _factor) in apis.items()

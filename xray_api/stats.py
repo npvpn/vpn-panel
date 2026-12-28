@@ -1,4 +1,5 @@
 import typing
+from time import monotonic
 from dataclasses import dataclass
 
 import grpc
@@ -74,12 +75,17 @@ class Stats(XRayBase):
         )
 
     def query_stats(self, pattern: str, reset: bool = False, timeout: int = None) -> typing.Iterable[StatResponse]:
-        try:
-            stub = command_pb2_grpc.StatsServiceStub(self._channel)
-            r = stub.QueryStats(command_pb2.QueryStatsRequest(pattern=pattern, reset=reset), timeout=timeout)
+        # DB collectors import XRay while the Prometheus registry lock is held.
+        from .telemetry import observe
 
+        stub = command_pb2_grpc.StatsServiceStub(self._channel)
+        started = monotonic()
+        try:
+            r = stub.QueryStats(command_pb2.QueryStatsRequest(pattern=pattern, reset=reset), timeout=timeout)
         except grpc.RpcError as e:
+            observe(self, pattern, reset, started, error=e)
             raise RelatedError(e)
+        observe(self, pattern, reset, started, response=r)
 
         for stat in r.stat:
             type, name, _, link = stat.name.split('>>>')
