@@ -151,6 +151,7 @@ def test_scripts_and_images_have_version():
     for path in [
         "scripts/cabinet-link.js",
         "scripts/status-poll.js",
+        "scripts/install-app-layout.js",
         "assets/qr-logo.png",
         "assets/happ.svg",
         "assets/incy.svg",

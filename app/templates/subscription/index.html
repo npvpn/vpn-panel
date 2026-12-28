@@ -30,6 +30,7 @@
        не успевал загрузиться — «QRCode is not defined», вместо кода один логотип до перезагрузки. #}
     <script defer src="/statics/vendor/js/qrcode.min.js"></script>
     <script defer src="{{ sub_statics }}scripts/qr-code.js?v={{ static_v }}"></script>
+    <script defer src="{{ sub_statics }}scripts/install-app-layout.js?v={{ static_v }}"></script>
     <script defer src="/statics/vendor/js/alpinejs.js"></script>
     <script defer src="{{ sub_statics }}scripts/cabinet-link.js?v={{ static_v }}"></script>
     {# Опрос статуса — по состоянию, как было на отдельных страницах: обычная перезагружается при
@@ -1053,7 +1054,7 @@ get alternativeApps() {
                 {{ mac_notice() }}
               </template>
               <template x-if="selectedOs !== 'TV'">
-                <section class="setup-card">
+                <section class="setup-card" x-data="installAppLayout">
                   <h3 class="setup-card__title">Скачайте приложение</h3>
 
                   <template x-if="currentPlatform === 'ios'">

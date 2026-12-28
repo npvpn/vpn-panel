@@ -244,6 +244,26 @@ html:has(.mac-picker:modal) {
     letter-spacing: -0.04em;
 }
 
+@media (width < 640px) {
+    [data-app-actions-inline] [data-app-row] {
+        flex-flow: row wrap;
+        align-items: center;
+        justify-content: space-between;
+    }
+
+    [data-app-actions] {
+        max-width: 100%;
+    }
+
+    [data-app-actions] .btn-secondary {
+        max-width: 100%;
+        height: auto;
+        min-height: 40px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+
 @media (min-width: 640px) {
     .install-app-row {
         flex-direction: row;

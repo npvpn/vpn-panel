@@ -129,7 +129,7 @@
     </div>
     <ul class="apple-setup__ios-apps" role="list" x-show="iosApps.length">
       <template x-for="app in iosApps" :key="app.id">
-        <li class="apple-setup__ios-app" :aria-label="app.name">
+        <li class="apple-setup__ios-app" data-app-row :aria-label="app.name">
           <div class="apple-setup__app-name">
             {{ app_icon('app') }}
             <div class="apple-setup__ios-app-details">
@@ -139,7 +139,7 @@
               </template>
             </div>
           </div>
-          <div class="apple-setup__ios-links">
+          <div class="apple-setup__ios-links" data-app-actions>
             <template x-for="link in linksWithUrl(app)" :key="link.region + link.url">
               <a
                 class="btn-secondary apple-setup__ios-link"
@@ -192,9 +192,9 @@
 {% macro platform_app_rows(apps, recommended=true) %}
   <ul class="install-app-list" role="list">
     <template x-for="app in ({{ apps }}).filter(app => linksWithUrl(app).length)" :key="app.id">
-      <li class="install-app-row">
+      <li class="install-app-row" data-app-row>
         {{ install_app_identity('app', recommended) }}
-        <div class="install-app-actions">
+        <div class="install-app-actions" data-app-actions>
           <template x-for="link in appRowLinks(app)" :key="link.region + link.url">
             <a class="btn-secondary install-app-button" :href="link.url" :aria-label="link.label + ' — ' + app.name" target="_blank" rel="noopener noreferrer" @click="selectClient(app)">
               <span x-text="link.label"></span>
@@ -264,9 +264,9 @@
 {% macro mac_install() %}
   <ul class="install-app-list" role="list">
     <template x-for="option in [...macPrimaryOptions, ...macAlternativeOptions]" :key="option.app.id">
-      <li class="install-app-row">
+      <li class="install-app-row" data-app-row>
         {{ install_app_identity('option.app', true) }}
-        <div class="install-app-actions">
+        <div class="install-app-actions" data-app-actions>
           <template x-if="option.officialSite">
             <a class="btn-secondary install-app-button" :href="option.officialSite" :aria-label="'Официальный сайт ' + option.app.name" target="_blank" rel="noopener noreferrer">
               Сайт {{ install_icon('external') }}
