@@ -127,111 +127,167 @@
         </div>
       </div>
     </div>
-    <div x-show="primaryApps.length">{{ app_install_list('primaryApps') }}</div>
-    <div x-show="alternativeApps.length" class="setup-card__group" :class="{ 'apple-setup__separator': primaryApps.length }">
-      <p class="setup-card__label" x-text="alternativeApps.length === 1 ? 'Также подойдёт' : 'Также подойдут'"></p>
-      {{ app_install_list('alternativeApps') }}
-    </div>
+    <ul class="apple-setup__ios-apps" role="list" x-show="iosApps.length">
+      <template x-for="app in iosApps" :key="app.id">
+        <li class="apple-setup__ios-app" :aria-label="app.name">
+          <div class="apple-setup__app-name">
+            {{ app_icon('app') }}
+            <div class="apple-setup__ios-app-details">
+              <span x-text="app.name"></span>
+              <template x-if="app.id === primaryApp?.id">
+                <span class="apple-setup__ios-recommendation">Рекомендуем</span>
+              </template>
+            </div>
+          </div>
+          <div class="apple-setup__ios-links">
+            <template x-for="link in linksWithUrl(app)" :key="link.region + link.url">
+              <a
+                class="btn-secondary apple-setup__ios-link"
+                :href="link.url"
+                :aria-label="app.name + ' — ' + iosInstallLabel(link)"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click="selectClient(app)"
+                x-text="iosInstallLabel(link)"
+              ></a>
+            </template>
+          </div>
+        </li>
+      </template>
+    </ul>
+    <details class="setup-card__ios-key-hint">
+      <summary>
+        <span>Happ Plus перестал открываться?</span>
+        <span class="apple-setup__chevron" aria-hidden="true"></span>
+      </summary>
+      <div class="setup-card__ios-key-hint-body">
+        <p>Установите другое приложение из списка выше и добавьте в него текущий ключ.</p>
+        <p>Если достигнут лимит устройств, удалите неиспользуемое подключение в разделе «Устройства».</p>
+      </div>
+    </details>
   </div>
 {% endmacro %}
 
-{% macro mac_apps(options) %}
-  <template x-for="option in {{ options }}" :key="option.app.id">
-    <div class="apple-setup__mac-app">
-      <div class="apple-setup__app-name">
-        {{ app_icon('option.app') }}
-        <span x-text="option.app.name"></span>
-        <template x-if="option.officialSite">
-          <a class="apple-setup__site-link" :href="option.officialSite" :aria-label="'Официальный сайт ' + option.app.name" target="_blank" rel="noopener noreferrer">
-            {{ external_icon() }}
-          </a>
-        </template>
-      </div>
-      <div class="apple-setup__mac-actions" :class="{ 'apple-setup__mac-actions--store-menu': option.store.length > 1, 'apple-setup__mac-actions--has-download': option.direct.length }">
-        <template x-if="option.direct.length === 1">
-          <a class="apple-setup__download" :href="option.direct[0].url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
-            {{ download_icon() }}
-            <span x-text="option.direct[0].label ? 'Скачать для Mac · ' + option.direct[0].label : 'Скачать для Mac'"></span>
-          </a>
-        </template>
-        <template x-if="option.direct.length > 1">
-          <button type="button" class="apple-setup__download" :aria-controls="'mac-direct-' + option.app.id" :aria-expanded="macMenuOpen(option.app, 'direct').toString()" @click="toggleMacMenu(option.app, 'direct')">
-            {{ download_icon() }}
-            Скачать для Mac
-            {{ chevron("macMenuOpen(option.app, 'direct')") }}
-          </button>
-        </template>
-        <template x-if="option.store.length === 1">
-          <a class="apple-setup__store-link" :href="option.store[0].url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
-            <span x-text="option.store[0].label"></span> {{ external_icon() }}
-          </a>
-        </template>
-        <template x-if="option.store.length > 1">
-          <button type="button" class="apple-setup__download" :aria-controls="'mac-store-' + option.app.id" :aria-expanded="macMenuOpen(option.app, 'store').toString()" @click="toggleMacMenu(option.app, 'store')">
-            App Store {{ chevron("macMenuOpen(option.app, 'store')") }}
-          </button>
-        </template>
-        <template x-if="option.store.length > 1">
-          <ul class="apple-setup__menu apple-setup__store-menu" :id="'mac-store-' + option.app.id" x-show="macMenuOpen(option.app, 'store')" x-cloak>
-            <template x-for="link in option.store" :key="link.url">
-              <li>
-                <a class="apple-setup__menu-link" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
-                  <span x-text="link.label"></span> {{ external_icon() }}
-                </a>
-              </li>
-            </template>
-          </ul>
-        </template>
-      </div>
-      <template x-if="option.direct.length > 1">
-        <div class="apple-setup__menu apple-setup__download-menu" :id="'mac-direct-' + option.app.id" x-show="macMenuOpen(option.app, 'direct')" x-cloak>
-          <p class="apple-setup__menu-caption" x-show="option.kind === 'incy'">Выберите версию для вашего Mac</p>
-          <ul>
-            <template x-for="link in option.direct" :key="link.url">
-              <li>
-                <a class="apple-setup__menu-link" :href="link.url" target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
-                  <span>
-                    <span x-text="link.label || 'Скачать для Mac'"></span>
-                    <span class="apple-setup__menu-description" x-show="link.description" x-text="link.description"></span>
-                  </span>
-                  {{ download_icon() }}
-                </a>
-              </li>
-            </template>
-          </ul>
-          <div class="apple-setup__processor" x-show="option.kind === 'incy'">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01" stroke-linecap="round"/></svg>
-            <div>
-              <strong>Как узнать процессор моего Mac?</strong>
-              <p>Откройте меню Apple → «Об этом Mac». Если указан чип Apple, выберите Apple Silicon. Если процессор Intel — Intel.</p>
-            </div>
-          </div>
+{% macro install_icon(kind) -%}
+  <svg class="install-app-icon install-app-icon--{{ kind }}" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    {% if kind == 'external' %}<path d="M14.1665 14.1666V5.83331H5.83317M14.1665 5.83331L5.83317 14.1666"/>
+    {% elif kind == 'chevron' %}<path d="M5.8335 8.33333L10.0002 12.5M10 12.5L14.1667 8.33333"/>
+    {% elif kind == 'download' %}<path d="M5 17.5H15M10 2.5V14.1667M5.83333 10L10 14.1667L14.1667 10"/>
+    {% endif %}
+  </svg>
+{%- endmacro %}
+
+{% macro install_app_identity(app, recommended) -%}
+  <div class="install-app-identity">
+    {{ app_icon(app) }}
+    <div>
+      <span x-text="{{ app }}.name"></span>
+      {% if recommended %}
+        <small x-show="{{ app }}.id === primaryApp?.id">Рекомендуем</small>
+      {% endif %}
+    </div>
+  </div>
+{%- endmacro %}
+
+{% macro platform_app_rows(apps, recommended=true) %}
+  <ul class="install-app-list" role="list">
+    <template x-for="app in ({{ apps }}).filter(app => linksWithUrl(app).length)" :key="app.id">
+      <li class="install-app-row">
+        {{ install_app_identity('app', recommended) }}
+        <div class="install-app-actions">
+          <template x-for="link in appRowLinks(app)" :key="link.region + link.url">
+            <a class="btn-secondary install-app-button" :href="link.url" :aria-label="link.label + ' — ' + app.name" target="_blank" rel="noopener noreferrer" @click="selectClient(app)">
+              <span x-text="link.label"></span>
+              <template x-if="link.kind === 'file'">{{ install_icon('download') }}</template>
+              <template x-if="link.kind !== 'file'">{{ install_icon('external') }}</template>
+            </a>
+          </template>
         </div>
-      </template>
+      </li>
+    </template>
+  </ul>
+{% endmacro %}
+
+{% macro mac_picker(kind, label, icon) %}
+  <template x-if="option.{{ kind }}.length === 1">
+    <a class="btn-secondary install-app-button" :href="option.{{ kind }}[0].url"
+      {% if kind == 'store' %}:aria-label="option.store[0].label"{% endif %}
+      target="_blank" rel="noopener noreferrer" @click="selectClient(option.app)">
+      {{ label }} {{ install_icon(icon) }}
+    </a>
+  </template>
+  <template x-if="option.{{ kind }}.length > 1">
+    <div class="mac-picker-anchor"
+      @click.outside="if (macMenuOpen(option.app, '{{ kind }}')) macMenu = null"
+      @keydown.escape.window="if (macMenuOpen(option.app, '{{ kind }}')) { $event.preventDefault(); macMenu = null }">
+      <button type="button" class="btn-secondary install-app-button"
+        :aria-controls="'mac-{{ kind }}-' + option.app.id"
+        :aria-expanded="macMenuOpen(option.app, '{{ kind }}').toString()"
+        @click="toggleMacMenu(option.app, '{{ kind }}')">
+        {{ label }} {{ install_icon('chevron') }}
+      </button>
+      <dialog class="mac-picker" :id="'mac-{{ kind }}-' + option.app.id" aria-label="Тип приложения"
+        x-effect="syncMacPicker($el, macMenuOpen(option.app, '{{ kind }}'))"
+        @resize.window="syncMacPicker($el, macMenuOpen(option.app, '{{ kind }}'))"
+        @click.self="macMenu = null" @cancel.prevent="macMenu = null">
+        <div class="mac-picker-body" tabindex="-1">
+          <div class="mac-picker-heading">
+            <span>Тип приложения</span>
+            <button type="button" class="mac-picker-close" aria-label="Закрыть" @click="macMenu = null">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="m6 6 8 8m0-8-8 8" stroke="currentColor" stroke-width="1.66667" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+          <ul role="list">
+            <template x-for="(link, index) in option.{{ kind }}" :key="link.url">
+              <li>
+                <a class="mac-picker-link" :href="link.url" target="_blank" rel="noopener noreferrer"
+                  {% if kind == 'store' %}:aria-label="link.label"{% endif %}
+                  @click="selectClient(option.app); macMenu = null">
+                  <span>
+                    {% if kind == 'store' %}<span>App Store</span>
+                    {% else %}<span x-text="link.label || 'Версия ' + (index + 1)"></span>{% endif %}
+                    <small x-show="link.description" x-text="link.description"></small>
+                  </span>
+                  {{ install_icon(icon) }}
+                </a>
+              </li>
+            </template>
+          </ul>
+        </div>
+      </dialog>
     </div>
   </template>
 {% endmacro %}
 
 {% macro mac_install() %}
-  <div class="setup-card__group apple-setup">
-    <div class="setup-notice">
-      {{ notice_icon() }}
-      <div class="setup-notice__body">
-        <p class="setup-notice__text" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.direct.length)">
-          <strong class="setup-notice__title">Скачайте приложение напрямую, без смены региона Apple ID</strong>
-        </p>
-        <p class="setup-notice__text" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.store.length)">
-          При установке через App Store может потребоваться
-          <a class="apple-setup__inline-link" href="https://support.apple.com/ru-ru/118283" target="_blank" rel="noopener noreferrer">
-            смена региона {{ external_icon() }}
-          </a>.
-        </p>
-      </div>
-    </div>
-    <div class="setup-card__group">{{ mac_apps('macPrimaryOptions') }}</div>
-    <div class="setup-card__group" x-show="alternativeApps.length" :class="{ 'apple-setup__separator': primaryApps.length }">
-      <p class="setup-card__label" x-text="alternativeApps.length === 1 ? 'Также подойдёт' : 'Также подойдут'"></p>
-      {{ mac_apps('macAlternativeOptions') }}
-    </div>
+  <ul class="install-app-list" role="list">
+    <template x-for="option in [...macPrimaryOptions, ...macAlternativeOptions]" :key="option.app.id">
+      <li class="install-app-row">
+        {{ install_app_identity('option.app', true) }}
+        <div class="install-app-actions">
+          <template x-if="option.officialSite">
+            <a class="btn-secondary install-app-button" :href="option.officialSite" :aria-label="'Официальный сайт ' + option.app.name" target="_blank" rel="noopener noreferrer">
+              Сайт {{ install_icon('external') }}
+            </a>
+          </template>
+          {{ mac_picker('direct', 'Приложение для Mac', 'download') }}
+          {{ mac_picker('store', 'App Store', 'external') }}
+        </div>
+      </li>
+    </template>
+  </ul>
+{% endmacro %}
+
+{% macro mac_notice() %}
+  <div class="mac-install-notice">
+    <p class="font-semibold" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.direct.length)">
+      Скачайте приложение напрямую, без смены региона Apple ID
+    </p>
+    <p class="mac-install-notice-secondary" x-show="[...macPrimaryOptions, ...macAlternativeOptions].some(option => option.store.length)">
+      При установке через App Store может потребоваться
+      <a href="https://support.apple.com/ru-ru/118283" target="_blank" rel="noopener noreferrer">смена региона</a>.
+    </p>
   </div>
 {% endmacro %}
