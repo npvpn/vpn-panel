@@ -167,7 +167,31 @@ export const HappSubscriptionPreview: FC<Props> = ({
       ),
     [settings, scenario, botHosts]
   );
-  const announce = previewAnnounce(settings, scenario);
+  const useDefaultNote =
+    scenario === "torrent" && !settings.sub_torrent_block_announce_text.trim();
+  const [defaultNote, setDefaultNote] = useState<string>();
+  const [defaultFailed, setDefaultFailed] = useState(false);
+  useEffect(() => {
+    if (!useDefaultNote || defaultNote !== undefined) return;
+    let cancelled = false;
+    setDefaultFailed(false);
+    fetch<PanelSettings>("/settings/panel/defaults")
+      .then((defaults) => {
+        if (!cancelled) setDefaultNote(defaults.sub_torrent_block_announce_text);
+      })
+      .catch(() => {
+        if (!cancelled) setDefaultFailed(true);
+      });
+    return () => { cancelled = true; };
+  }, [useDefaultNote, defaultNote]);
+  const announce = useDefaultNote && defaultNote === undefined
+    ? defaultFailed ? t("panelSettings.loadFailed") : "…"
+    : previewAnnounce(
+        useDefaultNote
+          ? { ...settings, sub_torrent_block_announce_text: defaultNote ?? "" }
+          : settings,
+        scenario
+      );
   const title =
     substitutePlaceholders(botSettings?.sub_profile_title || "") ||
     bots.find((bot) => bot.username === botUsername)?.title ||

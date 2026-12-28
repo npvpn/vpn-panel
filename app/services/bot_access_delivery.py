@@ -1,11 +1,17 @@
-"""Durable, per-node delivery of third-party subscription revocations."""
+"""Durable, per-node delivery of proxy credential changes."""
 
 from datetime import datetime
 from threading import Lock
+from typing import Any, cast
+from uuid import uuid4
+
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
 from app import logger, xray
 from app.db import GetDB
-from app.db.models import BotAccessRevocation
+from app.db.models import BotAccessRevocation, Node, User
 from app.services.bot_access_recovery import RecoveryQueue
 
 # A bounded number of workers, with at most one coalesced job per node. Offline
@@ -13,6 +19,44 @@ from app.services.bot_access_recovery import RecoveryQueue
 _queues = [RecoveryQueue(lambda: None) for _ in range(8)]
 _schedule_lock = Lock()
 _BATCH = 100
+
+
+def record_user_access(db: Session, user: User) -> None:
+    """Record an obligation in the same transaction as the credential change."""
+    email = f"{user.id}.{user.username}"
+    now = datetime.utcnow()
+    values = [
+        {
+            # Replacing the ID fences acknowledgement of an older change.
+            "id": str(uuid4()),
+            "node_id": node_id,
+            # Zero represents a legacy user without a bot. Delivery reconciles by user ID.
+            "bot_id": user.bot_id if user.bot_id is not None else 0,
+            "user_id": user.id,
+            "email": email,
+            "created_at": now,
+        }
+        for (node_id,) in db.query(Node.id).order_by(Node.id)
+    ]
+    if not values:
+        return
+
+    table = cast(Any, BotAccessRevocation.__table__)
+    if db.get_bind().dialect.name == "mysql":
+        stmt = mysql_insert(table).values(values)
+        db.execute(stmt.on_duplicate_key_update(id=stmt.inserted.id, bot_id=stmt.inserted.bot_id, attempted_at=None))
+    else:
+        sqlite_stmt = sqlite_insert(table).values(values)
+        db.execute(
+            sqlite_stmt.on_conflict_do_update(
+                index_elements=[table.c.node_id, table.c.user_id, table.c.email],
+                set_={
+                    "id": sqlite_stmt.excluded.id,
+                    "bot_id": sqlite_stmt.excluded.bot_id,
+                    "attempted_at": None,
+                },
+            )
+        )
 
 
 def _ready(node_id):

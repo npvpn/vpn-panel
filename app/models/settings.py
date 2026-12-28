@@ -56,6 +56,8 @@ SUBSCRIPTION_MESSAGE_KEYS: tuple[str, ...] = (
 
 PANEL_SETTING_KEYS: tuple[str, ...] = (
     "sub_custom_headers",
+    "torrent_enabled",
+    "torrent_minutes",
     "bs_monthly_limit",
     "sub_routing_happ",
     "sub_routing_v2raytun",
@@ -80,6 +82,8 @@ def normalize_server_text(value: Any) -> list[str]:
 
 DEFAULT_PANEL_SETTINGS: dict[str, Any] = {
     "sub_custom_headers": "",
+    "torrent_enabled": False,
+    "torrent_minutes": 1440,
     "bs_monthly_limit": 0,
     "sub_routing_happ": SUB_ROUTING_HAPP,
     "sub_routing_v2raytun": SUB_ROUTING_V2RAYTUN,
@@ -317,6 +321,8 @@ class LegacySubscriptionSecretKeyPayload(BaseModel):
 
 class PanelSettingsPayload(BaseModel):
     sub_custom_headers: str = ""
+    torrent_enabled: bool = False
+    torrent_minutes: int = Field(default=1440, ge=1, le=525600)
     bs_monthly_limit: int = 0
     sub_routing_happ: str = ""
     sub_routing_v2raytun: str = ""

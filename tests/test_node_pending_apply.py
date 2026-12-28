@@ -449,6 +449,7 @@ def test_pending_disable_after_restart_stops_remote_and_preserves_failure(monkey
         with pytest.raises(RuntimeError, match="offline"):
             future.result()
         assert node.config_apply_pending is True and node.message == "offline"
+        assert transport._superseded is True
     else:
         assert future.result() is True
         assert node.config_apply_pending is False and node.control_session_id is None
@@ -782,10 +783,16 @@ def test_disabled_stop_keeps_session_if_remote_disconnect_fails(monkeypatch, dis
     transport = _make_node()
     transport._session_id = "saved-session"
 
-    def persist(session):
+    row.address, row.port, row.api_port = transport.address, transport.port, transport.api_port
+    row.protocol, row.usage_coefficient = "rest", 1
+    monkeypatch.setattr(operations, "XRayNode", Mock(return_value=transport))
+    monkeypatch.setattr(operations, "get_tls", lambda: {"key": "", "certificate": ""})
+
+    def persist(node_id, session, *, endpoint):
         row.control_session_id = session
 
-    transport.set_control_session_listener(persist)
+    monkeypatch.setattr(operations, "_persist_control_session", persist)
+    operations.add_node(row)
 
     def request(path, **_kwargs):
         if path == "/disconnect" and disconnect_fails:
@@ -793,7 +800,6 @@ def test_disabled_stop_keeps_session_if_remote_disconnect_fails(monkeypatch, dis
         return {}
 
     transport.make_request = request
-    operations.xray.nodes[7] = transport
     future = operations.apply_node(7)
     executor.run()
     assert future.result() is True
@@ -902,3 +908,19 @@ def test_repeated_save_uses_latest_sql_settings_and_config(monkeypatch, tmp_path
             assert db.get(Node, 7).config_apply_pending is False
     finally:
         engine.dispose()
+
+
+def test_queued_restart_skips_disabled_node(monkeypatch):
+    """Между постановкой рестарта в очередь и выполнением администратор выключил ноду."""
+    from unittest.mock import MagicMock
+
+    _, operations = load_route(monkeypatch)
+    node = SimpleNamespace(id=7, status=NodeStatus.disabled, inbounds=[])
+    monkeypatch.setattr(operations, "GetDB", MagicMock())
+    monkeypatch.setattr(operations, "crud", Mock(get_node_by_id=Mock(return_value=node)))
+    monkeypatch.setattr(operations, "_cascade_kwargs", Mock(return_value={}))
+    monkeypatch.setattr(operations, "_blocked_user_ids", Mock(return_value=set()))
+    add = Mock(side_effect=AssertionError("unexpected network setup"))
+    monkeypatch.setattr(operations, "add_node", add)
+    operations._restart_node_impl(7)
+    add.assert_not_called()

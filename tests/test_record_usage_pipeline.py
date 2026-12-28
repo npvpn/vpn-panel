@@ -452,3 +452,9 @@ def test_edit_after_reset_writes_old_delta_once_before_apply(pipeline, monkeypat
         assert db.query(NodeUserBsUsage).count() == 0
         assert db.get(DBNode, 1).usage_coefficient == 2
         assert db.get(DBNode, 1).config_apply_pending is True
+
+
+def test_personal_cascade_does_not_bill_twice(pipeline):
+    job, _ = pipeline
+    stats = [SimpleNamespace(value=20, name=name) for name in ("1.first", "cascade-abc")]
+    assert job.get_users_stats(SimpleNamespace(get_users_stats=lambda **kw: stats)) == [{"uid": "1", "value": 20}]

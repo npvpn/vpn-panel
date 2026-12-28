@@ -255,7 +255,9 @@ SUB_UNSUPPORTED_CLIENT_ANNOUNCE_TEXT = config("SUB_UNSUPPORTED_CLIENT_ANNOUNCE_T
 SUB_BS_LIMIT_ANNOUNCE_TEXT = config("SUB_BS_LIMIT_ANNOUNCE_TEXT", default=_DEFAULT_SUB_CLIENT_NOTE)
 SUB_TORRENT_BLOCK_ANNOUNCE_TEXT = config(
     "SUB_TORRENT_BLOCK_ANNOUNCE_TEXT",
-    default=("Некоторые локации временно закрыты из-за торрента. Остальные локации работают."),
+    default=(
+        "Ограничение за торрент действует до <torrent_until>. Осталось на момент обновления подписки — <torrent_remaining>. Остальные локации работают."
+    ),
 )
 # Общий секрет вебхука tblocker. Пустое значение закрывает POST /api/torrent-block.
 TORRENT_WEBHOOK_TOKEN = config("TORRENT_WEBHOOK_TOKEN", default="")

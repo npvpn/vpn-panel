@@ -35,6 +35,12 @@ def _should_force_reconnect(node_id: int, status: NodeStatus, now: float) -> boo
     return False
 
 
+def _needs_recovery(node):
+    # A failed administrative STOP retains the endpoint for a manual retry.
+    # Saving settings clears message. An interrupted first attempt still recovers.
+    return node.status != NodeStatus.disabled or getattr(node, "message", None) is None
+
+
 def _start_api_cooldown(node_id: int, now: float) -> None:
     """Операция на ноде могла перезапустить Xray: счёт неудач и пауза идут заново."""
     _api_failures.pop(node_id, None)
@@ -78,14 +84,16 @@ def core_health_check():
 
     _recover_pending_nodes((node.id for node in dbnodes if node.deletion_pending), deleting=True)
     _recover_pending_nodes(
-        node.id for node in dbnodes if node.config_apply_pending is True and not node.deletion_pending
+        node.id
+        for node in dbnodes
+        if node.config_apply_pending is True and not node.deletion_pending and _needs_recovery(node)
     )
     reconnects_scheduled = 0
     max_reconnects = max(1, XRAY_NODE_MAX_CONCURRENT_CONNECTS)
 
     for dbnode in dbnodes:
         node_id = dbnode.id
-        if dbnode.deletion_pending or dbnode.config_apply_pending is True:
+        if dbnode.status == NodeStatus.disabled or dbnode.deletion_pending or dbnode.config_apply_pending is True:
             continue
 
         node = xray.nodes.get(node_id)
@@ -197,8 +205,9 @@ def start_core():
             if dbnode.deletion_pending:
                 deleting_ids.append(dbnode.id)
             elif dbnode.config_apply_pending is True:
-                pending_ids.append(dbnode.id)
-            else:
+                if _needs_recovery(dbnode):
+                    pending_ids.append(dbnode.id)
+            elif dbnode.status != NodeStatus.disabled:
                 node_ids.append(dbnode.id)
                 crud.update_node_status(db, dbnode, NodeStatus.connecting)
 

@@ -287,3 +287,22 @@ def test_pending_delete_is_recovered_without_starting_node(job, startup):
     job.xray.operations.delete_node.assert_called_once_with(7, recover=True)
     job.xray.operations.apply_node.assert_not_called()
     job.xray.operations.connect_node.assert_not_called()
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_failed_admin_stop_waits_for_manual_retry(job, startup):
+    """Не повторяем STOP недоступной выключенной ноды до новой команды администратора."""
+    disabled = _DBNode(7, _NodeStatus.disabled)
+    disabled.config_apply_pending = True
+    disabled.message = "old endpoint offline"
+    _arrange(job, [disabled])
+    if startup:
+        job.start_core()
+        job.xray.operations.connect_nodes.assert_called_once_with([])
+    else:
+        job.core_health_check()
+    job.xray.operations.apply_node.assert_not_called()
+    job.xray.operations.connect_node.assert_not_called()
+    disabled.message = None
+    job.core_health_check()
+    job.xray.operations.apply_node.assert_called_once_with(7, recover=True)
