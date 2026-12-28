@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from functools import partial
+from time import monotonic
 
 from app import logger, scheduler, xray
 from app.db import GetDB
@@ -116,6 +117,24 @@ def synchronize(epoch, enabled, sessions, polled, actual, hot, draining):
         _epoch = object()
 
 
+def _sync_hot(node_id, node, session, actual, target):
+    # Only slow retries of this snapshot. Polling, enforcement and reconciliation must stay live.
+    key = (session, actual, target)
+    retry = getattr(node, "_torrent_retry", None)
+    delay = 10
+    if retry and retry[0] == key:
+        if monotonic() < retry[1]:
+            return
+        delay = min(60, retry[2] * 2)
+    try:
+        sync(GetDB, node_id, node, session, actual, target)
+    except Exception:
+        node._torrent_retry = (key, monotonic() + delay, delay)
+        logger.exception("Hot cascade update failed node=%s retry_after_s=%s", node_id, delay)
+    else:
+        node._torrent_retry = None
+
+
 def _apply(enabled, sessions, polled, actual, hot, draining):
     def current(nid):
         node = polled[nid]
@@ -161,10 +180,7 @@ def _apply(enabled, sessions, polled, actual, hot, draining):
         # Subscriber changes alone must never bounce a shared process.
         if actual[node_id] and actual[node_id].partition(".")[0] == desired[node_id].partition(".")[0]:
             if node_id in hot:
-                try:
-                    sync(GetDB, node_id, *hot[node_id], actual[node_id], revision)
-                except Exception:
-                    logger.exception("Hot cascade update failed node=%s", node_id)
+                _sync_hot(node_id, *hot[node_id], actual[node_id], revision)
             else:
                 logger.warning("Missing hot cascade support node=%s", node_id)
             continue

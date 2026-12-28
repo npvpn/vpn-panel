@@ -381,3 +381,48 @@ def test_new_node_revision_after_external_import_refreshes_plan():
         current = torrent_plan.snapshot(db)[-1]
         assert previous != current
         assert torrent_plan.rollout_plan(db, current)[1] == current
+
+
+def test_hot_failure_waits_only_for_same_session_and_revisions(monkeypatch):
+    """Повтор одного сбоя ограничен, новое состояние применяется без ожидания."""
+    times = iter((0, 5, 10, 20, 30, 31, 32, 33, 34, 35))
+    clock = 0
+    monkeypatch.setattr(job, "monotonic", lambda: clock, raising=False)
+    peer = SimpleNamespace()
+    attempts = []
+
+    def deliver(*args):
+        attempts.append(clock)
+        if clock != 34:
+            raise TimeoutError
+
+    monkeypatch.setattr(job, "sync", deliver)
+    session, actual, target = "a", "g.old", "g.new"
+    for clock in times:
+        if clock == 31:
+            target = "g.other"
+        if clock == 32:
+            actual = "g.earlier"
+        if clock == 33:
+            session = "b"
+        if clock == 34:
+            target = "g.next"
+        job._sync_hot(8, peer, session, actual, target)
+    assert attempts == [0, 10, 30, 31, 32, 33, 34, 35]
+
+
+def test_hot_retries_are_capped_and_independent_per_node(monkeypatch):
+    primary, other = SimpleNamespace(), SimpleNamespace()
+    attempts = []
+
+    def fail(_db, node_id, *_args):
+        attempts.append((clock, node_id))
+        raise TimeoutError
+
+    monkeypatch.setattr(job, "monotonic", lambda: clock)
+    monkeypatch.setattr(job, "sync", fail)
+    for clock in (0, 10, 30, 70, 90, 129, 130, 189, 190):
+        job._sync_hot(8, primary, "a", "g.old", "g.new")
+        if clock == 90:
+            job._sync_hot(9, other, "a", "g.old", "g.new")
+    assert attempts == [(0, 8), (10, 8), (30, 8), (70, 8), (90, 9), (130, 8), (190, 8)]
