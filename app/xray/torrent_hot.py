@@ -114,15 +114,22 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
     added_clients = []
     added_outbounds = []
     replacing_rules = False
-    restore_snapshot = None
+    # Even client-only changes can diverge from the last acknowledged snapshot.
+    clients_changed = clients.keys() != old_clients
+    restore_snapshot = before_replace() if clients_changed and before_replace is not None else None
+    uncertain_client = False
     try:
         for tag, email in clients.keys() - old_clients:
             account = VLESSAccount(email=email, id=clients[tag, email], flow=state["flows"][tag])
             try:
                 api.add_inbound_user(tag=tag, user=account, timeout=10)
             except exceptions.EmailExistsError:
-                # Retry after loss of the acknowledgement. Service emails are immutable.
+                # A pre-existing client is not part of the old snapshot. Keep the marker on rollback.
+                uncertain_client = True
                 continue
+            except Exception:
+                uncertain_client = True
+                raise
             added_clients.append((tag, email))
         if changed:
             for ob in outgoing:
@@ -133,7 +140,7 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
                         raise
                     continue
                 added_outbounds.append(ob.tag)
-            if before_replace is not None:
+            if not clients_changed and before_replace is not None:
                 restore_snapshot = before_replace()
             # Xray replaces the complete rule list, including the node's API rule.
             replacing_rules = True
@@ -151,7 +158,7 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
             # The replacement rules may already be using the new resources.
             raise
         # Only a successful add proves ownership. Reconcile ambiguous RPCs on the next sync.
-        cleanup_confirmed = True
+        cleanup_confirmed = not uncertain_client
         for tag in reversed(added_outbounds):
             try:
                 remove_outbound(tag)
@@ -207,7 +214,7 @@ def sync(sessions, node_id, node, session, expected, revision):
         def mark_pending():
             nonlocal snapshot_revision
             pending = f"{expected.partition('.')[0]}.{RECONCILE_SUFFIX}"
-            # Leave a process-bound marker before rules can diverge from the snapshot.
+            # Leave a process-bound marker before clients or rules can diverge from the snapshot.
             snapshot_revision = pending
             commit_snapshot(expected, pending, state)
 

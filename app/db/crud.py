@@ -43,6 +43,7 @@ from app.db.models import (
     ProxyInbound,
     ProxyTypes,
     System,
+    TorrentIdentity,
     TorrentRestriction,
     User,
     UserDevice,
@@ -1078,6 +1079,17 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None, *, commit: b
     return dbuser
 
 
+def _clear_sqlite_torrent_access(db: Session, users: list[User]) -> None:
+    # SQLite deployments may run without ON DELETE CASCADE and reuse deleted IDs.
+    if db.get_bind().dialect.name != "sqlite":
+        return
+    ids = [user.id for user in users]
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        db.query(TorrentRestriction).filter(TorrentRestriction.user_id.in_(batch)).delete()
+        db.query(TorrentIdentity).filter(TorrentIdentity.user_id.in_(batch)).delete()
+
+
 def remove_user(db: Session, dbuser: User) -> User:
     """
     Removes a user from the database.
@@ -1089,6 +1101,7 @@ def remove_user(db: Session, dbuser: User) -> User:
     Returns:
         User: The removed user object.
     """
+    _clear_sqlite_torrent_access(db, [dbuser])
     db.delete(dbuser)
     db.commit()
     return dbuser
@@ -1102,6 +1115,7 @@ def remove_users(db: Session, dbusers: list[User]):
         db (Session): Database session.
         dbusers (List[User]): List of user objects to be removed.
     """
+    _clear_sqlite_torrent_access(db, dbusers)
     for dbuser in dbusers:
         db.delete(dbuser)
     db.commit()

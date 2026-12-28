@@ -10,6 +10,7 @@ from app.models.node import NodeStatus
 from app.services.torrent_projection import generation_for, topology
 from app.services.torrent_scope import resolve_scope
 from app.services.user_delivery_lock import delivery_lock
+from xray_api.exceptions import TagNotFoundError
 
 
 def _utcnow():
@@ -161,6 +162,7 @@ def _apply(sessions, uid, host, now, locked_nodes):
             }
         probes = {}
         incomplete = False
+        retired = set()
         for (node_id, tag), account in commands.items():
             if node_id not in enabled:
                 incomplete = True
@@ -177,13 +179,22 @@ def _apply(sessions, uid, host, now, locked_nodes):
                     logger.exception("Could not identify Xray instance node=%s", node_id)
             try:
                 _project_inbound_strict(node.api, tag, email, account)
-            except Exception:
+            except Exception as exc:
+                if (
+                    isinstance(exc, TagNotFoundError)
+                    and exc.tag == tag
+                    and (node_id, tag) not in current
+                    and xray.nodes.get(node_id) is node
+                    and not getattr(node, "_superseded", False)
+                ):
+                    retired.add((node_id, tag))
+                    continue
                 logger.exception("Could not project torrent access user=%s host=%s node=%s", uid, host, node_id)
                 probes.pop(node_id, None)
                 incomplete = True
         outcome = _disconnect(probes, snapshot, sessions, uid, host, now) if block else "released"
         if incomplete:
-            # Keep both the former and current targets until all of them converge.
+            # Retry unresolved targets, excluding former tags confirmed absent by Xray.
             outcome = "pending"
         with sessions() as db:
             fresh = _snapshot(db, uid, host, now)
@@ -191,7 +202,7 @@ def _apply(sessions, uid, host, now, locked_nodes):
                 changed = (
                     db.query(TorrentRestriction)
                     .filter_by(user_id=uid, host_id=host, revision=revision)
-                    .update({"state": outcome, "targets": sorted(commands) if incomplete else current})
+                    .update({"state": outcome, "targets": sorted(commands.keys() - retired) if incomplete else current})
                 )
                 db.commit()
                 if changed and outcome != snapshot[-1] and outcome in ("applied", "released", "partial"):

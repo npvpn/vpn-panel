@@ -227,3 +227,45 @@ def test_uncertain_add_does_not_remove_live_resource(cascade, monkeypatch, opera
         torrent_hot.apply_delta(core, "xray", state, options)
     assert ("exit-a", "cascade-first") in core.clients
     assert outbound in core.outbounds
+
+
+def test_exit_rapid_renewal_after_lost_snapshot(cascade, monkeypatch):
+    from app import xray
+    from app.services.torrent_scope import next_apply
+    from app.xray import operations
+
+    core, snapshot, options = cascade
+    client = ("exit-a", "cascade-first")
+    core.clients.add(client)
+    snapshot["clients"] = [list(client)]
+    previous, expired = "gen.active.pending", "gen.expired.pending"
+    reported = previous
+    accounts = options.pop("cascade_clients")
+    options["torrent_revision"] = expired
+
+    def request(session, path, *, expected, revision=None, state=None):
+        nonlocal reported
+        assert expected == reported
+        if revision is None:
+            return snapshot
+        if revision == expired:
+            raise TimeoutError("snapshot not delivered")
+        assert client in core.clients
+        reported = revision
+        return {"revision": revision}
+
+    node = SimpleNamespace(_session_id="session", api=core, pilot_request=request, torrent_revision=previous)
+    monkeypatch.setattr(xray, "nodes", {1: node}, raising=False)
+    monkeypatch.setattr(xray, "core", SimpleNamespace(executable_path="xray"), raising=False)
+    monkeypatch.setattr(operations, "_cascade_kwargs", lambda *_: options)
+
+    def sessions():
+        return nullcontext(SimpleNamespace(get=lambda *_: None))
+
+    with pytest.raises(TimeoutError, match="snapshot not delivered"):
+        torrent_hot.sync(sessions, 1, node, "session", previous, expired)
+    assert client not in core.clients
+    options.update(torrent_revision=previous, cascade_clients=accounts)
+    assert next_apply({1: previous}, {1: reported}, {}) == [1]
+    assert torrent_hot.needs_reconcile(reported)
+    assert node.torrent_revision is None

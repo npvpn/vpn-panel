@@ -1357,3 +1357,60 @@ def test_subscription_torrent_announce_from_panel_settings(client, db, monkeypat
     )
     assert release.status_code == 200
     assert announce() == "Обычная alice"
+
+
+@pytest.mark.parametrize("missing", ["old", "entry", "other"])
+def test_release_missing_inbound_only_for_confirmed_former_tag(db, monkeypatch, missing):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app import xray
+    from app.services.torrent_enforcement import reconcile
+    from xray_api.exceptions import TagNotFoundError
+
+    row = _moving_restriction(db)
+    row.blocked_until = datetime.now()
+    db.commit()
+    nodes = {i: SimpleNamespace(api=Mock()) for i in (1, 2)}
+    monkeypatch.setattr(xray, "nodes", nodes, raising=False)
+    api = nodes[2 if missing == "entry" else 1].api
+    api.remove_inbound_user.side_effect = TagNotFoundError("handler not found", missing)
+    reconcile(lambda: nullcontext(db), datetime.now())
+    assert row.state == ("released" if missing == "old" else "pending")
+    if missing == "old":
+        assert row.targets == [[2, "entry"]]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_reused_sqlite_id_does_not_inherit_torrent_state(db, batch):
+    from app.db import crud
+    from app.db.models import TorrentHistory, TorrentIdentity, TorrentRestriction
+
+    row = _moving_restriction(db)
+    db.add(TorrentIdentity(user_id=1, host_id=3, route_key="route", uuid="uuid", email="cascade-old"))
+    db.add(
+        TorrentHistory(
+            id="history",
+            user_id=1,
+            host_id=3,
+            username="alice",
+            location="NL",
+            reason="TORRENT",
+            sort_at=datetime.now(),
+            until=row.blocked_until,
+        )
+    )
+    db.commit()
+    user = db.get(User, 1)
+    if batch:
+        crud.remove_users(db, [user])
+    else:
+        crud.remove_user(db, user)
+    new_user = User(username="replacement")
+    db.add(new_user)
+    db.commit()
+    assert new_user.id == 1
+    assert not db.query(TorrentRestriction).count()
+    assert not db.query(TorrentIdentity).count()
+    assert db.get(TorrentHistory, "history").username == "alice"
