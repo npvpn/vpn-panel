@@ -62,7 +62,7 @@ uv run python main.py
   - `dashboard/` — исходники веб-интерфейса;
 - `cli/` — команды `marzban cli`;
 - `tests/` — тесты pytest;
-- `docs/` — документация, архитектура — в [docs/architecture.md](docs/architecture.md);
+- `docs/` — документация, [архитектура панели](https://github.com/npvpn/process/blob/master/projects/panel/docs/architecture.md) доступна команде. Для внешнего PR достаточно описать изменение поведения и приложить тесты. Сопровождающий сверит внутренние инварианты;
 - `scripts/` — вспомогательные скрипты;
 - `main.py` — точка входа uvicorn, `config.py` — настройки из переменных окружения.
 
