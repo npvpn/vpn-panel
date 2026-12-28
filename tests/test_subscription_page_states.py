@@ -662,8 +662,18 @@ def test_disabled_page_explains_status_without_setup_or_key(cabinet):
     secret = "https://sub.example/private-key"
     html = _render("disabled.html", web_url=cabinet, pay_url="https://pay.example", subscription_url=secret)
     assert _start_tab(html) == "tariff"
-    assert '<h2 class="page-title">Подписка выключена</h2>' in html
-    assert '<h3 class="state-fallback__title">Подписка выключена</h3>' in _fallback(html)
+    assert '<h2 class="page-title">Подписка отключена</h2>' in html
+    fallback = _fallback(html)
+    assert '<h3 class="state-fallback__title">Подписка отключена</h3>' in fallback
+    assert 'class="disabled-shield-icon"' in fallback
+    assert "Доступ к VPN отключён. Для восстановления доступа обратитесь в поддержку." in fallback
+    tariff_hint = html.split('<p class="state-card__text">', 1)[1].split("</p>", 1)[0]
+    assert tariff_hint == (
+        "Доступ к VPN отключён. Для восстановления доступа обратитесь в поддержку. "
+        "Повторно настраивать устройства не нужно."
+    )
+    assert 'disabled: "Отключена"' in html
+    assert "disabled: 'var(--red)'" in html
     assert 'class="state-card"' in html
     assert ("Войти в личный кабинет" in html) == bool(cabinet)
     for forbidden in (secret, 'id="qrcode-main"', "Добавить устройство", "новый ключ", "устарел", "Оплатить"):
@@ -682,8 +692,17 @@ def test_revoked_page_hides_live_status():
 def test_disabled_devices_show_reason_instead_of_limit():
     html = _render("disabled.html", devices=[{"status": "active"}], device_limit=1)
     assert "лимит устройств <span" not in html
-    assert '<p class="device-count">Подписка выключена</p>' in html
-    assert '<p x-show="devices.length === 0">Подписка выключена</p>' in html
+    counter = '<p class="device-count device-count--neutral">'
+    subtitle = html.split(counter, 1)[1].split("</p>", 1)[0]
+    assert 'Устройств: <span x-text="activeDeviceCount">' in subtitle
+    assert "</span> · Подписка отключена" in subtitle
+    assert 'x-show="currentPage === \'devices\' && deviceCount > 0" class="page-header page-header--devices"' in html
+    active = _render("index.html", devices=[{"status": "active"}], device_limit=1)
+    assert 'Подключено <span x-text="activeDeviceCount">' in active
+    assert counter not in active
+    empty_devices = html.split('<div class="empty-devices"', 1)[1]
+    assert 'class="disabled-shield-icon"' in empty_devices
+    assert "<p>Подписка отключена</p>" in empty_devices
 
 
 def test_disabled_page_without_custom_template_uses_builtin(monkeypatch, tmp_path):
@@ -709,4 +728,4 @@ def test_disabled_page_without_custom_template_uses_builtin(monkeypatch, tmp_pat
             "service_name": "VPN",
         },
     )
-    assert "Подписка выключена" in html and "Старые инструкции" not in html
+    assert "Подписка отключена" in html and "Старые инструкции" not in html
