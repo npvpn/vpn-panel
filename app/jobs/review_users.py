@@ -9,11 +9,11 @@ from app import logger, scheduler, xray
 from app.db import (
     GetDB,
     get_notification_reminder,
-    get_users,
     reset_user_by_next,
     start_user_expire,
     update_user_status,
 )
+from app.db.review import active_candidates, hold_candidates
 from app.models.user import ReminderType, UserResponse, UserStatus
 from app.utils import report
 from app.utils.concurrency import get_xray_executor
@@ -95,17 +95,12 @@ def review():
     expired_count = 0
     on_hold_activated = 0
     with GetDB() as db:
-        _fetch_t0 = time.time()
-        active_users = get_users(db, status=UserStatus.active)
-        _fetch_dur = time.time() - _fetch_t0
-        logger.info(f"[review] fetched {len(active_users)} active users in {_fetch_dur:.3f}s")
-
-        # Process in deterministic order to reduce lock collisions
-        try:
-            active_users.sort(key=lambda u: u.id)
-        except Exception:
-            pass
-
+        active_users = active_candidates(
+            db,
+            now,
+            NOTIFY_REACHED_USAGE_PERCENT if WEBHOOK_ADDRESS else [],
+            NOTIFY_DAYS_LEFT if WEBHOOK_ADDRESS else [],
+        )
         changed_in_batch = 0
         # Collect users that need removal from xray for batch processing
         users_to_remove = []
@@ -181,15 +176,7 @@ def review():
             _remove_dur = time.time() - _remove_t0
             logger.info(f"[review] removed {len(users_to_remove)} users from xray in {_remove_dur:.3f}s")
 
-        _fetch_hold_t0 = time.time()
-        on_hold_users = get_users(db, status=UserStatus.on_hold)
-        _fetch_hold_dur = time.time() - _fetch_hold_t0
-        logger.info(f"[review] fetched {len(on_hold_users)} on_hold users in {_fetch_hold_dur:.3f}s")
-        # Deterministic order
-        try:
-            on_hold_users.sort(key=lambda u: u.id)
-        except Exception:
-            pass
+        on_hold_users = hold_candidates(db, now)
         changed_onhold_batch = 0
         for user in on_hold_users:
             _hold_u_t0 = time.time()
@@ -255,7 +242,7 @@ def review():
     duration = time.time() - start_ts
     logger.info(
         f"review finished in {duration:.2f}s; "
-        f"active_checked={checked_active}, applied_next={applied_next}, "
+        f"active_candidates={checked_active}, applied_next={applied_next}, "
         f"limited={limited_count}, expired={expired_count}, on_hold_activated={on_hold_activated}"
     )
 
