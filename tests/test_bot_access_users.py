@@ -2637,3 +2637,145 @@ def test_proxy_edit_rolls_back_if_durable_delivery_cannot_be_recorded(client, db
     assert user.proxies[0].settings == old_settings
     assert db.query(ProxyInbound).filter_by(tag="default-vless").count() == 0
     assert db.query(BotAccessRevocation).count() == 0
+
+
+def test_expiration_revocation_is_retried_and_preserves_a_renewed_user(client, db, monkeypatch):
+    """После ошибки удаления повтор применяет актуальный статус каждого пользователя."""
+    from app.db.models import BotAccessRevocation, Node
+    from app.services import bot_access_delivery as delivery
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    users = [
+        bot_access.create_user(
+            db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload(username=username))
+        )
+        for username in ("expired_user", "renewed_user")
+    ]
+    db.add(Node(id=101, name="remote", address="127.0.0.1", port=62050, api_port=62051))
+    api = ProjectionClient("ready")
+    tag = "default-vless"
+    account_keys = []
+    for user in users:
+        old_account = operations.user_projection(user).accounts[tag]
+        key = (tag, old_account.email)
+        api.users[key] = old_account
+        account_keys.append(key)
+        crud.update_user_status(db, user, UserStatus.expired, commit=False)
+    delivery.record_users_access(db, [delivery.describe_access(user) for user in users])
+    db.commit()
+
+    node = SimpleNamespace(api=api, _started=True, _session_id="session", _bot_access_runtime_tags={tag})
+    monkeypatch.setattr(xray, "nodes", {101: node})
+    sessions = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr(api, "fail_remove", True)
+    # Force both initial attempts to fail, leaving committed work behind.
+    remove = api.remove_inbound_user
+
+    def unavailable(**kwargs):
+        api.fail_remove = True
+        remove(**kwargs)
+
+    monkeypatch.setattr(api, "remove_inbound_user", unavailable)
+    assert delivery.drain_node(101, sessions) is False
+    assert db.query(BotAccessRevocation).count() == 2
+
+    crud.update_user_status(db, users[1], UserStatus.active)
+    monkeypatch.setattr(api, "remove_inbound_user", remove)
+    assert delivery.drain_node(101, sessions) is True
+    assert db.query(BotAccessRevocation).count() == 0
+    assert account_keys[0] not in api.users
+    assert api.users[account_keys[1]].id == operations.user_projection(users[1]).accounts[tag].id
+
+
+def test_master_access_retry_has_no_remote_writes(client, db, monkeypatch):
+    """Сбой RPC и смена процесса оставляют работу на повтор только для master."""
+    from app.services import bot_access_delivery as delivery
+
+    bot = db.query(Bot).filter_by(username="bot_a").one()
+    user = bot_access.create_user(db, bot, bot_access.BotAccessUserCreate.model_validate(_create_payload()))
+    tag = "default-vless"
+    previous = operations.user_projection(user).accounts[tag]
+    remote = ProjectionClient("ready")
+    xray.api.users[(tag, previous.email)] = previous
+    remote.users[(tag, previous.email)] = previous
+    crud.update_user_status(db, user, UserStatus.limited)
+    change = delivery.describe_access(user)
+    monkeypatch.setattr(
+        xray, "nodes", {101: SimpleNamespace(api=remote, _started=True, _session_id="session", inbound_tags={tag})}
+    )
+    core = SimpleNamespace(process=object(), restarting=False)
+    monkeypatch.setattr(xray, "core", core, raising=False)
+    sessions = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr(delivery, "_master_pending", {(change.user_id, change.email): change})
+    xray.api.fail_remove = True
+    assert delivery._drain_master_access(None, True, sessions)
+    assert (tag, previous.email) in xray.api.users
+
+    remove = xray.api.remove_inbound_user
+
+    def replace_process(**kwargs):
+        remove(**kwargs)
+        core.process = object()
+        xray.api.users[(tag, previous.email)] = previous
+
+    monkeypatch.setattr(xray.api, "remove_inbound_user", replace_process)
+    assert delivery._drain_master_access(None, True, sessions)
+    assert delivery._master_pending
+    monkeypatch.setattr(xray.api, "remove_inbound_user", remove)
+    assert delivery._drain_master_access(None, True, sessions) == set()
+    assert not delivery._master_pending
+    assert (tag, previous.email) not in xray.api.users
+    assert not remote.events
+
+    events = xray.api.events.copy()
+    core.process = None
+    delivery._master_pending[(change.user_id, change.email)] = change
+    assert delivery._drain_master_access(None, True, sessions) == set()
+    assert not delivery._master_pending
+    assert xray.api.events == events
+
+
+def test_access_obligation_inserts_are_batched_across_many_nodes(db):
+    """Изменение одного пользователя сохраняется пакетно даже для 201 ноды."""
+    from app.db.models import BotAccessRevocation, Node
+    from app.services import bot_access_delivery as delivery
+
+    db.add_all(
+        [Node(id=i, name=f"node{i}", address=f"node{i}.example", port=62050, api_port=62051) for i in range(1, 202)]
+    )
+    db.commit()
+    inserts = []
+
+    def statements(_connection, _cursor, statement, *_args):
+        if statement.startswith("INSERT INTO bot_access_revocations"):
+            inserts.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", statements)
+    try:
+        delivery.record_user_access(db, db.query(User).filter_by(username="foreign_user").one())
+        db.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", statements)
+    assert db.query(BotAccessRevocation).count() == 201
+    assert len(inserts) == 3
+
+
+def test_expiration_revocation_does_not_contact_disabled_node(client, db, monkeypatch):
+    """Долг сохраняется, даже когда у выключенной ноды осталась устаревшая сессия."""
+    from app.db.models import BotAccessRevocation, Node
+    from app.models.node import NodeStatus
+    from app.services import bot_access_delivery as delivery
+
+    db.add(Node(id=101, name="disabled", address="127.0.0.1", port=62050, api_port=62051, status=NodeStatus.disabled))
+    user = db.query(User).filter_by(username="foreign_user").one()
+    crud.update_user_status(db, user, UserStatus.expired, commit=False)
+    delivery.record_user_access(db, user)
+    db.commit()
+    api = ProjectionClient("disabled")
+    monkeypatch.setattr(xray, "nodes", {101: SimpleNamespace(api=api, _started=True, _session_id="stale")})
+    restarts = []
+    monkeypatch.setattr(operations, "restart_node", lambda *args, **kwargs: restarts.append(args))
+    assert delivery.drain_node(101, sessionmaker(bind=db.get_bind())) is True
+    assert db.query(BotAccessRevocation).count() == 1
+    assert not api.events and not restarts

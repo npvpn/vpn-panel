@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from functools import partial
+from time import monotonic
 
 from app import logger, scheduler, xray
 from app.db import GetDB
@@ -10,31 +11,33 @@ from app.models.node import NodeStatus
 from app.services.panel_settings import get_panel_settings
 from app.services.torrent_delivery import receive
 from app.services.torrent_enforcement import reconcile
-from app.services.torrent_projection import provision, snapshot, topology
+from app.services.torrent_plan import reset_plan, rollout_plan
+from app.services.torrent_projection import topology
 from app.services.torrent_scope import next_apply, rollout_revision
 from app.xray.operations import restart_node
 from app.xray.torrent_hot import needs_reconcile, sync
 
+# Never apply a report that could contain a temporary .reconcile marker.
+_epoch = object()
+
+
+def _pollable(db):
+    return {
+        nid
+        for (nid,) in db.query(Node.id).filter(
+            Node.status == NodeStatus.connected,
+            Node.deletion_pending.is_(False),
+            Node.config_apply_pending.is_(False),
+        )
+    }
+
 
 def poll():
-    now = datetime.now(UTC).replace(tzinfo=None)
-    reconcile(GetDB, now)
+    epoch = _epoch
     with GetDB() as db:
-        settings = get_panel_settings(db)
-        enabled = bool(settings.get("torrent_enabled"))
-        dependencies, desired = {}, {}
-        if enabled:
-            provision(db)
-            db.commit()
-            _, _, _, dependencies, desired = snapshot(db)
-        pollable = {
-            nid
-            for (nid,) in db.query(Node.id).filter(
-                Node.status == NodeStatus.connected,
-                Node.deletion_pending.is_(False),
-                Node.config_apply_pending.is_(False),
-            )
-        }
+        enabled = bool(get_panel_settings(db).get("torrent_enabled"))
+        pollable = _pollable(db)
+    sessions = {}
     actual = {}
     polled = {}
     hot = {}
@@ -69,6 +72,7 @@ def poll():
             revision = receive(GetDB, node_id, request, datetime.now(UTC).replace(tzinfo=None), response=response)
             if xray.nodes.get(node_id) is not node or node._session_id != session:
                 continue
+            sessions[node_id] = session
             node.torrent_source = response.get("source_status", "unknown")
             node.torrent_backlog = bool(response.get("backlog"))
             if not enabled:
@@ -88,6 +92,69 @@ def poll():
         except Exception:
             node.torrent_revision = None
             logger.exception("Torrent event polling failed node=%s", node_id)
+    if epoch is not None and epoch is _epoch:
+        scheduler.add_job(
+            synchronize,
+            args=(epoch, enabled, sessions, polled, actual, hot, draining),
+            id="torrent-rollout",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=10,
+        )
+
+
+def synchronize(epoch, enabled, sessions, polled, actual, hot, draining):
+    global _epoch
+    if epoch is not _epoch:
+        return
+    _epoch = None
+    if not enabled:
+        reset_plan()
+    try:
+        _apply(enabled, sessions, polled, actual, hot, draining)
+    finally:
+        # A concurrent poll may have observed an intermediate .reconcile marker.
+        _epoch = object()
+
+
+def _sync_hot(node_id, node, session, actual, target):
+    # Only slow retries of this snapshot. Polling, enforcement and reconciliation must stay live.
+    key = (session, actual, target)
+    retry = getattr(node, "_torrent_retry", None)
+    delay = 10
+    if retry and retry[0] == key:
+        if monotonic() < retry[1]:
+            return
+        delay = min(60, retry[2] * 2)
+    try:
+        sync(GetDB, node_id, node, session, actual, target)
+    except Exception:
+        node._torrent_retry = (key, monotonic() + delay, delay)
+        logger.exception("Hot cascade update failed node=%s retry_after_s=%s", node_id, delay)
+    else:
+        node._torrent_retry = None
+
+
+def _apply(enabled, sessions, polled, actual, hot, draining):
+    def current(nid):
+        node = polled[nid]
+        return (
+            xray.nodes.get(nid) is node
+            and node._session_id == sessions[nid]
+            and not getattr(node, "_superseded", False)
+            and getattr(node, "torrent_revision", None) == actual.get(nid)
+        )
+
+    if not all(current(nid) for nid in polled):
+        return
+    with GetDB() as db:
+        if bool(get_panel_settings(db).get("torrent_enabled")) != enabled:
+            return
+        if not polled.keys() <= _pollable(db):
+            return
+        if enabled:
+            dependencies, desired = rollout_plan(db, actual)
+
     if not enabled:
         if polled:
             # Switch entries back to shared credentials before removing exit accounts.
@@ -96,33 +163,34 @@ def poll():
             entries = {entry[0] for _, entry, _ in routes.values()}
             waiting = {peer for _, entry, ends in routes.values() if entry[0] in draining for peer, _ in ends}
             for nid in sorted(polled.keys() - waiting, key=lambda n: (n not in entries, n)):
-                if xray.nodes.get(nid) is polled[nid] and not getattr(polled[nid], "_superseded", False):
+                if current(nid):
                     restart_node(nid, manual=False)
                     break
         return
     # Confirm exit clients from the authenticated process before allowing
     # an entry to switch. Schedule at most one restart per poll.
     for nid, reported in actual.items():
-        if needs_reconcile(reported) and xray.nodes.get(nid) is polled[nid]:
+        if needs_reconcile(reported) and current(nid):
             restart_node(nid, manual=False)
             return
     for node_id in next_apply(desired, actual, dependencies):
-        if xray.nodes.get(node_id) is not polled[node_id] or getattr(polled[node_id], "_superseded", False):
+        if not current(node_id) or any(not current(n) for n in dependencies.get(node_id, ()) if n in polled):
             continue
         revision = rollout_revision(node_id, desired, actual, dependencies)
         # Subscriber changes alone must never bounce a shared process.
         if actual[node_id] and actual[node_id].partition(".")[0] == desired[node_id].partition(".")[0]:
             if node_id in hot:
-                try:
-                    sync(GetDB, node_id, *hot[node_id], actual[node_id], revision)
-                except Exception:
-                    logger.exception("Hot cascade update failed node=%s", node_id)
+                _sync_hot(node_id, *hot[node_id], actual[node_id], revision)
             else:
                 logger.warning("Missing hot cascade support node=%s", node_id)
             continue
         restart_node(node_id, manual=False)
         break
+
+
+def enforce():
     reconcile(GetDB, datetime.now(UTC).replace(tzinfo=None))
 
 
 scheduler.add_job(poll, "interval", seconds=10, coalesce=True, max_instances=1)
+scheduler.add_job(enforce, "interval", seconds=3, coalesce=True, max_instances=1)

@@ -5,6 +5,9 @@ from time import monotonic
 
 from app import logger
 
+# A bounded pass made progress and must yield to the other queued jobs.
+CONTINUE = object()
+
 
 class RecoveryQueue:
     def __init__(self, release, delay=1.0):
@@ -79,12 +82,16 @@ class RecoveryQueue:
             with self._condition:
                 if job["version"] != version:
                     # A new mutation arrived while RPC was running.
-                    job["targets"].update(failed or ())
+                    if failed is not CONTINUE:
+                        job["targets"].update(failed or ())
                     job["full"] = True
                     job["due"] = monotonic()
                 elif success:
                     del self._jobs[key]
                     self._release()
+                elif failed is CONTINUE:
+                    job["attempt"] = 0
+                    job["due"] = monotonic()
                 else:
                     job["targets"] = set(failed or ())
                     job["full"] = full

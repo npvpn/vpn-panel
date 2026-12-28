@@ -45,6 +45,9 @@ XRAY_EXECUTABLE_PATH = config("XRAY_EXECUTABLE_PATH", default="/usr/local/bin/xr
 XRAY_ASSETS_PATH = config("XRAY_ASSETS_PATH", default="/usr/local/share/xray")
 XRAY_EXCLUDE_INBOUND_TAGS = config("XRAY_EXCLUDE_INBOUND_TAGS", default="").split()
 XRAY_THREAD_POOL_SIZE = config("XRAY_THREAD_POOL_SIZE", cast=int, default=20)
+XRAY_GRPC_MAX_RECEIVE_MB = config("XRAY_GRPC_MAX_RECEIVE_MB", cast=int, default=32)
+if not 1 <= XRAY_GRPC_MAX_RECEIVE_MB <= 2047:
+    raise ValueError("XRAY_GRPC_MAX_RECEIVE_MB must be between 1 and 2047 MiB")
 SYNC_INBOUNDS_MAX_CONCURRENCY = config("SYNC_INBOUNDS_MAX_CONCURRENCY", cast=int, default=8)
 SYNC_INBOUNDS_DB_CHUNK_SIZE = config("SYNC_INBOUNDS_DB_CHUNK_SIZE", cast=int, default=200)
 XRAY_SUBSCRIPTION_URL_PREFIX = config("XRAY_SUBSCRIPTION_URL_PREFIX", default="").strip("/")

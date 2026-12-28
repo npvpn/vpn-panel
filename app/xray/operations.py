@@ -252,6 +252,8 @@ class StrictUserProjection:
         retained = set(targets_only or ()) | set(pending_targets or ())
         if retained:
             for node_id, tag in retained:
+                if node_id == "master":
+                    continue
                 node = xray.nodes.get(node_id)
                 if authoritative_targets and (node is None or id(node) not in ready):
                     failures.add((node_id, tag))

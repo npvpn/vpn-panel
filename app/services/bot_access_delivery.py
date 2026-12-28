@@ -1,8 +1,10 @@
 """Durable, per-node delivery of proxy credential changes."""
 
+from collections.abc import Sequence
 from datetime import datetime
+from itertools import islice
 from threading import Lock
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -12,35 +14,59 @@ from sqlalchemy.orm import Session
 from app import logger, xray
 from app.db import GetDB
 from app.db.models import BotAccessRevocation, Node, User
-from app.services.bot_access_recovery import RecoveryQueue
+from app.models.node import NodeStatus
+from app.services.bot_access_recovery import CONTINUE, RecoveryQueue
 
 # A bounded number of workers, with at most one coalesced job per node. Offline
 # nodes consume no in-memory slot; their obligations remain in the database.
 _queues = [RecoveryQueue(lambda: None) for _ in range(8)]
 _schedule_lock = Lock()
 _BATCH = 100
+_master_queue = RecoveryQueue(lambda: None)
+_master_lock = Lock()
 
 
-def record_user_access(db: Session, user: User) -> None:
-    """Record an obligation in the same transaction as the credential change."""
-    email = f"{user.id}.{user.username}"
-    now = datetime.utcnow()
-    values = [
-        {
-            # Replacing the ID fences acknowledgement of an older change.
-            "id": str(uuid4()),
-            "node_id": node_id,
-            # Zero represents a legacy user without a bot. Delivery reconciles by user ID.
-            "bot_id": user.bot_id if user.bot_id is not None else 0,
-            "user_id": user.id,
-            "email": email,
-            "created_at": now,
-        }
-        for (node_id,) in db.query(Node.id).order_by(Node.id)
-    ]
-    if not values:
+class AccessChange(NamedTuple):
+    user_id: int
+    bot_id: int
+    email: str
+
+
+_master_pending: dict[tuple[int, str], AccessChange] = {}
+
+
+def describe_access(user: User) -> AccessChange:
+    # Zero represents a legacy user without a bot. Delivery reconciles by user ID.
+    return AccessChange(int(user.id), int(user.bot_id or 0), f"{user.id}.{user.username}")
+
+
+def record_users_access(db: Session, changes: Sequence[AccessChange]) -> None:
+    """Record obligations in the same transaction as the access changes."""
+    if not changes:
         return
+    now = datetime.utcnow()
+    values = []
+    for (node_id,) in db.query(Node.id).order_by(Node.id):
+        for change in changes:
+            values.append(
+                {
+                    # Replacing the ID fences acknowledgement of an older change.
+                    "id": str(uuid4()),
+                    "node_id": node_id,
+                    "bot_id": change.bot_id,
+                    "user_id": change.user_id,
+                    "email": change.email,
+                    "created_at": now,
+                }
+            )
+            if len(values) == _BATCH:
+                _upsert_obligations(db, values)
+                values.clear()
+    if values:
+        _upsert_obligations(db, values)
 
+
+def _upsert_obligations(db: Session, values: list[dict[str, Any]]) -> None:
     table = cast(Any, BotAccessRevocation.__table__)
     if db.get_bind().dialect.name == "mysql":
         stmt = mysql_insert(table).values(values)
@@ -59,6 +85,67 @@ def record_user_access(db: Session, user: User) -> None:
         )
 
 
+def record_user_access(db: Session, user: User) -> None:
+    record_users_access(db, [describe_access(user)])
+
+
+def queue_master_access(changes: Sequence[AccessChange]) -> None:
+    # Master is a child process. Panel startup rebuilds its config from active
+    # and on-hold users, so only remote endpoints need durable obligations.
+    with _master_lock:
+        _master_pending.update(((change.user_id, change.email), change) for change in changes)
+        if _master_pending:
+            _master_queue.enqueue(("master", 0), _drain_master_access, None)
+
+
+def _drain_master_access(_targets, _full, session_factory=GetDB):
+    from app.services.bot_access import project_user_access
+
+    with _master_lock:
+        pending = list(islice(_master_pending.items(), _BATCH))
+    if not pending:
+        return set()
+    core = xray.core
+    process = core.process
+    if core.restarting:
+        return {"master"}
+    targets = {("master", tag) for tag in xray.config.inbounds_by_tag}
+    any_failed = False
+    for key, change in pending:
+        failed = False
+        # A stopped master will rebuild its clients from the DB on startup.
+        if process and targets:
+            try:
+                failed = bool(
+                    project_user_access(
+                        change.bot_id,
+                        change.user_id,
+                        session_factory,
+                        reconcile_owner=True,
+                        targets_only=targets,
+                        email=change.email,
+                        authoritative_targets=True,
+                    )
+                )
+            except Exception:
+                logger.exception("[bot_access.delivery] master projection failed user=%s", change.user_id)
+                failed = True
+        if core.restarting or core.process is not process:
+            # A replacement process may use a snapshot taken before this revocation.
+            return {"master"}
+        with _master_lock:
+            if _master_pending.get(key) is change:
+                # Move failures behind pending users. Do not lose a newer update.
+                del _master_pending[key]
+                if failed:
+                    _master_pending[key] = change
+        any_failed = any_failed or failed
+    if any_failed:
+        return {"master"}
+    with _master_lock:
+        return CONTINUE if _master_pending else set()
+
+
 def _ready(node_id):
     from app.xray.operations import _get_ready_nodes
 
@@ -66,8 +153,8 @@ def _ready(node_id):
     return node is not None and any(item is node for item in _get_ready_nodes())
 
 
-def drain_node(node_id: int, session_factory=GetDB) -> bool:
-    """Deliver a bounded batch. False leaves work for another attempt."""
+def drain_node(node_id: int, session_factory=GetDB):
+    """Deliver a bounded batch. Keep failed batches and yield after full successful batches."""
     from app.services.bot_access import project_user_access
     from app.xray.operations import _node_operation_lock, get_node_scheduler, restart_node
 
@@ -75,6 +162,8 @@ def drain_node(node_id: int, session_factory=GetDB) -> bool:
         return False
     node = xray.nodes[node_id]
     with session_factory() as db:
+        if db.query(Node.status).filter(Node.id == node_id).scalar() == NodeStatus.disabled:
+            return True
         rows = (
             db.query(BotAccessRevocation)
             .filter(BotAccessRevocation.node_id == node_id)
@@ -122,7 +211,9 @@ def drain_node(node_id: int, session_factory=GetDB) -> bool:
                 {BotAccessRevocation.attempted_at: datetime.utcnow()}, synchronize_session=False
             )
             db.commit()
-    return not any_failed and len(pending) < _BATCH
+    if any_failed:
+        return False
+    return CONTINUE if len(pending) == _BATCH else True
 
 
 def schedule_node(node_id: int) -> None:
@@ -130,7 +221,10 @@ def schedule_node(node_id: int) -> None:
         # A disconnected node will be scheduled again by the reconnect hook.
         if not _ready(node_id):
             return set()
-        return set() if drain_node(node_id) else {node_id}
+        result = drain_node(node_id)
+        if result is CONTINUE:
+            return CONTINUE
+        return set() if result else {node_id}
 
     try:
         if not _ready(node_id):

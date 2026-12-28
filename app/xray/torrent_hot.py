@@ -1,8 +1,11 @@
 """Update personal VLESS routes over the already authenticated Xray channel."""
 
+from __future__ import annotations
+
 import json
 import subprocess
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,9 +13,12 @@ from app import logger
 from app.services.torrent_scope import exit_revision
 from app.xray.cascade_config import PERSONAL_PREFIX as PREFIX
 from app.xray.cascade_config import _personal_rules
+from app.xray.torrent_wire import SnapshotWire
+from xray_api.proto.app.router.command.command_pb2 import AddRuleRequest, RemoveRuleRequest
 
 BALANCER = "CASCADE_BAL_" + PREFIX
 RECONCILE_SUFFIX = "reconcile"
+ROUTING_REQUEST_LIMIT = 4 * 1024 * 1024
 
 
 def needs_reconcile(revision: str | None) -> bool:
@@ -42,9 +48,9 @@ def plan(state, options, *, exit_only=False):
     cfg = {"outbounds": [], "routing": routing}
     seen = set()
     for rule in original["rules"]:
-        if rule.get("outboundTag", "").startswith(PREFIX) or rule.get("balancerTag", "").startswith(BALANCER):
+        if _personal_rule(rule):
             continue
-        if rule.get("outboundTag") != "CASCADE_DENY":
+        if not _cascade_deny(rule):
             routing["rules"].append(rule)
             continue
         (tag,) = rule["inboundTag"]
@@ -55,6 +61,19 @@ def plan(state, options, *, exit_only=False):
     if seen != set(accounts):
         raise ValueError("Personal route not initialized")
     return cfg, clients
+
+
+def _personal_rule(rule):
+    return (rule.get("outboundTag") or "").startswith(PREFIX) or (rule.get("balancerTag") or "").startswith(BALANCER)
+
+
+def _cascade_deny(rule):
+    return (
+        rule.get("outboundTag") == "CASCADE_DENY"
+        and rule.get("type") == "field"
+        and set(rule) == {"type", "inboundTag", "outboundTag"}
+        and len(rule["inboundTag"]) == 1
+    )
 
 
 def compile_config(core, config):
@@ -73,9 +92,89 @@ def compile_config(core, config):
         )
         compiled = Config.FromString(binary.read_bytes())
     (router,) = [app for app in compiled.app if app.type == "xray.app.router.Config"]
-    if router.ByteSize() >= 4 * 1024 * 1024 - 1024:
-        raise ValueError("Routing update exceeds default gRPC message limit")
     return compiled.outbound, router
+
+
+@dataclass(frozen=True)
+class RoutingUpdate:
+    requests: tuple[AddRuleRequest, ...]
+    temporary_tags: tuple[str, ...] = ()
+
+    def apply(self, router) -> None:
+        for request in self.requests:
+            router.AddRule(request, timeout=30)
+        for tag in self.temporary_tags:
+            router.RemoveRule(RemoveRuleRequest(ruleTag=tag), timeout=10)
+
+
+def prepare_routing_update(core, routing, compiled) -> RoutingUpdate:
+    """Split a replacement while preserving the original rule order and default deny."""
+    full = AddRuleRequest(config=compiled, shouldAppend=False)
+    if full.ByteSize() <= ROUTING_REQUEST_LIMIT:
+        return RoutingUpdate((full,))
+
+    rules = routing["rules"]
+    balancers = routing.get("balancers", [])
+    entries = sorted({rule["inboundTag"][0] for rule in rules if _cascade_deny(rule)})
+    if not entries or "API_INBOUND" in entries or routing.get("script"):
+        raise ValueError("Large routing configuration cannot be staged with a cascade deny rule")
+
+    common = {key: value for key, value in routing.items() if key not in ("rules", "balancers")}
+
+    def compile_request(fragment, *, append):
+        _, message = compile_config(core, {"routing": {**common, **fragment}})
+        return AddRuleRequest(config=message, shouldAppend=append)
+
+    def append_batches(field, items):
+        if not items:
+            return
+        message = compile_request({field: items}, append=True)
+        if message.ByteSize() <= ROUTING_REQUEST_LIMIT:
+            yield message
+        elif len(items) == 1:
+            raise ValueError(f"Single routing item in {field} exceeds the Xray gRPC request limit")
+        else:
+            middle = len(items) // 2
+            yield from append_batches(field, items[:middle])
+            yield from append_batches(field, items[middle:])
+
+    temporary_prefix = "npvpn-cascade-staging-"
+    while any((rule.get("ruleTag") or "").startswith(temporary_prefix) for rule in rules):
+        temporary_prefix = "_" + temporary_prefix
+    deny_tag = temporary_prefix + "deny"
+    deny = {"type": "field", "inboundTag": entries, "outboundTag": "CASCADE_DENY", "ruleTag": deny_tag}
+
+    # Keep a prefix of the final rules live during installation. A connection
+    # outside that prefix on any cascade entry hits the guard until the suffix
+    # is complete. Unrelated traffic sees all of its original rules throughout.
+    prefix_size = len(rules) * ROUTING_REQUEST_LIMIT * 3 // (full.ByteSize() * 4)
+    while True:
+        prefix, suffix = rules[:prefix_size], rules[prefix_size:]
+        prefix_balancers = {rule.get("balancerTag") for rule in prefix}
+        initial_balancers, late_balancers = [], []
+        for balancer in balancers:
+            tag = balancer["tag"]
+            if not tag.startswith(BALANCER) or tag in prefix_balancers:
+                initial_balancers.append(balancer)
+            else:
+                late_balancers.append(balancer)
+        temporary = [
+            {**rule, "ruleTag": f"{temporary_prefix}{index}"}
+            for index, rule in enumerate(suffix)
+            if not _personal_rule(rule) and not _cascade_deny(rule)
+        ]
+        first = compile_request({"rules": [*prefix, deny, *temporary], "balancers": initial_balancers}, append=False)
+        if first.ByteSize() <= ROUTING_REQUEST_LIMIT:
+            break
+        if not prefix_size:
+            raise ValueError("Cascade deny and unchanged routing rules exceed the Xray gRPC request limit")
+        prefix_size //= 2
+
+    requests = (first, *append_batches("balancers", late_balancers), *append_batches("rules", suffix))
+    # Reverse removal keeps the remaining temporary rules a prefix of the
+    # non-cascade suffix, preserving first-match precedence.
+    temporary_tags = (*(rule["ruleTag"] for rule in reversed(temporary)), deny_tag)
+    return RoutingUpdate(requests, temporary_tags)
 
 
 def apply_delta(api, core, state, options, *, exit_only=False, before_replace=None):
@@ -84,7 +183,6 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
     from xray_api import exceptions
     from xray_api.proto.app.proxyman.command import command_pb2 as handlers
     from xray_api.proto.app.proxyman.command.command_pb2_grpc import HandlerServiceStub
-    from xray_api.proto.app.router.command.command_pb2 import AddRuleRequest
     from xray_api.proto.app.router.command.command_pb2_grpc import RoutingServiceStub
     from xray_api.types.account import VLESSAccount
 
@@ -101,6 +199,8 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
         _, rollback = compile_config(core, dict(routing=state["routing"]))
         if {ob.tag for ob in outgoing} != tags - old_tags:
             raise ValueError("Incomplete outbound compilation")
+        update_routing = prepare_routing_update(core, cfg["routing"], rules)
+        restore_routing = prepare_routing_update(core, state["routing"], rollback)
 
     def remove_client(tag, email):
         try:
@@ -142,14 +242,13 @@ def apply_delta(api, core, state, options, *, exit_only=False, before_replace=No
                 added_outbounds.append(ob.tag)
             if not clients_changed and before_replace is not None:
                 restore_snapshot = before_replace()
-            # Xray replaces the complete rule list, including the node's API rule.
             replacing_rules = True
-            router.AddRule(AddRuleRequest(config=rules, shouldAppend=False), timeout=30)
+            update_routing.apply(router)
     except Exception:
         routing_restored = not replacing_rules
         if replacing_rules:
             try:
-                router.AddRule(AddRuleRequest(config=rollback, shouldAppend=False), timeout=30)
+                restore_routing.apply(router)
             except Exception:
                 logger.exception("Could not restore pre-update cascade routing")
             else:
@@ -203,13 +302,10 @@ def sync(sessions, node_id, node, session, expected, revision):
             options = _cascade_kwargs(db, db.get(Node, node_id))
             if options.get("torrent_revision") != revision:
                 raise RuntimeError("Desired configuration changed")
-        state = node.pilot_request(session, "/torrent-sync", expected=expected)
+        wire = SnapshotWire(node, session, expected)
+        state = wire.state
         snapshot_revision = expected
-
-        def commit_snapshot(current, target, snapshot):
-            result = node.pilot_request(session, "/torrent-sync", expected=current, revision=target, state=snapshot)
-            if result.get("revision") != target:
-                raise RuntimeError("Unconfirmed hot configuration")
+        commit_snapshot = wire.commit
 
         def mark_pending():
             nonlocal snapshot_revision

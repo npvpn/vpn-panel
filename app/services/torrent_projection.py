@@ -44,15 +44,23 @@ def provision(db):
     _, routes = topology(db)
     if not routes:
         return
-    existing = set(db.query(TorrentIdentity.route_key, TorrentIdentity.user_id))
-    for (uid,) in db.query(User.id).filter(User.status.in_(["active", "on_hold"])):
-        for key, (host_id, _, _) in routes.items():
-            if (key, uid) not in existing:
-                db.add(
-                    TorrentIdentity(
-                        route_key=key, host_id=host_id, user_id=uid, uuid=str(uuid4()), email="cascade-" + uuid4().hex
-                    )
-                )
+    for key, (host_id, _, _) in routes.items():
+        exists = (
+            db.query(TorrentIdentity)
+            .filter_by(host_id=host_id, route_key=key)
+            .filter(TorrentIdentity.user_id == User.id)
+            .exists()
+        )
+        missing = db.query(User.id).filter(User.status.in_(["active", "on_hold"]), ~exists).all()
+        for start in range(0, len(missing), 500):
+            # This transaction is already rebuilding the plan. Avoid self-invalidation.
+            db.connection().execute(
+                TorrentIdentity.__table__.insert(),
+                [
+                    dict(route_key=key, host_id=host_id, user_id=uid, uuid=str(uuid4()), email="cascade-" + uuid4().hex)
+                    for (uid,) in missing[start : start + 500]
+                ],
+            )
 
 
 def generation_for(node_id, targets, routes):
@@ -73,14 +81,21 @@ def snapshot(db):
     targets, routes = topology(db)
 
     users = {}
-    for account, name in (
-        db.query(TorrentIdentity, User.username)
-        .join(User, User.id == TorrentIdentity.user_id)
-        .filter(User.status.in_(["active", "on_hold"]))
-        .order_by(TorrentIdentity.user_id)
-    ):
-        if account.route_key in routes:
-            users.setdefault(account.route_key, []).append((f"{account.user_id}.{name}", account))
+    if routes:
+        accounts = (
+            db.query(
+                TorrentIdentity.route_key,
+                TorrentIdentity.user_id,
+                TorrentIdentity.uuid,
+                TorrentIdentity.email,
+                User.username,
+            )
+            .join(User, User.id == TorrentIdentity.user_id)
+            .filter(User.status.in_(["active", "on_hold"]), TorrentIdentity.route_key.in_(routes.keys()))
+            .order_by(TorrentIdentity.user_id)
+        )
+        for account in accounts:
+            users.setdefault(account.route_key, []).append((f"{account.user_id}.{account.username}", account))
     entry_signatures = {key: digest([(name, c.uuid) for name, c in group]) for key, group in users.items()}
     exit_signatures = {key: digest([(c.email, c.uuid) for _, c in group]) for key, group in users.items()}
     dependencies = {}
