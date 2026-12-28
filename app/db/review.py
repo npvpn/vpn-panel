@@ -59,3 +59,14 @@ def hold_candidates(db: Session, now: datetime) -> Iterator[User]:
         UserStatus.on_hold,
         or_(_users.online_at >= func.coalesce(_users.edit_at, _users.created_at), _users.on_hold_timeout <= now),
     )
+
+
+def lock_active_candidate(db: Session, user_id: int) -> User | None:
+    """Re-read the status and deadline under the same row lock as the update."""
+    return (
+        db.query(User)
+        .filter(User.id == user_id, User.status == UserStatus.active)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )

@@ -30,3 +30,23 @@ def test_recovery_retries_without_losing_new_mutation():
     finally:
         release_first.set()
         queue.close()
+
+
+def test_successful_batches_yield_without_exponential_delay():
+    """Пять полных пачек доходят подряд без задержки восстановления."""
+    from app.services.bot_access_recovery import CONTINUE
+
+    finished = Event()
+    calls = []
+    queue = RecoveryQueue(finished.set, delay=0.1)
+
+    def deliver(_targets, _full):
+        calls.append(True)
+        return CONTINUE if len(calls) <= 5 else set()
+
+    try:
+        queue.enqueue((1, 1), deliver, None)
+        assert finished.wait(2)
+        assert len(calls) == 6
+    finally:
+        queue.close()

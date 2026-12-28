@@ -5,7 +5,7 @@ from sqlalchemy import event
 from tests.test_host_balancing_db import db  # noqa: F401
 
 # isort: split
-from app.db.models import NotificationReminder, User
+from app.db.models import BotAccessRevocation, NotificationReminder, User
 from app.db.review import active_candidates, hold_candidates
 from app.models.user import ReminderType
 
@@ -76,7 +76,6 @@ def test_next_page_rechecks_status_and_keeps_id_order(db):
 
 
 def test_review_changes_only_due_users_and_applies_next_plan(db, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext
     from importlib.util import module_from_spec, spec_from_file_location
     from pathlib import Path
@@ -85,6 +84,7 @@ def test_review_changes_only_due_users_and_applies_next_plan(db, monkeypatch):
 
     import app.utils
     from app.db.models import NextPlan
+    from app.services import bot_access_delivery as delivery
 
     monkeypatch.setattr(app.utils, "report", Mock(), raising=False)
     spec = spec_from_file_location(
@@ -95,28 +95,56 @@ def test_review_changes_only_due_users_and_applies_next_plan(db, monkeypatch):
 
     add(db, 1, data_limit=100, used_traffic=100, expire=1)
     add(db, 2, expire=1)
-    add(db, 3, expire=1, next_plan=NextPlan(data_limit=200, fire_on_either=True))
+    add(db, 3, expire=1, data_limit=100, used_traffic=100, next_plan=NextPlan(data_limit=200, fire_on_either=True))
     add(db, 4, status="on_hold", on_hold_timeout=datetime(2020, 1, 1))
     add(db, 5, expire=0)
+    add(db, 6, expire=1)
     db.commit()
-    reset = Mock()
-    remove = Mock()
+
+    def candidates_with_renewal(session, *args):
+        for candidate in active_candidates(session, *args):
+            if candidate.id == 6:
+                # The snapshot is stale after another renewal writes the row.
+                session.query(User).filter(User.id == 6).update({"expire": 0}, synchronize_session=False)
+            yield candidate
+
+    def expect_committed_report(*, status, **_kwargs):
+        if status in ("limited", "expired"):
+            assert db.in_transaction() is False
+
+    reset_report = Mock()
+    schedule_remote = Mock()
+    local = []
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", schedule_remote)
     monkeypatch.setattr(job, "GetDB", lambda: nullcontext(db))
+    monkeypatch.setattr(job, "active_candidates", candidates_with_renewal)
     monkeypatch.setattr(job, "WEBHOOK_ADDRESS", [])
-    monkeypatch.setattr(job, "reset_user_by_next_report", reset)
     monkeypatch.setattr(job, "start_user_expire", Mock())
     monkeypatch.setattr(job, "UserResponse", Mock())
-    monkeypatch.setattr(job, "report", Mock())
-    monkeypatch.setattr(job, "xray", SimpleNamespace(operations=SimpleNamespace(remove_user=remove)))
-    with ThreadPoolExecutor(1) as executor:
-        monkeypatch.setattr(job, "get_xray_executor", lambda: executor)
-        job.review()
+    monkeypatch.setattr(
+        job, "report", SimpleNamespace(status_change=expect_committed_report, user_data_reset_by_next=reset_report)
+    )
+    monkeypatch.setattr(delivery, "queue_master_access", local.extend)
+    monkeypatch.setattr(
+        job, "xray", SimpleNamespace(operations=SimpleNamespace(remove_user=Mock(), update_user=Mock()))
+    )
+    job.review()
     assert [s.value for (s,) in db.query(User.status).order_by(User.id)] == [
         "limited",
         "expired",
         "active",
         "active",
         "active",
+        "active",
     ]
-    assert [c.args[0].id for c in remove.call_args_list] == [1, 2]
-    reset.assert_called_once_with(db, db.get(User, 3))
+    assert [
+        (row.node_id, row.user_id, row.email)
+        for row in db.query(BotAccessRevocation).order_by(BotAccessRevocation.node_id, BotAccessRevocation.user_id)
+    ] == [(node, uid, f"{uid}.user{uid}") for node in (1, 2, 9) for uid in (1, 2)]
+    assert {(item.user_id, item.email) for item in local} == {(1, "1.user1"), (2, "2.user2")}
+    assert schedule_remote.called
+    job.xray.operations.remove_user.assert_not_called()
+    renewed = db.get(User, 3)
+    assert (renewed.data_limit, renewed.used_traffic, renewed.next_plan) == (200, 0, None)
+    job.xray.operations.update_user.assert_called_once_with(renewed)
+    reset_report.assert_called_once()
