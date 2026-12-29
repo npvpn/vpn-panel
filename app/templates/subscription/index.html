@@ -1,12 +1,6 @@
 {# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked/disabled.html задают
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
-{% set state_title = {
-  "disabled": "Подписка выключена",
-  "expired": "Подписка истекла",
-  "revoked": "Ключ доступа устарел"
-}.get(page_state) %}
-{% set disabled_hint = "Пока подписка выключена, подключиться к VPN нельзя. Повторно настраивать устройство не нужно." %}
 {% from "apple-install.html" import app_install_list, ios_install, mac_install %}
 {% macro copy_key_button(label='Копировать ключ', show_manual_copy=false) %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url{% if show_manual_copy %}, undefined, true{% endif %})">
@@ -14,6 +8,12 @@
     <span>{{ label }}</span>
   </button>
 {% endmacro %}
+{% set state_title = {
+  "disabled": "Подписка выключена",
+  "expired": "Подписка истекла",
+  "revoked": "Ключ доступа устарел"
+}.get(page_state) %}
+{% set disabled_hint = "Пока подписка выключена, подключиться к VPN нельзя. Повторно настраивать устройство не нужно." %}
 <!DOCTYPE html>
 <html lang="ru">
   <head>

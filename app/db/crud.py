@@ -2,6 +2,7 @@
 Functions for managing proxy hosts, users, user templates, nodes, and administrative tasks.
 """
 
+import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -1761,6 +1762,7 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     # снимет сама джоба на следующем тике (≤ JOB_REVIEW_BS_NODES_INTERVAL), заодно
     # вернув юзера на ноды в xray.
     db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
+    restore_access = dbuser.status == UserStatus.limited
     if dbuser.status not in (UserStatus.expired, UserStatus.disabled):
         dbuser.status = UserStatus.active.value
 
@@ -1771,6 +1773,8 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
 
     db.commit()
     db.refresh(dbuser)
+    if restore_access and dbuser.status == UserStatus.active:
+        logging.getLogger(__name__).debug("Traffic reset restored active status for user_id=%s", dbuser.id)
     return dbuser
 
 
