@@ -1128,6 +1128,7 @@ class LocationMembership(Base):
     source_name: Mapped[str] = mapped_column(Text)
     inbound: Mapped[str] = mapped_column(Text)
     source_inbound: Mapped[str] = mapped_column(Text)
+    inbound_edges: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
     composite: Mapped[bool]
     valid_from: Mapped[datetime] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))
     valid_until: Mapped[datetime | None] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))

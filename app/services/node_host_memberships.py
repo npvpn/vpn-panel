@@ -1,8 +1,7 @@
-"""Saved host participation by node ID, including non-recursive composite sources."""
+"""Saved host participation by node ID, including nested composite sources."""
 
 from collections import defaultdict
 from dataclasses import dataclass
-from time import monotonic
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, load_only, selectinload
@@ -10,13 +9,12 @@ from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 from app import logger
 from app.db import crud
 from app.db.models import Bot, CascadeRoute, Node, ProxyHost, User
-from app.models.host_injection import SELECTION_SECONDS
 from app.models.node import NodeHostInventory, NodeHostMembership, NodeHostRole, NodeHostSource, NodeRole
 from app.services.managed_host_routes import publishable
 from app.services.xray_templates import build_template_lookup, get_active_bodies
 from app.subscription.host_candidates import compose_endpoints
 from app.xray.host_addresses import entry_nodes_by_address, host_allowed_for_bot, resolve_host_addresses
-from app.xray.host_injection import InjectionError, resolve_host_injection, select_injected_hosts
+from app.xray.host_injection import InjectionError, resolve_host_injection
 
 
 @dataclass
@@ -104,14 +102,17 @@ def _compose_sources(catalog, usernames, active_inbounds, malformed, *, bot_coun
                 legacy_host=item.get("legacy_panel_access", False),
             )
         ]
-        valid = [item for item in allowed if item["host"]["id"] not in malformed]
-        invalid = [item["host"] for item in allowed if item["host"]["id"] in malformed]
-        for item in valid:
+        for item in allowed:
             if not item["injection"]:
                 continue
             recipient_id = item["host"]["id"]
             try:
-                endpoints, _, _, _ = compose_endpoints(item, valid)
+                # Malformed sources have zero endpoints. Track their selection at any depth
+                # without reserving outbound tags or exposing another bot's catalog.
+                selected_ids: set[int] = set()
+                endpoints, _, _, _ = compose_endpoints(item, allowed, selected_ids=selected_ids)
+                if selected_ids & malformed:
+                    incomplete.add(recipient_id)
             except InjectionError as exc:
                 logger.warning("Node host inventory: composition for host %s failed: %s", recipient_id, exc.code)
                 incomplete.add(recipient_id)
@@ -119,18 +120,6 @@ def _compose_sources(catalog, usernames, active_inbounds, malformed, *, bot_coun
             for _, endpoint in endpoints:
                 if endpoint.roles and endpoint.source_id != recipient_id:
                     sources[recipient_id][endpoint.source_id].update(endpoint.roles)
-            if invalid:
-                # Diagnose only after composing valid sources. Broken hosts must
-                # not reserve outbound tags or consume the pool's endpoint limit.
-                deadline = monotonic() + SELECTION_SECONDS
-                try:
-                    if any(
-                        select_injected_hosts(group, item["host"], invalid, deadline=deadline)
-                        for group in item["injection"].injectHosts
-                    ):
-                        incomplete.add(recipient_id)
-                except InjectionError:
-                    incomplete.add(recipient_id)
     return sources, incomplete
 
 

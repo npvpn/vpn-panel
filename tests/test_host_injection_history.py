@@ -5,11 +5,13 @@ from contextlib import contextmanager
 
 import pytest
 
+from tests.test_address_history import DAY, _grant_inbound_access, _make_host, _make_node, _make_user, db  # noqa: F401
+
+# isort: split
 from app.db import crud
 from app.db.models import HostCompositionSnapshot, XrayTemplate
 from app.jobs import snapshot_host_composition as job
 from app.services import address_history
-from tests.test_address_history import DAY, _grant_inbound_access, _make_host, _make_node, _make_user, db  # noqa: F401
 
 
 def setup(db, monkeypatch):
@@ -188,3 +190,54 @@ def test_composition_versions_are_audience_scoped_and_idempotent(db, monkeypatch
         ).source
         == "unknown"
     )
+
+
+@pytest.mark.parametrize("extra_hop", ["none", "visible", "excluded"])
+def test_nested_path_history_tracks_alternative_inbounds_at_cutoff(db, monkeypatch, extra_hop):
+    from datetime import datetime, timedelta
+
+    from app.services.location_history import refresh_membership
+
+    user = _make_user(db)
+    leaf = _make_host(db, nodes=[_make_node(db, "leaf", "192.0.2.7")])
+    denied, allowed, root = [_make_host(db, nodes=[]) for _ in range(3)]
+
+    def inject(*hosts):
+        return {
+            "injectHosts": [
+                {
+                    "selector": {"type": "ids", "values": [h.id for h in hosts]},
+                    "selectFrom": "ALL",
+                    "tagPrefix": "proxy",
+                }
+            ]
+        }
+
+    visible = [root, allowed, leaf]
+    tags = {h.inbound_tag for h in (*visible, denied)}
+    target = leaf
+    if extra_hop != "none":
+        target = _make_host(db, nodes=[])
+        target.host_injection = inject(leaf)
+        tags.add(target.inbound_tag)
+        if extra_hop == "visible":
+            visible.append(target)
+    denied.host_injection = allowed.host_injection = inject(target)
+    root.host_injection = inject(denied)
+    _grant_inbound_access(monkeypatch, db, user, visible)
+    start = datetime(2026, 11, 22)
+    refresh_membership(db, tags, now=start)
+    root.host_injection = inject(denied, allowed)
+    db.commit()
+    refresh_membership(db, tags, now=start + timedelta(days=1))
+    db.commit()
+    from app.subscription.address_context_builder import day_index
+
+    day = day_index(start)
+    history = address_history.reconstruct_range(db, user.id, day, day + 1)
+    first, second = [next(item for item in rows if item.host_id == root.id) for rows in history.values()]
+    assert first.source == "unknown" and not first.restorable and not first.addresses
+    if extra_hop == "excluded":
+        assert second.source == "unknown" and not second.restorable and not second.addresses
+        return
+    assert second.source == "pool" and second.restorable and second.source_host_ids == [leaf.id]

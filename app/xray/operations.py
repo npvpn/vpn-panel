@@ -23,6 +23,7 @@ from app.xray.node import ReSTXRayNode, XRayNode
 from app.xray.node_config import node_config_json, node_has_inbound
 from app.xray.node_operations import NodeOperationScheduler, NodeOperationSuperseded, OperationKind
 from app.xray.vless_encryption import inbound_client_encryption
+from app.xray.vless_flow import supports_xtls_flow
 from config import (
     XRAY_NODE_CONNECT_CONCURRENCY,
     XRAY_NODE_CONNECT_RETRIES,
@@ -129,11 +130,7 @@ def user_projection(dbuser: "DBUser") -> UserProjection:
             for tag in dbuser.inbounds.get(proxy.type, []):
                 inbound = xray.config.inbounds_by_tag[tag]
                 account = proxy_type.account_model(email=f"{dbuser.id}.{dbuser.username}", **settings)
-                if getattr(account, "flow", None) and (
-                    inbound.get("network", "tcp") not in ("tcp", "kcp")
-                    or inbound.get("tls") not in ("tls", "reality")
-                    or inbound.get("header_type") == "http"
-                ):
+                if getattr(account, "flow", None) and not supports_xtls_flow(inbound):
                     account.flow = XTLSFlows.NONE
                 accounts[tag] = account
     return UserProjection(email=f"{dbuser.id}.{dbuser.username}", accounts=accounts)
@@ -503,12 +500,7 @@ def add_user(dbuser: "DBUser"):
                 pass
             account = proxy_type.account_model(email=email, **proxy_settings)
 
-            # XTLS currently only supports transmission methods of TCP and mKCP
-            if getattr(account, "flow", None) and (
-                inbound.get("network", "tcp") not in ("tcp", "kcp")
-                or (inbound.get("network", "tcp") in ("tcp", "kcp") and inbound.get("tls") not in ("tls", "reality"))
-                or inbound.get("header_type") == "http"
-            ):
+            if getattr(account, "flow", None) and not supports_xtls_flow(inbound):
                 account.flow = XTLSFlows.NONE
 
             _add_user_to_inbound(xray.api, inbound_tag, account)  # main core
@@ -601,12 +593,7 @@ def update_user(dbuser: "DBUser"):
                 pass
             account = proxy_type.account_model(email=email, **proxy_settings)
 
-            # XTLS currently only supports transmission methods of TCP and mKCP
-            if getattr(account, "flow", None) and (
-                inbound.get("network", "tcp") not in ("tcp", "kcp")
-                or (inbound.get("network", "tcp") in ("tcp", "kcp") and inbound.get("tls") not in ("tls", "reality"))
-                or inbound.get("header_type") == "http"
-            ):
+            if getattr(account, "flow", None) and not supports_xtls_flow(inbound):
                 account.flow = XTLSFlows.NONE
 
             _alter_inbound_user(xray.api, inbound_tag, account)  # main core
@@ -709,11 +696,7 @@ def add_user_to_node(dbuser: "DBUser", node_id: int):
             except KeyError:
                 proxy_settings = {}
             account = proxy_type.account_model(email=email, **proxy_settings)
-            if getattr(account, "flow", None) and (
-                inbound.get("network", "tcp") not in ("tcp", "kcp")
-                or (inbound.get("network", "tcp") in ("tcp", "kcp") and inbound.get("tls") not in ("tls", "reality"))
-                or inbound.get("header_type") == "http"
-            ):
+            if getattr(account, "flow", None) and not supports_xtls_flow(inbound):
                 account.flow = XTLSFlows.NONE
             try:
                 _add_user_to_inbound(node.api, inbound_tag, account, node_id, dbuser.id)

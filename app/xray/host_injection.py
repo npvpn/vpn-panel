@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import partial
 from time import monotonic
 
 from pydantic import ValidationError
@@ -97,6 +99,76 @@ def select_injected_hosts(
     return result
 
 
+@dataclass(frozen=True)
+class InjectionCatalog:
+    """Only hosts available to this audience, with one deadline for all groups."""
+
+    hosts: Sequence[Mapping]
+    injection_for: Callable[[Mapping], HostInjection | None]
+    deadline: float
+    denied_ids: Collection[int] = ()
+    parents: dict[int, set[int]] | None = None
+
+    def _children(self, host, groups, *, inspect_group):
+        for group in groups:
+            matches = select_injected_hosts(group, host, self.hosts, deadline=self.deadline)
+            if inspect_group is not None:
+                inspect_group(group, host, bool(matches))
+            if self.parents is not None:
+                for source in matches:
+                    self.parents.setdefault(source["id"], set()).add(host["id"])
+            yield from matches
+
+    def expand(
+        self,
+        group: InjectionGroup,
+        recipient: Mapping,
+        *,
+        report: Callable[[str, int], None],
+        inspect_group: Callable[[InjectionGroup, Mapping, bool], None] | None = None,
+    ) -> list[tuple[Mapping, bool]]:
+        """One ordered pool per outer group. A permitted path wins over a denied one."""
+        visited: dict[int, bool] = {}
+        endpoints: dict[int, tuple[Mapping, bool]] = {}
+        children = partial(self._children, inspect_group=inspect_group)
+
+        # Iterators preserve selector order without recursing on user-defined graphs.
+        stack = [(recipient.get("id"), False, children(recipient, [group]))]
+        active = {recipient.get("id")}
+        cycles = set()
+        while stack:
+            if monotonic() >= self.deadline:
+                raise InjectionError("selector_timeout")
+            parent, inherited_denial, sources = stack[-1]
+            host = next(sources, None)
+            if host is None:
+                active.remove(parent)
+                stack.pop()
+                continue
+            host_id = host["id"]
+            if host_id in active:
+                if host_id not in cycles:
+                    report("injection_cycle", host_id)
+                    cycles.add(host_id)
+                continue
+            denied = inherited_denial or host_id in self.denied_ids
+            # Revisit a restricted subtree at most once if another path grants access.
+            if host_id in visited and (denied or not visited[host_id]):
+                continue
+            visited[host_id] = denied
+            try:
+                injection = self.injection_for(host)
+            except ValueError:
+                report("invalid_source", host_id)
+                continue
+            if injection is None or injection.addVirtualHostAsOutbound:
+                endpoints[host_id] = (host, denied)
+            if injection is not None and injection.injectHosts:
+                active.add(host_id)
+                stack.append((host_id, denied, children(host, injection.injectHosts)))
+        return list(endpoints.values())
+
+
 def validate_composed_tag_graph(config: dict) -> None:
     """Проверка ссылок после managed rewrite, до выдачи готового документа."""
     outbounds = config.get("outbounds", [])
@@ -125,13 +197,29 @@ def validate_composed_tag_graph(config: dict) -> None:
         require_tag((stream.get("sockopt") or {}).get("dialerProxy"))
 
 
+def _source_issue(group, parent, host_id, host, active_inbounds):
+    if host_id == parent.get("id"):
+        return "self_source"
+    if host is None:
+        return "missing_source"
+    if host.get("is_placeholder"):
+        return "placeholder_source"
+    if host.get("is_disabled"):
+        return "disabled_source"
+    if host.get("inbound_tag") not in active_inbounds:
+        return "inactive_inbound"
+    if group.selectFrom != "ALL" and bool(host.get("is_hidden")) != (group.selectFrom == "HIDDEN"):
+        return "visibility_mismatch"
+    return None
+
+
 def diagnose_injection(
     recipient: Mapping, hosts: Sequence[Mapping], template_for: Callable, active_inbounds: set[str]
 ) -> InjectionPreview:
     """Read-only source selection preview, not a per-user endpoint/render check."""
     result = InjectionPreview()
 
-    def issue(code, *, group=None, host_id=None, path="", level="warning"):
+    def issue(code, host_id=None, *, group=None, path="", level="warning"):
         result.issues.append(InjectionDiagnostic(code=code, group=group, host_id=host_id, path=path, level=level))
 
     try:
@@ -154,8 +242,27 @@ def diagnose_injection(
         issue("recipient_hidden")
     by_id = {host.get("id"): host for host in hosts}
     eligible = [host for host in hosts if host.get("inbound_tag") in active_inbounds]
+
+    def inspect_group(group, parent, matched, *, index):
+        path = "" if parent is recipient else f"{parent.get('remark') or ''} #{parent['id']}".strip()
+        if parent is not recipient and not matched:
+            issue("empty_group", group=index, path=path)
+        if group.selector.type == "sameTagAsRecipient" and not parent.get("group_tag"):
+            issue("recipient_tag_missing", group=index, path=path)
+        if isinstance(group.selector, IdSelector):
+            for id_ in group.selector.values:
+                reason = _source_issue(group, parent, id_, by_id.get(id_), active_inbounds)
+                if reason:
+                    issue(reason, group=index, host_id=id_, path=path)
+
     prefixes = set()
-    deadline = monotonic() + SELECTION_SECONDS
+    catalog = InjectionCatalog(
+        eligible,
+        injection_for=lambda host: resolve_host_injection(
+            host.get("host_injection"), template_for(host.get("client_config_id"))
+        ),
+        deadline=monotonic() + SELECTION_SECONDS,
+    )
     for index, group in enumerate(injection.injectHosts, 1):
         preview = InjectionGroupPreview(group=index, pattern=getattr(group.selector, "pattern", ""))
         result.groups.append(preview)
@@ -163,39 +270,17 @@ def diagnose_injection(
             if group.tagPrefix in prefixes:
                 issue("duplicate_group_prefix", group=index, level="error")
             prefixes.add(group.tagPrefix)
-        if group.selector.type == "sameTagAsRecipient" and not recipient.get("group_tag"):
-            issue("recipient_tag_missing", group=index)
-        if isinstance(group.selector, IdSelector):
-            for id_ in group.selector.values:
-                host = by_id.get(id_)
-                reason = None
-                if id_ == recipient.get("id"):
-                    reason = "self_source"
-                elif host is None:
-                    reason = "missing_source"
-                elif host.get("is_disabled"):
-                    reason = "disabled_source"
-                elif host.get("inbound_tag") not in active_inbounds:
-                    reason = "inactive_inbound"
-                elif group.selectFrom != "ALL" and bool(host.get("is_hidden")) != (group.selectFrom == "HIDDEN"):
-                    reason = "visibility_mismatch"
-                if reason:
-                    issue(reason, group=index, host_id=id_)
         try:
-            selected = select_injected_hosts(group, recipient, eligible, deadline=deadline)
+            sources = catalog.expand(
+                group,
+                recipient,
+                report=partial(issue, group=index),
+                inspect_group=partial(inspect_group, index=index),
+            )
+            preview.host_ids.extend(host["id"] for host, _ in sources)
         except InjectionError as exc:
             issue(exc.code, group=index, level="error")
             break
-        for host in selected:
-            try:
-                source = resolve_host_injection(host.get("host_injection"), template_for(host.get("client_config_id")))
-            except ValueError:
-                issue("invalid_source", group=index, host_id=host.get("id"))
-                continue
-            if source is not None and not source.addVirtualHostAsOutbound:
-                issue("virtual_source", group=index, host_id=host.get("id"))
-                continue
-            preview.host_ids.append(host["id"])
         if not preview.host_ids:
             issue("empty_group", group=index)
     if not injection.addVirtualHostAsOutbound and not any(group.host_ids for group in result.groups):

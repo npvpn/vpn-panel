@@ -274,7 +274,9 @@ def _location_catalog(db, tags):
     return candidates
 
 
-def _audience_locations(catalog, bot_username, blocked, bot_count, inspect_host_id=None, legacy_user=False):
+def _audience_locations(
+    catalog, bot_username, blocked, bot_count, inspect_host_id=None, legacy_user=False, *, parent_maps=None
+):
     from app.subscription.host_candidates import compose_endpoints
     from app.xray.host_injection import InjectionError
 
@@ -297,7 +299,8 @@ def _audience_locations(catalog, bot_username, blocked, bot_count, inspect_host_
     def resolve(item, catalog):
         if not item["injection"]:
             return item["endpoints"]
-        selected, _, _, _ = compose_endpoints(item, catalog)
+        parents = parent_maps.setdefault(item["host"]["id"], {}) if parent_maps is not None else None
+        selected, _, _, _ = compose_endpoints(item, catalog, parents=parents)
         return [entry for _, entry in selected]
 
     result = []
@@ -351,6 +354,7 @@ class _HistoryScope:
     composition: dict[int, dict[int, list[dict]]]
     pins: list[UserNodePin]
     snapshots: dict[int, dict[int, float]]
+    visible_tags: set[str]
     versions: list[LocationMembership]
     node_limits: dict[int, int]
 
@@ -428,6 +432,7 @@ def _build_scope(db: Session, user_id: int, first_day: int, last_day: int) -> _H
         rotation_at=getattr(dbuser, "address_rotation_offset_at", None) if dbuser else None,
         hosts=hosts,
         composition=composition,
+        visible_tags=visible_tags,
         versions=db.query(LocationMembership)
         .filter(
             LocationMembership.bot_id == (dbuser.bot_id or 0 if dbuser else -1),
@@ -703,13 +708,34 @@ def _reconstruct_day(scope: _HistoryScope, day_index: int) -> list[HostAssignmen
     return _with_composite_history(results, scope, day_end)
 
 
+def _has_visible_path(row: LocationMembership, visible_tags: set[str]) -> bool:
+    # Historical direct memberships have both endpoint tags checked by the SQL query.
+    if row.inbound_edges is None:
+        return True
+    parents: dict[int, list[int]] = {}
+    for child, parent, inbound in row.inbound_edges:
+        if inbound in visible_tags:
+            parents.setdefault(child, []).append(parent)
+    pending = [row.source_host_id]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current == row.host_id:
+            return True
+        if current not in seen:
+            seen.add(current)
+            pending.extend(parents.get(current, ()))
+    return False
+
+
 def _with_composite_history(results, scope: _HistoryScope, day_end: datetime) -> list[HostAssignment]:
     """Show the recorded bot pool or matching explicit tunnel pin at the daily cutoff."""
     cutoff = min(day_end.replace(tzinfo=None) - timedelta(microseconds=1), datetime.now(UTC).replace(tzinfo=None))
     pools: dict[int, list[LocationMembership]] = {}
     for row in scope.versions:
         if row.valid_from <= cutoff and (row.valid_until is None or row.valid_until > cutoff):
-            pools.setdefault(row.host_id, []).append(row)
+            if _has_visible_path(row, scope.visible_tags):
+                pools.setdefault(row.host_id, []).append(row)
     by_host: dict[int, HostAssignment] = {item.host_id: item for item in results}
     active_pins = {cast(int, pin.host_id): pin for pin in scope.pins if pin.created_at <= cutoff < pin.expires_at}
     for host_id, rows in pools.items():

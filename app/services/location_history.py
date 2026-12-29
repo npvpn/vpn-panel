@@ -11,6 +11,24 @@ from app.services.address_history import _audience_locations, _location_catalog
 from app.xray.address_policy import ARCHIVE_RETENTION_DAYS
 
 
+def _inbound_edges(root, source, parents, by_id):
+    """Keep only ancestors of this endpoint, without enumerating every possible path."""
+    if root == source or root in parents.get(source, ()):
+        return None
+    pending = [source]
+    seen = {root}
+    edges = []
+    while pending:
+        child = pending.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        for parent in sorted(parents.get(child, ())):
+            edges.append([child, parent, by_id[parent]["inbound"]])
+            pending.append(parent)
+    return edges
+
+
 def refresh_membership(db: Session, tags=None, *, now=None):
     # Serialize before reading topology so a slower worker cannot restore a stale pool.
     if db.get_bind().dialect.name == "mysql":
@@ -34,8 +52,9 @@ def refresh_membership(db: Session, tags=None, *, now=None):
     if not bots or has_legacy:
         audiences.append((0, None, has_legacy))
     for bot_id, username, legacy_user in audiences:
+        parent_maps: dict[int, dict[int, set[int]]] = {}
         for location in _audience_locations(
-            catalog, username, set(), crud.count_host_access_bots(db), legacy_user=legacy_user
+            catalog, username, set(), crud.count_host_access_bots(db), legacy_user=legacy_user, parent_maps=parent_maps
         ):
             parent = by_id[location.host_id]
             if parent["host"]["is_hidden"]:
@@ -49,6 +68,9 @@ def refresh_membership(db: Session, tags=None, *, now=None):
                     inbound=parent["inbound"],
                     source_inbound=by_id[entry.source_host_id]["inbound"],
                     composite=location.composite,
+                    inbound_edges=_inbound_edges(
+                        location.host_id, entry.source_host_id, parent_maps.get(location.host_id, {}), by_id
+                    ),
                 )
                 old = current.pop(key, None)
                 if old is not None:

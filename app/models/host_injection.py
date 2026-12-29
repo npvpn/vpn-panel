@@ -86,6 +86,7 @@ class InjectionPreviewHost(_Model):
     inbound_tag: str = Field(default="", max_length=256)
     remark: str = Field(default="", max_length=512)
     group_tag: str = Field(default="", max_length=128)
+    is_placeholder: bool = False
     is_disabled: bool = False
     is_hidden: bool = False
     order: int = 0

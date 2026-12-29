@@ -33,6 +33,7 @@ from app.models import admin as admin_models
 from app.models.admin import Admin
 from app.models.user import UserStatus
 from app.services import bot_access
+from app.xray import config as xray_config
 from app.xray import operations
 from xray_api import exceptions as xray_exc
 from xray_api.types.account import XTLSFlows
@@ -85,6 +86,7 @@ def db(tmp_path):
 
 @pytest.fixture
 def client(db, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("app.models.user.generate_v2ray_links", _share_stub.generate_v2ray_links)
     app = FastAPI()
     app.include_router(bot_access_router.router)
 
@@ -192,6 +194,10 @@ def test_token_creates_user_for_own_bot_and_ignores_owner_and_inbounds(client, d
     [
         ({"network": "tcp", "tls": "reality"}, XTLSFlows.VISION),
         ({"network": "tcp", "tls": "tls"}, XTLSFlows.VISION),
+        ({"network": "raw", "tls": "reality"}, XTLSFlows.VISION),
+        ({"network": "raw", "tls": "tls"}, XTLSFlows.VISION),
+        ({"network": "raw", "tls": "none"}, XTLSFlows.NONE),
+        ({"network": "raw", "tls": "reality", "header_type": "http"}, XTLSFlows.NONE),
         ({"network": "kcp", "tls": "reality"}, XTLSFlows.VISION),
         ({"network": "ws", "tls": "reality"}, XTLSFlows.NONE),
         ({"network": "tcp"}, XTLSFlows.NONE),
@@ -204,6 +210,65 @@ def test_strict_projection_keeps_vision_only_for_compatible_transport(client, db
     user = db.query(User).filter_by(username="own_user").one()
     account = operations.user_projection(user).accounts["default-vless"]
     assert account.flow == expected
+
+
+@pytest.mark.parametrize(
+    ("network", "settings", "expected"),
+    [
+        ("raw", {}, XTLSFlows.VISION),
+        ("tcp", {}, XTLSFlows.VISION),
+        ("raw", {"tcpSettings": {"header": {"type": "http"}}}, XTLSFlows.NONE),
+        ("tcp", {"rawSettings": {"header": {"type": "http"}}}, XTLSFlows.NONE),
+        ("raw", {"rawSettings": {}, "tcpSettings": {"header": {"type": "http"}}}, XTLSFlows.VISION),
+    ],
+)
+def test_vision_matches_startup_config(client, db, monkeypatch, network, settings, expected):
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    user = db.query(User).filter_by(username="own_user").one()
+    tag = "default-vless"
+    inbound = {
+        "tag": tag,
+        "protocol": "vless",
+        "port": 443,
+        "settings": {"clients": [], "decryption": "none"},
+        "streamSettings": {
+            "network": network,
+            "security": "reality",
+            "realitySettings": {"publicKey": "test", "shortIds": ["abcd"]},
+            **settings,
+        },
+    }
+    config = xray_config.XRayConfig({"inbounds": [inbound], "outbounds": [{"tag": "direct", "protocol": "freedom"}]})
+    monkeypatch.setattr(xray, "config", config)
+    monkeypatch.setattr(xray_config, "GetDB", sessionmaker(bind=db.get_bind()))
+
+    clients = config.include_db_users().get_inbound(tag)["settings"]["clients"]
+    account = operations.user_projection(user).accounts[tag]
+    startup = next(item for item in clients if item["email"] == account.email)
+    assert account.flow == expected
+    assert startup.get("flow", "") == expected.value
+
+
+@pytest.mark.parametrize("operation", ["add_user", "update_user", "add_user_to_node"])
+def test_raw_reality_preserves_vision_on_node(client, db, operation, monkeypatch):
+    assert client.post("/api/bot-access/users", headers=_auth(), json=_create_payload()).status_code == 200
+    user = db.query(User).filter_by(username="own_user").one()
+    tag = "default-vless"
+    xray.config.inbounds_by_tag[tag] = {"tag": tag, "network": "raw", "tls": "reality"}
+    node = SimpleNamespace(api=ProjectionClient("node"), started=True, inbound_tags={tag})
+    xray.nodes[1] = node
+
+    def capture(api, inbound_tag, account, *_args):
+        api.add_inbound_user(tag=inbound_tag, user=account, timeout=10)
+
+    monkeypatch.setattr(operations, "_add_user_to_inbound", capture)
+    monkeypatch.setattr(operations, "_alter_inbound_user", capture)
+    if operation == "add_user_to_node":
+        operations.add_user_to_node(user, 1)
+    else:
+        getattr(operations, operation)(user)
+
+    assert node.api.users[tag, f"{user.id}.{user.username}"].flow == XTLSFlows.VISION
 
 
 def test_list_and_card_only_expose_users_of_token_bot(client, db):
