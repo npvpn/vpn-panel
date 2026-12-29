@@ -205,6 +205,22 @@ def test_add_hwid_when_other_device_is_limited(client, db, device_status):
         assert _device(fresh, "other").status == "limited"
 
 
+def test_disabled_page_hides_device_history_and_key(db):
+    """После отключения привязка остаётся в БД, на странице показываем пустое состояние."""
+    from app.db import crud
+    from app.models.user import UserModify, UserStatusModify
+    from app.subscription import page
+
+    device = _device(db)
+    owner = device.user
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    context = page.build_subscription_page_context(db, owner, "token")
+    assert _device(db).status == "disabled"
+    assert context["devices"] == []
+    assert json.loads(context["devices_json"]) == []
+    assert not hasattr(context["user"], "subscription_url")
+
+
 def test_page_lists_current_devices_and_api_lists_all_statuses(client, db, monkeypatch):
     """Страница включает текущие привязки, API также возвращает историю."""
     from app.db.models import UserDevice

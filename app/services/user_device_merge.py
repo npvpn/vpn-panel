@@ -28,6 +28,23 @@ class DeviceMergeAmbiguous(Exception):
     """Both users have a device without a reliable hardware identifier."""
 
 
+def _commit_disabled_access(db: Session, user: User) -> None:
+    """Persist delivery for offline nodes in the same transaction as the merge."""
+    from app.services import bot_access_delivery
+
+    change = bot_access_delivery.describe_access(user)
+    bot_access_delivery.record_users_access(db, [change])
+    try:
+        db.commit()
+    finally:
+        # Even if the commit acknowledgement is lost, delivery re-reads current access.
+        try:
+            bot_access_delivery.queue_master_access([change])
+        finally:
+            bot_access_delivery.schedule_ready_nodes()
+    db.refresh(user)
+
+
 def merge_devices(
     db: Session, *, bot_username: str, source_username: str, target_username: str, moving_owner: bool = False
 ) -> User:
@@ -68,11 +85,11 @@ def merge_devices(
     )
     if source.status == UserStatus.disabled:
         if source.device_merge_target_id == target.id:
+            _commit_disabled_access(db, source)
             return source
         if moving_owner and source.device_merge_target_id is None:
             crud.update_user(db, target, UserModify(status=UserStatusModify.disabled), commit=False)
-            db.commit()
-            db.refresh(target)
+            _commit_disabled_access(db, target)
             raise DeviceMergeDisabled(target)
         raise DeviceMergeDisabled()
 
@@ -83,8 +100,7 @@ def merge_devices(
     crud.reconcile_disabled_user_devices(db, target, was_disabled=True)
     crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
     source.device_merge_target_id = target.id
-    db.commit()
-    db.refresh(source)
+    _commit_disabled_access(db, source)
     return source
 
 

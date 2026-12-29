@@ -17,9 +17,12 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "app.utils.report", MagicMock())
     from app.db.base import Base
     from app.db.models import Bot, User, UserDevice
+    from app.services import bot_access_delivery
     from app.subscription import bot_settings
 
     monkeypatch.setattr(bot_settings, "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": True})
+    monkeypatch.setattr(bot_access_delivery, "queue_master_access", MagicMock())
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", MagicMock())
     engine = create_engine(f"sqlite:///{tmp_path / 'merge.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     with Session(engine, autoflush=False) as session:
@@ -103,7 +106,7 @@ def test_merge_same_user_is_noop_and_missing_source_is_not_found(db):
         merge_devices(db, bot_username="mybot", source_username="missing", target_username="target")
 
 
-def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
+def test_merge_route_checks_sudo_and_retries_access_delivery(db, monkeypatch):
     """Только суперпользователь может вызвать маршрут; ответ подтверждает перенос."""
     import importlib.util
     from pathlib import Path
@@ -113,10 +116,10 @@ def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
     from fastapi.testclient import TestClient
     from sqlalchemy import event
 
-    from app import xray
     from app.db import get_db
     from app.db.models import UserDevice
     from app.models.admin import Admin
+    from app.services import bot_access_delivery as delivery
 
     path = Path(__file__).resolve().parents[1] / "app/routers/user_device_merge.py"
     spec = importlib.util.spec_from_file_location("user_device_merge_test_router", path)
@@ -125,10 +128,6 @@ def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
     app = FastAPI()
     app.include_router(module.router)
     app.dependency_overrides[get_db] = lambda: db
-    requests = []
-    monkeypatch.setattr(
-        xray, "operations", SimpleNamespace(remove_user=lambda dbuser: requests.append(dbuser.username)), raising=False
-    )
     payload = {"bot_username": "mybot", "source_username": "source", "target_username": "target"}
     with TestClient(app) as client:
         assert client.post("/api/users/merge-devices", json=payload).status_code == 401
@@ -150,7 +149,11 @@ def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
         event.remove(db.bind, "before_cursor_execute", log_statement)
         after = [(d.id, d.status, d.last_seen) for d in db.query(UserDevice).order_by(UserDevice.id)]
     assert response.status_code == repeated.status_code == 200 and response.json() == {"merged": True}
-    assert requests == ["source", "source"]
+    assert [call.args[0][0].email.split(".", 1)[1] for call in delivery.queue_master_access.call_args_list] == [
+        "source",
+        "source",
+    ]
+    assert delivery.schedule_ready_nodes.call_count == 2
     assert before == after
     assert not any(statement.lstrip().startswith("update user_devices") for statement in statements)
 
@@ -343,17 +346,16 @@ def test_completed_merge_rejects_another_target(db):
         merge_devices(db, bot_username="mybot", source_username="source", target_username="other")
 
 
-def test_owner_move_conflict_schedules_target_removal(db, monkeypatch):
-    import asyncio
+def test_owner_move_conflict_schedules_target_removal(db):
     import importlib.util
     from pathlib import Path
     from types import SimpleNamespace
 
-    from fastapi import BackgroundTasks
+    from fastapi import HTTPException
 
-    from app import xray
     from app.db.models import User
     from app.models.user import UserStatus
+    from app.services import bot_access_delivery as delivery
 
     source = db.query(User).filter_by(username="source").one()
     target = db.query(User).filter_by(username="target").one()
@@ -363,22 +365,16 @@ def test_owner_move_conflict_schedules_target_removal(db, monkeypatch):
     spec = importlib.util.spec_from_file_location("disabled_merge_router", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    removed = []
-    monkeypatch.setattr(
-        xray, "operations", SimpleNamespace(remove_user=lambda dbuser: removed.append(dbuser.username)), raising=False
-    )
-    bg = BackgroundTasks()
-    response = module.merge_user_devices(
-        module.DeviceMergeRequest(
-            bot_username="mybot", source_username="source", target_username="target", moving_owner=True
-        ),
-        bg,
-        db,
-        SimpleNamespace(),
-    )
-    assert response.status_code == 409
-    asyncio.run(bg())
-    assert removed == ["target"]
+    with pytest.raises(HTTPException) as error:
+        module.merge_user_devices(
+            module.DeviceMergeRequest(
+                bot_username="mybot", source_username="source", target_username="target", moving_owner=True
+            ),
+            db,
+            SimpleNamespace(),
+        )
+    assert error.value.status_code == 409
+    delivery.queue_master_access.assert_called_once_with([delivery.describe_access(target)])
     assert target.status == UserStatus.disabled
 
 
@@ -396,3 +392,58 @@ def test_merge_rechecks_source_credit_even_if_owner_was_already_loaded(db):
         service.merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
     assert source.status == UserStatus.active and source.bs_extra == 1024
     assert db.query(UserDevice).count() == 5
+
+
+@pytest.mark.parametrize("moving_owner", [False, True])
+def test_merge_records_disabled_user_for_offline_node(db, moving_owner):
+    """Даже при недоступной ноде фиксируем доставку запрета вместе с переносом."""
+    from app.db.models import BotAccessRevocation, Node, User
+    from app.models.user import UserStatus
+    from app.services import bot_access_delivery as delivery
+    from app.services.user_device_merge import DeviceMergeDisabled, merge_devices
+
+    source = db.query(User).filter_by(username="source").one()
+    target = db.query(User).filter_by(username="target").one()
+    if moving_owner:
+        source.status = UserStatus.disabled
+    db.add(Node(id=101, name="offline", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    user = target if moving_owner else source
+    change = delivery.describe_access(user)
+
+    if moving_owner:
+        with pytest.raises(DeviceMergeDisabled):
+            merge_devices(
+                db, bot_username="mybot", source_username="source", target_username="target", moving_owner=True
+            )
+    else:
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    with Session(db.get_bind()) as check:
+        item = check.query(BotAccessRevocation).one()
+        assert (item.node_id, item.user_id, item.bot_id, item.email) == (
+            101,
+            change.user_id,
+            change.bot_id,
+            change.email,
+        )
+        assert check.get(User, change.user_id).status == UserStatus.disabled
+    delivery.queue_master_access.assert_called_once_with([change])
+    delivery.schedule_ready_nodes.assert_called_once_with()
+
+
+def test_merge_rollback_if_delivery_cannot_be_recorded(db, monkeypatch):
+    from app.db.models import User, UserDevice
+    from app.models.user import UserStatus
+    from app.services import bot_access_delivery as delivery
+    from app.services.user_device_merge import merge_devices
+
+    monkeypatch.setattr(delivery, "record_users_access", MagicMock(side_effect=RuntimeError("delivery unavailable")))
+    with pytest.raises(RuntimeError, match="delivery unavailable"):
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    db.rollback()
+    source = db.query(User).filter_by(username="source").one()
+    assert source.status == UserStatus.active
+    assert source.device_merge_target_id is None
+    assert db.query(UserDevice).filter_by(hwid="phone").one().user_id == source.id
+    delivery.queue_master_access.assert_not_called()
+    delivery.schedule_ready_nodes.assert_not_called()
