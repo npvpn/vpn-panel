@@ -51,18 +51,21 @@ def node_ids_for_source_ip(db: Session, source_ip: str) -> list[int]:
     return [node_id for node_id, address in rows if normalize_ip(address) == wanted]
 
 
-def active_blocked_node_ids(db: Session, user_id: int, now: datetime) -> set[int]:
-    # Сравнение Column > datetime mypy видит как bool; в запросе это условие SQL.
+def active_node_deadlines(db: Session, user_id: int, now: datetime) -> dict[int, datetime]:
     rows = cast(
-        list[tuple[int]],
-        db.query(TorrentUserBlock.node_id)
+        list[tuple[int, datetime]],
+        db.query(TorrentUserBlock.node_id, TorrentUserBlock.blocked_until)
         .filter(
             TorrentUserBlock.user_id == user_id,
             TorrentUserBlock.blocked_until > now,  # type: ignore[arg-type]
         )
         .all(),
     )
-    return {node_id for (node_id,) in rows}
+    return {node_id: deadline for node_id, deadline in rows}
+
+
+def active_blocked_node_ids(db: Session, user_id: int, now: datetime) -> set[int]:
+    return set(active_node_deadlines(db, user_id, now))
 
 
 def apply_torrent_event(

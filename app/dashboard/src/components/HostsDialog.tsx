@@ -328,7 +328,7 @@ export const HostsDialog: FC = () => {
               status: "error",
               isClosable: true,
               position: "top",
-              duration: 3000,
+              duration: 10000,
             });
           }
 

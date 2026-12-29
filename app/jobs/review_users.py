@@ -1,5 +1,5 @@
 import time
-from concurrent.futures import as_completed
+from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -9,14 +9,14 @@ from app import logger, scheduler, xray
 from app.db import (
     GetDB,
     get_notification_reminder,
-    get_users,
     reset_user_by_next,
     start_user_expire,
     update_user_status,
 )
+from app.db.review import active_candidates, hold_candidates, lock_active_candidate
 from app.models.user import ReminderType, UserResponse, UserStatus
+from app.services import bot_access_delivery
 from app.utils import report
-from app.utils.concurrency import get_xray_executor
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
 from config import (
     JOB_REVIEW_USERS_INTERVAL,
@@ -55,7 +55,7 @@ def add_notification_reminders(db: Session, user: "User", now: datetime = dateti
                 break
 
 
-def reset_user_by_next_report(db: Session, user: "User"):
+def reset_user_by_next_report(db: Session, user: "User", commit_batch: Callable[[], None]):
     reset_user = reset_user_by_next(db, user, commit=False)
 
     # Защита от регрессии контракта reset_user_by_next: если оттуда вернулся
@@ -68,6 +68,7 @@ def reset_user_by_next_report(db: Session, user: "User"):
         )
         return
     user = reset_user
+    commit_batch()
 
     # Даже если нода недоступна — не срываем джоб, просто логируем и продолжаем
     _t0 = time.time()
@@ -82,50 +83,75 @@ def reset_user_by_next_report(db: Session, user: "User"):
     report.user_data_reset_by_next(user=UserResponse.model_validate(user), user_admin=user.admin)
 
 
+def _commit_review_batch(
+    db: Session,
+    access_changes: list[bot_access_delivery.AccessChange],
+    reports: list[tuple[str, UserStatus, UserResponse]],
+) -> None:
+    bot_access_delivery.record_users_access(db, access_changes)
+    try:
+        db.commit()
+    finally:
+        if access_changes:
+            # A commit can reach MySQL even if the acknowledgement is lost.
+            # Both delivery paths read the committed state in their own session.
+            try:
+                bot_access_delivery.queue_master_access(access_changes)
+            finally:
+                bot_access_delivery.schedule_ready_nodes()
+                access_changes.clear()
+    for username, status, response in reports:
+        report.status_change(username=username, status=status, user=response, user_admin=response.admin)
+        logger.info('User "%s" status changed to %s', username, status)
+    reports.clear()
+
+
 def review():
     now = datetime.utcnow()
     now_ts = now.timestamp()
     start_ts = time.time()
     BATCH_SIZE_ACTIVE = 500
     BATCH_SIZE_ONHOLD = 500
-    REMOVE_BATCH_SIZE = 50
     checked_active = 0
     applied_next = 0
     limited_count = 0
     expired_count = 0
     on_hold_activated = 0
     with GetDB() as db:
-        _fetch_t0 = time.time()
-        active_users = get_users(db, status=UserStatus.active)
-        _fetch_dur = time.time() - _fetch_t0
-        logger.info(f"[review] fetched {len(active_users)} active users in {_fetch_dur:.3f}s")
+        active_users = active_candidates(
+            db,
+            now,
+            NOTIFY_REACHED_USAGE_PERCENT if WEBHOOK_ADDRESS else [],
+            NOTIFY_DAYS_LEFT if WEBHOOK_ADDRESS else [],
+        )
+        access_changes: list[bot_access_delivery.AccessChange] = []
+        reports: list[tuple[str, UserStatus, UserResponse]] = []
 
-        # Process in deterministic order to reduce lock collisions
-        try:
-            active_users.sort(key=lambda u: u.id)
-        except Exception:
-            pass
+        def commit_batch() -> None:
+            _commit_review_batch(db, access_changes, reports)
 
-        changed_in_batch = 0
-        # Collect users that need removal from xray for batch processing
-        users_to_remove = []
         for user in active_users:
             checked_active += 1
 
             limited = user.data_limit and user.used_traffic >= user.data_limit
             expired = user.expire and user.expire <= now_ts
 
-            if (limited or expired) and user.next_plan is not None:
-                if user.next_plan is not None:
-                    if user.next_plan.fire_on_either:
-                        reset_user_by_next_report(db, user)
-                        applied_next += 1
-                        continue
+            if limited or expired:
+                # The candidate page can predate a concurrent renewal. Hold
+                # the user's row until the status and delivery debt commit.
+                locked = lock_active_candidate(db, int(user.id))
+                if locked is None:
+                    continue
+                user = locked
+                limited = user.data_limit and user.used_traffic >= user.data_limit
+                expired = user.expire and user.expire <= now_ts
+                if not (limited or expired):
+                    continue
 
-                    elif limited and expired:
-                        reset_user_by_next_report(db, user)
-                        applied_next += 1
-                        continue
+                if user.next_plan is not None and (user.next_plan.fire_on_either or (limited and expired)):
+                    reset_user_by_next_report(db, user, commit_batch)
+                    applied_next += 1
+                    continue
 
             if limited:
                 status = UserStatus.limited
@@ -135,61 +161,21 @@ def review():
                 expired_count += 1
             else:
                 if WEBHOOK_ADDRESS:
+                    # Reminder lookup and creation can commit the transaction.
+                    if access_changes:
+                        commit_batch()
                     add_notification_reminders(db, user, now)
                 continue
 
-            users_to_remove.append(user)
             update_user_status(db, user, status, commit=False)
+            access_changes.append(bot_access_delivery.describe_access(user))
+            reports.append((str(user.username), status, UserResponse.model_validate(user)))
+            if len(access_changes) >= BATCH_SIZE_ACTIVE:
+                commit_batch()
 
-            report.status_change(
-                username=user.username, status=status, user=UserResponse.model_validate(user), user_admin=user.admin
-            )
+        commit_batch()
 
-            logger.info(f'User "{user.username}" status changed to {status}')
-            changed_in_batch += 1
-
-            # Commit batch periodically to avoid long-held locks
-            if changed_in_batch >= BATCH_SIZE_ACTIVE:
-                try:
-                    db.commit()
-                except Exception as e:
-                    logger.error(f"Failed to commit active batch: {e}")
-                    raise
-                finally:
-                    changed_in_batch = 0
-
-        # Commit all status changes before removing from xray
-        try:
-            db.commit()
-        except Exception as e:
-            logger.error(f"Failed to commit batched review changes: {e}")
-            raise
-
-        # Remove users from xray in batches through the thread pool
-        if users_to_remove:
-            executor = get_xray_executor()
-            _remove_t0 = time.time()
-            for batch_start in range(0, len(users_to_remove), REMOVE_BATCH_SIZE):
-                batch = users_to_remove[batch_start : batch_start + REMOVE_BATCH_SIZE]
-                futures = {executor.submit(xray.operations.remove_user, u): u for u in batch}
-                for future in as_completed(futures):
-                    u = futures[future]
-                    try:
-                        future.result()
-                    except Exception as e:
-                        logger.warning(f'Failed to remove user "{u.username}" from XRAY: {e}')
-            _remove_dur = time.time() - _remove_t0
-            logger.info(f"[review] removed {len(users_to_remove)} users from xray in {_remove_dur:.3f}s")
-
-        _fetch_hold_t0 = time.time()
-        on_hold_users = get_users(db, status=UserStatus.on_hold)
-        _fetch_hold_dur = time.time() - _fetch_hold_t0
-        logger.info(f"[review] fetched {len(on_hold_users)} on_hold users in {_fetch_hold_dur:.3f}s")
-        # Deterministic order
-        try:
-            on_hold_users.sort(key=lambda u: u.id)
-        except Exception:
-            pass
+        on_hold_users = hold_candidates(db, now)
         changed_onhold_batch = 0
         for user in on_hold_users:
             _hold_u_t0 = time.time()
@@ -255,7 +241,7 @@ def review():
     duration = time.time() - start_ts
     logger.info(
         f"review finished in {duration:.2f}s; "
-        f"active_checked={checked_active}, applied_next={applied_next}, "
+        f"active_candidates={checked_active}, applied_next={applied_next}, "
         f"limited={limited_count}, expired={expired_count}, on_hold_activated={on_hold_activated}"
     )
 

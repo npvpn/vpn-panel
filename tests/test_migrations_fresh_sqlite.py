@@ -76,7 +76,7 @@ def test_fresh_sqlite_reaches_head(alembic_cfg):
         engine.dispose()
 
 
-@pytest.mark.parametrize("installed_revision", ["9a2653f4d190", "a91c3e7b4d20"])
+@pytest.mark.parametrize("installed_revision", ["9a2653f4d190", "a91c3e7b4d20", "791ec3882190", "2554abcd0002"])
 def test_torrent_blocks_and_managed_routes_upgrade_from_either_head(alembic_cfg, installed_revision):
     command.upgrade(alembic_cfg, installed_revision)
     command.upgrade(alembic_cfg, "head")
@@ -86,6 +86,7 @@ def test_torrent_blocks_and_managed_routes_upgrade_from_either_head(alembic_cfg,
         assert _current_revision(engine) == ScriptDirectory.from_config(alembic_cfg).get_current_head()
         inspector = sa.inspect(engine)
         assert "torrent_user_blocks" in inspector.get_table_names()
+        assert "linked_at" in {column["name"] for column in inspector.get_columns("user_devices")}
         assert "managed_route_id" in {column["name"] for column in inspector.get_columns("hosts")}
     finally:
         engine.dispose()
@@ -144,5 +145,19 @@ def test_8908_downgrade_on_sqlite(alembic_cfg):
         inspector = sa.inspect(engine)
         assert "owner_bot_id" not in {c["name"] for c in inspector.get_columns("nodes")}
         assert "billable" not in {c["name"] for c in inspector.get_columns("bot_bs_daily")}
+    finally:
+        engine.dispose()
+
+
+def test_torrent_rollback_preserves_device_links(alembic_cfg):
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, "2554abcd0002@fad2204f2d98")
+    engine = _engine(alembic_cfg)
+    try:
+        inspector = sa.inspect(engine)
+        assert "linked_at" in {column["name"] for column in inspector.get_columns("user_devices")}
+        assert "torrent_history" not in inspector.get_table_names()
+        assert "torrent_restrictions" not in inspector.get_table_names()
+        assert _current_revision(engine) == "791ec3882190"
     finally:
         engine.dispose()
