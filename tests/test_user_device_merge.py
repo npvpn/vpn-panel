@@ -132,7 +132,7 @@ def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
     payload = {"bot_username": "mybot", "source_username": "source", "target_username": "target"}
     with TestClient(app) as client:
         assert client.post("/api/users/merge-devices", json=payload).status_code == 401
-        monkeypatch.setattr(Admin, "get_admin", lambda token, db: SimpleNamespace(is_sudo=False))
+        monkeypatch.setattr(Admin, "get_admin", lambda _token, _db: SimpleNamespace(is_sudo=False))
         assert (
             client.post("/api/users/merge-devices", json=payload, headers={"Authorization": "Bearer token"}).status_code
             == 403

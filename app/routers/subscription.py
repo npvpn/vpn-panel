@@ -353,14 +353,16 @@ def user_subscription(
         is_disabled = not is_revoked and bool(dbuser.status == UserStatus.disabled)
         html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked, disabled=is_disabled)
         if is_revoked:
-            return HTMLResponse(render_template("revoked.html", html_context))
-        if is_disabled:
-            return HTMLResponse(render_template("disabled.html", html_context))
-        if is_expired:
-            return HTMLResponse(render_template("expired.html", html_context))
-        if crud.is_device_limit_reached(db, dbuser):
-            return HTMLResponse(render_template("limited.html", html_context))
-        return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
+            template = "revoked.html"
+        elif is_disabled:
+            template = "disabled.html"
+        elif is_expired:
+            template = "expired.html"
+        elif crud.is_device_limit_reached(db, dbuser):
+            template = "limited.html"
+        else:
+            template = SUBSCRIPTION_PAGE_FILENAME
+        return HTMLResponse(render_template(template, html_context))
 
     # 2) Общий контекст рендера (лимиты устройств, БС-контекст, заголовки).
     user: UserResponse = UserResponse.model_validate(dbuser)

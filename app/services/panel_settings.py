@@ -120,7 +120,7 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
     row = _panel_settings_row_for_update(db)
     existing = dict(row.data) if row is not None and row.data else {}
     data = payload.model_dump()
-    for key in ("torrent_enabled", "torrent_minutes"):
+    for key in ("torrent_enabled", "torrent_minutes", "sub_disabled_announce_text", "sub_disabled_server_text"):
         if key not in payload.model_fields_set and key in existing:
             data[key] = existing[key]
     if data.get("torrent_enabled"):
@@ -137,9 +137,6 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
             data[LEGACY_SECRET_KEYS_SETTING],
             _stored_legacy_secret_key_records(existing),
         )
-    for key in ("sub_disabled_announce_text", "sub_disabled_server_text"):
-        if key not in payload.model_fields_set and key in existing:
-            data[key] = existing[key]
     if "sub_device_limit_hard_mode" not in payload.model_fields_set:
         if "sub_device_limit_hard_mode" in existing:
             data["sub_device_limit_hard_mode"] = bool(existing["sub_device_limit_hard_mode"])

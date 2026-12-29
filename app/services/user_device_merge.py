@@ -71,6 +71,17 @@ def merge_devices(
             raise DeviceMergeDisabled(target)
         raise DeviceMergeDisabled()
 
+    _copy_bindings(db, source, target, devices)
+    db.flush()
+    crud.reconcile_disabled_user_devices(db, target, was_disabled=True)
+    crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
+    source.device_merge_target_id = target.id
+    db.commit()
+    db.refresh(source)
+    return source
+
+
+def _copy_bindings(db: Session, source: User, target: User, devices: list[UserDevice]) -> None:
     target_hwids = {device.hwid for device in devices if device.user_id == target.id}
     if crud.UNKNOWN_DEVICE_HWID in target_hwids and any(
         device.user_id == source.id
@@ -98,10 +109,3 @@ def merge_devices(
             )
         )
         target_hwids.add(device.hwid)
-    db.flush()
-    crud.reconcile_disabled_user_devices(db, target, was_disabled=True)
-    crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
-    source.device_merge_target_id = target.id
-    db.commit()
-    db.refresh(source)
-    return source

@@ -1,6 +1,6 @@
 """Privileged device merge for linked accounts."""
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -17,7 +17,7 @@ from app.services.user_device_merge import (
     merge_devices,
 )
 
-router = APIRouter(tags=["User"], prefix="/api")
+router: APIRouter = APIRouter(tags=["User"], prefix="/api")
 
 
 class DeviceMergeRequest(BaseModel):
@@ -31,8 +31,8 @@ class DeviceMergeRequest(BaseModel):
 def merge_user_devices(
     body: DeviceMergeRequest,
     bg: BackgroundTasks,
-    db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.check_sudo_admin),
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[Admin, Depends(Admin.check_sudo_admin)],
 ) -> Any:
     try:
         source = merge_devices(db, **body.model_dump())
