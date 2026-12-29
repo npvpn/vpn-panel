@@ -1922,12 +1922,12 @@ def reset_all_users_data_usage(db: Session, admin: Admin | None = None):
         db (Session): Database session.
         admin (Optional[Admin]): Admin to filter users by, if any.
     """
-    query = get_user_queryset(db)
+    query = db.query(User)
 
     if admin:
         query = query.filter(User.admin == admin)
 
-    users = query.all()
+    users = query.order_by(User.id).populate_existing().with_for_update().all()
     for dbuser in users:
         dbuser.used_traffic = 0
         if dbuser.status not in [UserStatus.on_hold, UserStatus.expired, UserStatus.disabled]:

@@ -12,6 +12,7 @@ from app.models.admin import Admin
 from app.services.user_device_merge import (
     DeviceMergeAmbiguous,
     DeviceMergeDisabled,
+    DeviceMergeExtraCredit,
     DeviceMergeForbidden,
     DeviceMergeNotFound,
     merge_devices,
@@ -44,6 +45,8 @@ def merge_user_devices(
         if exc.target is not None:
             bg.add_task(xray.operations.remove_user, dbuser=exc.target)
         return JSONResponse(status_code=409, content={"detail": "Source subscription disabled"}, background=bg)
+    except DeviceMergeExtraCredit as exc:
+        raise HTTPException(status_code=409, detail="Source subscription has extra traffic remaining") from exc
     except DeviceMergeAmbiguous as exc:
         raise HTTPException(status_code=409, detail="Cannot merge devices without hardware identifiers") from exc
     if body.source_username.casefold() != body.target_username.casefold():

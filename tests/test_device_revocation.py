@@ -931,7 +931,8 @@ def test_activating_next_plan_does_not_enable_disabled_user(db):
     assert _device(db).status == "disabled"
 
 
-def test_traffic_reset_reloads_user_disabled_after_initial_read(db):
+@pytest.mark.parametrize("mass", [False, True])
+def test_traffic_reset_reloads_user_disabled_after_initial_read(db, mass):
     """Сброс расхода не включает пользователя, выключенного параллельно."""
     from app.db import crud
     from app.db.models import User
@@ -945,7 +946,10 @@ def test_traffic_reset_reloads_user_disabled_after_initial_read(db):
         changed = other.get(User, owner_id)
         crud.update_user(other, changed, UserModify(status=UserStatusModify.disabled))
     assert owner.status == UserStatus.limited
-    crud.reset_user_data_usage(db, owner)
+    if mass:
+        crud.reset_all_users_data_usage(db)
+    else:
+        crud.reset_user_data_usage(db, owner)
     assert owner.status == UserStatus.disabled
 
 

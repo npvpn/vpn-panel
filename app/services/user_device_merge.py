@@ -20,6 +20,10 @@ class DeviceMergeDisabled(Exception):
         self.target = target
 
 
+class DeviceMergeExtraCredit(Exception):
+    """The source still owns purchased extra traffic."""
+
+
 class DeviceMergeAmbiguous(Exception):
     """Both users have a device without a reliable hardware identifier."""
 
@@ -39,6 +43,7 @@ def merge_devices(
         db.query(User)
         .filter(User.username.in_((source_username, target_username)))
         .order_by(User.id)
+        .populate_existing()
         .with_for_update()
         .all()
     )
@@ -71,6 +76,8 @@ def merge_devices(
             raise DeviceMergeDisabled(target)
         raise DeviceMergeDisabled()
 
+    if (source.bs_extra or 0) > 0:
+        raise DeviceMergeExtraCredit
     _copy_bindings(db, source, target, devices)
     db.flush()
     crud.reconcile_disabled_user_devices(db, target, was_disabled=True)

@@ -380,3 +380,19 @@ def test_owner_move_conflict_schedules_target_removal(db, monkeypatch):
     asyncio.run(bg())
     assert removed == ["target"]
     assert target.status == UserStatus.disabled
+
+
+def test_merge_rechecks_source_credit_even_if_owner_was_already_loaded(db):
+    from sqlalchemy import text
+
+    from app.db.models import User, UserDevice
+    from app.models.user import UserStatus
+    from app.services import user_device_merge as service
+
+    source = db.query(User).filter_by(username="source").one()
+    assert not source.bs_extra
+    db.execute(text("UPDATE users SET bs_extra=1024 WHERE username='source'"))
+    with pytest.raises(service.DeviceMergeExtraCredit):
+        service.merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert source.status == UserStatus.active and source.bs_extra == 1024
+    assert db.query(UserDevice).count() == 5
