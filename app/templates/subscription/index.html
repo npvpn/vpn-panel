@@ -826,6 +826,16 @@ get alternativeApps() {
               <a href="{{ web_url or bot_url }}" class="primary-btn" data-cabinet-link>Войти в личный кабинет</a>
             {%- endif -%}
           {% endmacro %}
+          {% if page_state not in ("revoked", "expired") and user.status == "limited" and user.data_limit and user.used_traffic >= user.data_limit %}
+            <section class="state-card">
+              <h3 class="tariff-card__title">Трафик исчерпан</h3>
+              <p>Использовано {{ "%.1f"|format(user.used_traffic / 1073741824) }} из {{ "%.1f"|format(user.data_limit / 1073741824) }} ГиБ. VPN приостановлен.</p>
+              {% if next_quota_reset_at %}
+                <p>Плановая дата сброса лимита: {{ next_quota_reset_at.strftime("%d.%m.%Y") }} (UTC).</p>
+              {% endif %}
+              {{ main_action("cabinet") }}
+            </section>
+          {% endif %}
           {% macro info_card(kind) %}
             <div class="state-card"{% if kind == "devices" %} x-cloak x-show="{{ 'isDeviceLimitReached || limitedDevices.length > 0' if web_url or bot_url else 'isDeviceLimitReached && limitedDevices.length === 0' }}"{% endif %}>
               <svg class="state-card__icon" width="56" height="56" viewBox="0 0 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">

@@ -397,7 +397,7 @@ class User(Base):
 
     @property
     def last_traffic_reset_time(self):
-        return self.usage_logs[-1].reset_at if self.usage_logs else self.created_at
+        return max((entry.reset_at for entry in self.usage_logs), default=self.created_at)
 
     @property
     def excluded_inbounds(self):
