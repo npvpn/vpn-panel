@@ -166,7 +166,7 @@ def _batch_sync_users(user_ids: list, op_id: str):
 @router.post("/user", response_model=UserResponse, responses={400: responses._400, 409: responses._409})
 def add_user(
     new_user: UserCreate,
-    bg: BackgroundTasks,
+    _bg: BackgroundTasks,
     request: Request,
     db: Session = Depends(get_db),
     admin: Admin = Depends(Admin.get_current),
@@ -199,7 +199,19 @@ def add_user(
 
     try:
         _t0 = time.monotonic()
-        dbuser = crud.create_user(db, new_user, admin=crud.get_admin(db, admin.username))
+        from app.services import bot_access_delivery
+
+        dbuser = crud.create_user(db, new_user, admin=crud.get_admin(db, admin.username), commit=False)
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
+        try:
+            db.commit()
+        finally:
+            try:
+                bot_access_delivery.queue_master_access([change])
+            finally:
+                bot_access_delivery.schedule_ready_nodes()
+        db.refresh(dbuser)
         _dur_ms = int((time.monotonic() - _t0) * 1000)
         if _dur_ms >= 500:
             logger.warning(
@@ -215,7 +227,6 @@ def add_user(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(err))
 
-    bg.add_task(xray.operations.add_user, dbuser=dbuser)
     user = UserResponse.model_validate(dbuser)
     report.user_created(user=user, user_id=dbuser.id, by=admin, user_admin=dbuser.admin)
     logger.info(f'New user "{dbuser.username}" added')
@@ -366,7 +377,7 @@ def modify_user(
     old_status = dbuser.status
     _t0 = time.monotonic()
     try:
-        dbuser = crud.update_user(db, dbuser, modified_user)
+        dbuser = crud.update_user(db, dbuser, modified_user, sync_access=True)
     except ValueError as err:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(err))
@@ -380,11 +391,7 @@ def modify_user(
         )
     user = UserResponse.model_validate(dbuser)
 
-    if user.status in [UserStatus.active, UserStatus.on_hold]:
-        bg.add_task(xray.operations.update_user, dbuser=dbuser)
-    else:
-        bg.add_task(xray.operations.remove_user, dbuser=dbuser)
-
+    # The committed delivery reads current access. A delayed ORM snapshot could undo a later ban.
     bg.add_task(report.user_updated, user=user, user_admin=dbuser.admin, by=admin)
 
     logger.info(f'User "{user.username}" modified')
@@ -441,9 +448,8 @@ def reset_user_data_usage(
     admin: Admin = Depends(Admin.get_current),
 ):
     """Reset user data usage"""
+    db.refresh(dbuser, with_for_update=True)
     dbuser = crud.reset_user_data_usage(db=db, dbuser=dbuser)
-    if dbuser.status in [UserStatus.active, UserStatus.on_hold]:
-        bg.add_task(xray.operations.add_user, dbuser=dbuser)
 
     user = UserResponse.model_validate(dbuser)
     bg.add_task(report.user_data_usage_reset, user=user, user_admin=dbuser.admin, by=admin)

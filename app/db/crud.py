@@ -1124,8 +1124,19 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
+class PanelOwnerMismatch(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Panel user owner mismatch")
+
+
 def update_user(
-    db: Session, dbuser: User, modify: UserModify, *, commit: bool = True, revoked_subscription: bool = False
+    db: Session,
+    dbuser: User,
+    modify: UserModify,
+    *,
+    commit: bool = True,
+    revoked_subscription: bool = False,
+    sync_access: bool = False,
 ) -> User:
     """
     Updates a user with new details.
@@ -1154,7 +1165,22 @@ def update_user(
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
 
+    if modify.expected_bot_username is not None:
+        # The path identifies the profile, not its owner. Never bind a legacy
+        # or foreign profile as a side effect of a status update.
+        db.refresh(dbuser, with_for_update=True)
+        expected = _normalize_bot_username(modify.expected_bot_username)
+        if (
+            not expected
+            or dbuser.bot_id is None
+            or not db.query(Bot.id).filter(Bot.id == dbuser.bot_id, Bot.username == expected).with_for_update().first()
+        ):
+            raise PanelOwnerMismatch()
+        if modify.bot_username is not None and _normalize_bot_username(modify.bot_username) != expected:
+            raise PanelOwnerMismatch()
+
     # A reset also reconciles old accounts when there are no configured proxies left.
+    previous_status = dbuser.status
     proxy_changed = revoked_subscription
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
@@ -1202,6 +1228,10 @@ def update_user(
 
             else:
                 dbuser.status = UserStatus.limited
+
+    elif dbuser.status == UserStatus.active and dbuser.data_limit and dbuser.used_traffic >= dbuser.data_limit:
+        # A status-only unban must not bypass a manually assigned quota.
+        dbuser.status = UserStatus.limited
 
     if modify.device_limit is not None:
         dbuser.device_limit = modify.device_limit or None
@@ -1267,21 +1297,28 @@ def update_user(
 
     dbuser.edit_at = datetime.utcnow()
 
-    if proxy_changed or not commit:
+    status_changed = previous_status != dbuser.status
+    deliver_access = proxy_changed or (
+        commit and (sync_access or status_changed or dbuser.status in (UserStatus.disabled, UserStatus.limited))
+    )
+    if deliver_access or not commit:
         db.flush()
-    if proxy_changed:
-        from app.services.bot_access_delivery import record_user_access
+    if deliver_access:
+        from app.services import bot_access_delivery
 
-        record_user_access(db, dbuser)
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
 
     if commit:
         try:
             db.commit()
         finally:
-            if proxy_changed:
-                from app.services.bot_access_delivery import schedule_ready_nodes
-
-                schedule_ready_nodes()
+            if deliver_access:
+                try:
+                    if sync_access or status_changed:
+                        bot_access_delivery.queue_master_access([change])
+                finally:
+                    bot_access_delivery.schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 
@@ -1756,7 +1793,6 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     db.add(usage_log)
 
     dbuser.used_traffic = 0
-    dbuser.node_usages.clear()
     # Сбрасываем агрегатный БС-счётчик: иначе после reset usages юзер остаётся
     # над лимитом и review_bs_nodes держит его заблокированным. Блок (node_user_blocks)
     # снимет сама джоба на следующем тике (≤ JOB_REVIEW_BS_NODES_INTERVAL), заодно
@@ -1771,7 +1807,19 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
         dbuser.next_plan = None
     db.add(dbuser)
 
-    db.commit()
+    if restore_access:
+        from app.services import bot_access_delivery
+
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
+    try:
+        db.commit()
+    finally:
+        if restore_access:
+            try:
+                bot_access_delivery.queue_master_access([change])
+            finally:
+                bot_access_delivery.schedule_ready_nodes()
     db.refresh(dbuser)
     if restore_access and dbuser.status == UserStatus.active:
         logging.getLogger(__name__).debug("Traffic reset restored active status for user_id=%s", dbuser.id)
@@ -1804,7 +1852,6 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     )
     db.add(usage_log)
 
-    dbuser.node_usages.clear()
     if dbuser.status != UserStatus.disabled:
         dbuser.status = UserStatus.active.value
 
@@ -1937,7 +1984,8 @@ def reset_all_users_data_usage(db: Session, admin: Admin | None = None):
         if dbuser.status not in [UserStatus.on_hold, UserStatus.expired, UserStatus.disabled]:
             dbuser.status = UserStatus.active
         dbuser.usage_logs.clear()
-        dbuser.node_usages.clear()
+        # Массовый сброс начинает новый период, не меняя обнулённую сумму истории.
+        db.add(UserUsageResetLogs(user=dbuser, used_traffic_at_reset=0))
         if dbuser.next_plan:
             db.delete(dbuser.next_plan)
             dbuser.next_plan = None

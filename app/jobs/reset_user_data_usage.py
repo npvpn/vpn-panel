@@ -1,6 +1,7 @@
+import time
 from datetime import datetime
 
-from app import logger, scheduler, xray
+from app import logger, scheduler
 from app.db import GetDB, crud, get_users
 from app.models.user import UserDataLimitResetStrategy, UserStatus
 
@@ -31,10 +32,19 @@ def reset_user_data_usage():
             if not (now - last_reset_time).days >= num_days_to_reset:
                 continue
 
+            # Recheck after locking: an operator may have disabled the account
+            # while the hourly batch was being processed.
+            db.refresh(user, with_for_update=True)
+            days = reset_strategy_to_days.get(user.data_limit_reset_strategy)
+            if (
+                user.status not in (UserStatus.active, UserStatus.limited)
+                or (user.expire and user.expire <= time.time())
+                or days is None
+                or (now - user.last_traffic_reset_time).days < days
+            ):
+                db.rollback()
+                continue
             crud.reset_user_data_usage(db, user)
-            # make user active if limited on usage reset
-            if user.status == UserStatus.limited:
-                xray.operations.add_user(user)
 
             logger.info(f'User data usage reset for User "{user.username}"')
 
