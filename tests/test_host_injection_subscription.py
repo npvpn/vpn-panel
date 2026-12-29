@@ -288,13 +288,42 @@ def test_recipient_pins_are_ignored_for_optin_own_endpoints(monkeypatch):
     ]
 
 
-def test_virtual_sources_are_not_recursed_and_native_optin_is_allowed(monkeypatch):
-    conf, _ = scenario(monkeypatch, source_changes={2: {"host_injection": injection((1,))}})
-    assert len(endpoints(conf)) == 1
+def test_nested_host_expands_own_and_hidden_sources_under_outer_prefix(monkeypatch):
+    nested = injection((1,), addVirtualHostAsOutbound=True)
+    nested["injectHosts"][0].update(tagPrefix="inner", selectFrom="HIDDEN")
+    outer = injection((2,))
+    outer["injectHosts"][0]["selectFrom"] = "NOT_HIDDEN"
+    conf, _ = scenario(monkeypatch, directive=outer, source_changes={2: {"host_injection": nested, "is_hidden": False}})
+    auto = next(c for c in conf.config if c["remarks"] == "Auto")
+    connections = [o for o in auto["outbounds"] if o["protocol"] == "vless"]
+    assert [(o["tag"], o["settings"]["vnext"][0]["port"]) for o in connections] == [("proxy", 9443), ("proxy-2", 443)]
+    assert auto["observatory"]["subjectSelector"] == ["proxy", "proxy-2"]
+
+
+def test_virtual_source_expands_without_own_address_and_deduplicates_each_group(monkeypatch):
+    for ids in ((2,), (1, 2), (2, 1)):
+        conf, _ = scenario(
+            monkeypatch, directive=injection(ids), source_changes={2: {"host_injection": injection((1,))}}
+        )
+        assert [o["settings"]["vnext"][0]["port"] for o in endpoints(conf)] == [443]
+
+
+@pytest.mark.parametrize("blocked", [1, 2])
+@pytest.mark.parametrize("restriction", [{"bot_usernames": ["other"]}, {"is_disabled": True}])
+def test_nested_selection_cannot_cross_access_boundary(monkeypatch, blocked, restriction):
+    changes = {1: {}, 2: {"host_injection": injection((1,))}}
+    changes[blocked].update(restriction)
+    conf, _ = scenario(monkeypatch, directive=injection((2,)), source_changes=changes)
+    assert conf.config == []
+
+
+def test_cycle_skips_only_back_edge(monkeypatch):
     conf, _ = scenario(
-        monkeypatch, source_changes={2: {"host_injection": injection((3,), addVirtualHostAsOutbound=True)}}
+        monkeypatch, directive=injection((2,)), source_changes={2: {"host_injection": injection((3, 1))}}
     )
-    assert len(endpoints(conf)) == 2
+    assert [o["settings"]["vnext"][0]["port"] for o in endpoints(conf)] == [443]
+    conf, _ = scenario(monkeypatch, directive=injection((2,)), source_changes={2: {"host_injection": injection((3,))}})
+    assert conf.config == []
 
 
 def test_inherited_manual_balancers_and_observers_survive_composition(monkeypatch):
@@ -764,3 +793,56 @@ def test_denial_tag_avoids_allowed_prefix(monkeypatch):
     assert len(conf.config) == 1
     assert endpoints(conf)[0]["tag"] == prefix
     assert not conf.config[0]["routing"]["rules"][0]["outboundTag"].startswith(prefix)
+
+
+@pytest.mark.parametrize("blocked_id", [1, 2])
+def test_nested_personal_restriction_covers_source_and_parent(monkeypatch, blocked_id):
+    from app.subscription.torrent_context import TorrentContext
+
+    conf, _ = scenario(
+        monkeypatch,
+        directive=injection((2,)),
+        source_changes={2: {"host_injection": injection((1,))}},
+        torrent=TorrentContext(frozenset(), "Торрент", frozenset({blocked_id})),
+    )
+    assert conf.config[0]["remarks"] == "Торрент"
+    assert "same.example" not in json.dumps(conf.config)
+
+
+def test_nested_leaf_preserves_bs_limit_and_tunnel_pin(monkeypatch):
+    from app.subscription.address_context import AddressContext
+
+    changes = {
+        1: {"address": ["one.example", "two.example"], "entry_node_ids": {"one.example": 1, "two.example": 2}},
+        2: {"host_injection": injection((1,)), "node_ids": [3]},
+    }
+    conf, _ = scenario(
+        monkeypatch, directive=injection((2,)), source_changes=changes, bs=BsContext(frozenset({1}), "BS limit")
+    )
+    assert conf.config[0]["remarks"] == "BS limit"
+    conf, _ = scenario(
+        monkeypatch,
+        directive=injection((2,)),
+        source_changes=changes,
+        subset=AddressContext(user_id=7, enabled=True, tunnel_pins={3: {(1, 2)}}),
+    )
+    assert [o["settings"]["vnext"][0]["address"] for o in endpoints(conf)] == ["two.example"]
+
+
+@pytest.mark.parametrize("ids", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("node_block", [True, False])
+def test_nested_restrictions_do_not_depend_on_source_order(monkeypatch, ids, node_block):
+    from app.subscription.torrent_context import TorrentContext
+
+    nodes, hosts = ({9}, set()) if node_block else (set(), {2})
+    conf, _ = scenario(
+        monkeypatch,
+        directive=injection(ids),
+        source_changes={2: {"host_injection": injection((1,)), "node_ids": [9]}},
+        torrent=TorrentContext(frozenset(nodes), "Торрент", frozenset(hosts)),
+    )
+    if node_block:
+        assert conf.config[0]["remarks"] == "Торрент"
+        assert "same.example" not in json.dumps(conf.config)
+    else:
+        assert [o["settings"]["vnext"][0]["port"] for o in endpoints(conf)] == [443]

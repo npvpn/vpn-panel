@@ -36,6 +36,7 @@ export function previewHost(host: Record<string, any>) {
     inbound_tag: host.inbound_tag || "",
     remark: host.remark || "",
     group_tag: host.group_tag || "",
+    is_placeholder: !!host.is_placeholder,
     is_disabled: !!host.is_disabled,
     is_hidden: !!host.is_hidden,
     order: host.order || 0,
