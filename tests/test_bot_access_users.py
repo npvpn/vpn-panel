@@ -2814,7 +2814,8 @@ def test_quota_reset_replaces_pending_removal_for_offline_node(db, monkeypatch):
     from app.services import bot_access_delivery
 
     monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
-    monkeypatch.setattr(bot_access_delivery, "queue_master_access", lambda changes: None)
+    queued = []
+    monkeypatch.setattr(bot_access_delivery, "queue_master_access", queued.extend)
     bot_access_delivery.record_user_access(db, user)
     db.commit()
     debts = db.query(BotAccessRevocation).filter_by(node_id=102, user_id=user.id)
@@ -2822,3 +2823,4 @@ def test_quota_reset_replaces_pending_removal_for_offline_node(db, monkeypatch):
     crud.reset_user_data_usage(db, user)
     assert user.status == UserStatus.active
     assert debts.one().id != previous
+    assert [change.user_id for change in queued] == [user.id]

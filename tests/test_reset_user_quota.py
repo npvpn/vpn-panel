@@ -28,13 +28,10 @@ def test_monthly_reset_restores_only_valid_limited_users(monkeypatch, days, expi
 
     monkeypatch.setattr(job.crud, "reset_user_data_usage", reset)
     operations = MagicMock()
-    monkeypatch.setattr(job.xray, "operations", operations, raising=False)
+    monkeypatch.setattr(job, "xray", SimpleNamespace(operations=operations), raising=False)
     job.reset_user_data_usage()
-    if restore:
-        operations.add_user.assert_called_once_with(user)
-    else:
-        operations.add_user.assert_not_called()
-        assert user.status == UserStatus.limited
+    operations.add_user.assert_not_called()
+    assert user.status == (UserStatus.active if restore else UserStatus.limited)
 
 
 def test_disabled_during_batch_is_not_reactivated(monkeypatch):

@@ -1,7 +1,7 @@
 import time
 from datetime import datetime
 
-from app import logger, scheduler, xray
+from app import logger, scheduler
 from app.db import GetDB, crud, get_users
 from app.models.user import UserDataLimitResetStrategy, UserStatus
 
@@ -44,10 +44,7 @@ def reset_user_data_usage():
             ):
                 db.rollback()
                 continue
-            was_limited = user.status == UserStatus.limited
             crud.reset_user_data_usage(db, user)
-            if was_limited and user.status == UserStatus.active:
-                xray.operations.add_user(user)
 
             logger.info(f'User data usage reset for User "{user.username}"')
 
