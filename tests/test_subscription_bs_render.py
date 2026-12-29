@@ -1126,6 +1126,8 @@ def test_disabled_profile_does_not_inherit_file_endpoints(sub_user, monkeypatch,
     monkeypatch.setattr(panel_config, "USE_CUSTOM_JSON_DEFAULT", True)
     template = {"outbounds": [{"tag": "operator", "settings": {"address": "operator.example.com"}}]}
     monkeypatch.setattr(V2rayJsonConfig, "_file_template", lambda _self: template)
+    active = share.generate_subscription(user=sub_user, config_format=config_format, as_base64=False, reverse=False)
+    assert "operator.example.com" in active
     payload = share.generate_subscription(
         user=sub_user, config_format=config_format, as_base64=False, reverse=False, disabled=True
     )

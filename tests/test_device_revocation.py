@@ -772,12 +772,21 @@ def test_preserve_disabled_updates_future_expiry_without_enabling(db):
     from app.models.user import UserModify, UserStatus, UserStatusModify
 
     owner = db.query(User).filter_by(username="owner").one()
+    owner.subscription_token = "original-key"
+    db.commit()
+    owner_id = owner.id
     crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
     until = int((datetime.utcnow() + timedelta(days=30)).timestamp())
-    crud.update_user(db, owner, UserModify(status=UserStatusModify.active, expire=until, preserve_disabled=True))
-    assert owner.status == UserStatus.disabled
-    assert owner.expire == until
-    assert _device(db).status == "disabled"
+    for _ in range(2):
+        crud.update_user(db, owner, UserModify(status=UserStatusModify.active, expire=until, preserve_disabled=True))
+        db.expire_all()
+        saved = db.query(User).filter_by(username="owner").one()
+        assert saved.id == owner_id
+        assert saved.subscription_token == "original-key"
+        assert saved.sub_revoked_at is None
+        assert saved.status == UserStatus.disabled
+        assert saved.expire == until
+        assert _device(db).status == "disabled"
 
 
 def test_create_device_is_rejected_when_owner_disabled(db):
