@@ -166,7 +166,7 @@ def _batch_sync_users(user_ids: list, op_id: str):
 @router.post("/user", response_model=UserResponse, responses={400: responses._400, 409: responses._409})
 def add_user(
     new_user: UserCreate,
-    bg: BackgroundTasks,
+    _bg: BackgroundTasks,
     request: Request,
     db: Session = Depends(get_db),
     admin: Admin = Depends(Admin.get_current),
@@ -199,7 +199,19 @@ def add_user(
 
     try:
         _t0 = time.monotonic()
-        dbuser = crud.create_user(db, new_user, admin=crud.get_admin(db, admin.username))
+        from app.services import bot_access_delivery
+
+        dbuser = crud.create_user(db, new_user, admin=crud.get_admin(db, admin.username), commit=False)
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
+        try:
+            db.commit()
+        finally:
+            try:
+                bot_access_delivery.queue_master_access([change])
+            finally:
+                bot_access_delivery.schedule_ready_nodes()
+        db.refresh(dbuser)
         _dur_ms = int((time.monotonic() - _t0) * 1000)
         if _dur_ms >= 500:
             logger.warning(
@@ -215,7 +227,6 @@ def add_user(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(err))
 
-    bg.add_task(xray.operations.add_user, dbuser=dbuser)
     user = UserResponse.model_validate(dbuser)
     report.user_created(user=user, user_id=dbuser.id, by=admin, user_admin=dbuser.admin)
     logger.info(f'New user "{dbuser.username}" added')

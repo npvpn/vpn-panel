@@ -830,14 +830,10 @@ get alternativeApps() {
             <section class="state-card">
               <h3 class="tariff-card__title">Трафик исчерпан</h3>
               <p>Использовано {{ "%.1f"|format(user.used_traffic / 1073741824) }} из {{ "%.1f"|format(user.data_limit / 1073741824) }} ГиБ. VPN приостановлен.</p>
-              {% if user.data_limit_reset_strategy == "month" %}
-                <p>Лимит обновляется каждые 30 дней, пока подписка действует.</p>
+              {% if next_quota_reset_at %}
+                <p>Плановая дата сброса лимита: {{ next_quota_reset_at.strftime("%d.%m.%Y") }} (UTC).</p>
               {% endif %}
-              {% if pay_url or web_url or bot_url %}
-                <p>Чтобы продолжить пользоваться VPN, оплатите подписку.</p>
-                {{ main_action("expired") }}
-                {% if pay_url and (web_url or bot_url) %}{{ main_action("cabinet") }}{% endif %}
-              {% endif %}
+              {{ main_action("cabinet") }}
             </section>
           {% endif %}
           {% macro info_card(kind) %}

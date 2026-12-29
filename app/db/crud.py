@@ -1122,6 +1122,11 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
+class PanelOwnerMismatch(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Panel user owner mismatch")
+
+
 def update_user(
     db: Session,
     dbuser: User,
@@ -1144,6 +1149,20 @@ def update_user(
     """
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
+
+    if modify.expected_bot_username is not None:
+        # The path identifies the profile, not its owner. Never bind a legacy
+        # or foreign profile as a side effect of a status update.
+        db.refresh(dbuser, with_for_update=True)
+        expected = _normalize_bot_username(modify.expected_bot_username)
+        if (
+            not expected
+            or dbuser.bot_id is None
+            or not db.query(Bot.id).filter(Bot.id == dbuser.bot_id, Bot.username == expected).with_for_update().first()
+        ):
+            raise PanelOwnerMismatch()
+        if modify.bot_username is not None and _normalize_bot_username(modify.bot_username) != expected:
+            raise PanelOwnerMismatch()
 
     # A reset also reconciles old accounts when there are no configured proxies left.
     previous_status = dbuser.status
@@ -1194,6 +1213,10 @@ def update_user(
 
             else:
                 dbuser.status = UserStatus.limited
+
+    elif dbuser.status == UserStatus.active and dbuser.data_limit and dbuser.used_traffic >= dbuser.data_limit:
+        # A status-only unban must not bypass a manually assigned quota.
+        dbuser.status = UserStatus.limited
 
     if modify.device_limit is not None:
         dbuser.device_limit = modify.device_limit or None
@@ -1702,7 +1725,6 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     db.add(usage_log)
 
     dbuser.used_traffic = 0
-    dbuser.node_usages.clear()
     # Сбрасываем агрегатный БС-счётчик: иначе после reset usages юзер остаётся
     # над лимитом и review_bs_nodes держит его заблокированным. Блок (node_user_blocks)
     # снимет сама джоба на следующем тике (≤ JOB_REVIEW_BS_NODES_INTERVAL), заодно
@@ -1759,7 +1781,6 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     )
     db.add(usage_log)
 
-    dbuser.node_usages.clear()
     dbuser.status = UserStatus.active.value
 
     dbuser.data_limit = dbuser.next_plan.data_limit + (
@@ -1887,7 +1908,8 @@ def reset_all_users_data_usage(db: Session, admin: Admin | None = None):
         if dbuser.status not in [UserStatus.on_hold, UserStatus.expired, UserStatus.disabled]:
             dbuser.status = UserStatus.active
         dbuser.usage_logs.clear()
-        dbuser.node_usages.clear()
+        # Массовый сброс начинает новый период, не меняя обнулённую сумму истории.
+        db.add(UserUsageResetLogs(user=dbuser, used_traffic_at_reset=0))
         if dbuser.next_plan:
             db.delete(dbuser.next_plan)
             dbuser.next_plan = None

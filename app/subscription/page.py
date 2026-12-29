@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from app.db import Session, crud
@@ -29,6 +30,17 @@ def resolve_pay_url(bot_settings: dict) -> str:
     return value
 
 
+def next_quota_reset_at(user) -> datetime | None:
+    """Плановая дата сброса в UTC, если она наступит до окончания подписки."""
+    days = {"day": 1, "week": 7, "month": 30, "year": 365}.get(user.data_limit_reset_strategy)
+    if days is None or not user.last_traffic_reset_time:
+        return None
+    reset_at = user.last_traffic_reset_time + timedelta(days=days)
+    if user.expire and reset_at.replace(tzinfo=UTC).timestamp() >= user.expire:
+        return None
+    return reset_at
+
+
 def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked: bool = False) -> dict:
     """Контекст jinja-шаблона страницы подписки (HTML-ветка)."""
     bot_settings = resolve_bot_settings(dbuser)
@@ -53,6 +65,7 @@ def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked:
         page_devices = devices
     return {
         "user": page_user,
+        "next_quota_reset_at": next_quota_reset_at(dbuser) if not revoked and dbuser.status == "limited" else None,
         "devices": page_devices,
         "devices_json": serialized_devices,
         "token": token,

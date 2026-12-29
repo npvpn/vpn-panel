@@ -2851,3 +2851,93 @@ def test_admin_put_queues_current_access_without_background_snapshot(db, monkeyp
     bg = BackgroundTasks()
     router.reset_user_data_usage(bg, db, user, None)
     assert all(task.func != operations.add_user for task in bg.tasks)
+
+
+@pytest.mark.parametrize("owner", ["bot_b", None])
+def test_panel_mutation_rejects_wrong_or_unconfirmed_owner(db, owner):
+    from app.models.user import UserModify
+
+    user = db.query(User).filter_by(username="foreign_user").one()
+    user.username = "42_1"
+    if not owner:
+        user.bot = None
+    db.commit()
+    with pytest.raises(ValueError, match="owner"):
+        crud.update_user(db, user, UserModify(status="disabled", expected_bot_username="bot_a"))
+    db.rollback()
+    assert user.status == UserStatus.active
+
+
+@pytest.mark.usefixtures("client")
+def test_delayed_admin_create_cannot_restore_banned_master(db, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from fastapi import BackgroundTasks
+
+    from app.models.user import UserCreate, UserModify
+    from app.services import bot_access_delivery as delivery
+
+    monkeypatch.setitem(sys.modules, "app.utils.report", MagicMock())
+    spec = importlib.util.spec_from_file_location("admin_create_router", _ROOT / "app/routers/user.py")
+    router = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(router)
+    monkeypatch.setattr(router.UserResponse, "model_validate", lambda value: value)
+    monkeypatch.setattr(crud, "get_admin", lambda *_: None)
+    pending = []
+    monkeypatch.setattr(delivery, "queue_master_access", pending.extend)
+    monkeypatch.setattr(delivery, "schedule_ready_nodes", lambda: None)
+    bg = BackgroundTasks()
+    user = router.add_user(
+        UserCreate.model_validate(_create_payload(bot_username="bot_b", inbounds={"vless": ["default-vless"]})),
+        bg,
+        None,
+        db,
+        SimpleNamespace(username="admin"),
+    )
+    assert not bg.tasks
+    assert len(pending) == 1
+    assert user.inbounds.get("vless") and user.status == UserStatus.active, (user.inbounds, user.status, user.proxies)
+    account = operations.user_projection(user).accounts["default-vless"]
+    crud.update_user(db, user, UserModify(status="disabled", expected_bot_username="bot_b"))
+    assert len(pending) == 2
+    key = ("default-vless", account.email)
+    xray.api.users[key] = account
+    for change in reversed(pending):
+        bot_access.project_user_access(
+            change.bot_id,
+            change.user_id,
+            lambda: nullcontext(db),
+            reconcile_owner=True,
+            targets_only={("master", "default-vless")},
+            email=change.email,
+        )
+        assert key not in xray.api.users
+
+
+@pytest.mark.parametrize(
+    "quota,expected", [(10, UserStatus.limited), (0, UserStatus.active), (None, UserStatus.limited)]
+)
+def test_extension_preserves_usage_and_only_restores_when_entitled(db, monkeypatch, quota, expected):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.user import UserModify
+    from app.services import bot_access_delivery as delivery
+
+    monkeypatch.setattr(delivery, "queue_master_access", lambda _: None)
+    monkeypatch.setattr(delivery, "schedule_ready_nodes", lambda: None)
+    user = db.query(User).filter_by(username="foreign_user").one()
+    user.data_limit = user.used_traffic = 10 * 2**30
+    user.status = UserStatus.limited
+    user.data_limit_reset_strategy = "month"
+    db.commit()
+    reset = user.last_traffic_reset_time
+    end = int((datetime.now(UTC) + timedelta(days=60)).timestamp())
+    modify = UserModify(
+        status="active",
+        expire=end,
+        data_limit=quota * 2**30 if quota is not None else None,
+        expected_bot_username="bot_b",
+    )
+    crud.update_user(db, user, modify)
+    assert user.used_traffic == 10 * 2**30 and user.status == expected
+    assert user.expire == end and user.last_traffic_reset_time == reset
