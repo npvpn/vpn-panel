@@ -259,6 +259,7 @@ class User(Base):
     subscription_token = Column(String(256), nullable=True, default=None)
     subscription_url_prefix_override: Mapped[str | None] = mapped_column(String(512))
     subscription_bot_transfer_id: Mapped[str | None] = mapped_column(String(36))
+    device_merge_target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mass_disable_operation: Mapped[str | None] = mapped_column(String(36), index=True)
     mass_disable_started_at: Mapped[datetime | None] = mapped_column(DateTime)
     mass_disable_previous_status: Mapped[str | None] = mapped_column(String(16))

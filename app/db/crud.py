@@ -1147,6 +1147,8 @@ def update_user(
         dbuser.mass_disable_operation = None
         dbuser.mass_disable_started_at = None
         dbuser.mass_disable_previous_status = None
+        if was_disabled and requested_status != UserStatus.disabled:
+            dbuser.device_merge_target_id = None
 
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
@@ -1986,7 +1988,8 @@ def activate_all_disabled_users(db: Session, admin: Admin | None = None):
     if admin:
         db.query(Admin).filter(Admin.id == admin.id).with_for_update().one()
     operation_query = db.query(MassDisableOperation).filter(
-        MassDisableOperation.admin_id == (admin.id if admin else None)
+        MassDisableOperation.admin_id == (admin.id if admin else None),
+        MassDisableOperation.completed.is_(False),
     )
     latest = (
         operation_query.order_by(MassDisableOperation.created_at.desc(), MassDisableOperation.id.desc())

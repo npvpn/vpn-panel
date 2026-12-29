@@ -15,11 +15,18 @@ class DeviceMergeForbidden(Exception):
     """Requested users do not belong to the supplied bot."""
 
 
+class DeviceMergeDisabled(Exception):
+    def __init__(self, target=None):
+        self.target = target
+
+
 class DeviceMergeAmbiguous(Exception):
     """Both users have a device without a reliable hardware identifier."""
 
 
-def merge_devices(db: Session, *, bot_username: str, source_username: str, target_username: str) -> User:
+def merge_devices(
+    db: Session, *, bot_username: str, source_username: str, target_username: str, moving_owner: bool = False
+) -> User:
     """Copy current bindings and disable the source in one transaction.
 
     Locks both owners in ID order, then their devices. Repeating the operation
@@ -43,6 +50,8 @@ def merge_devices(db: Session, *, bot_username: str, source_username: str, targe
     if source.bot_id != bot.id or target.bot_id != bot.id:
         raise DeviceMergeForbidden
     if source.id == target.id:
+        if source.status == UserStatus.disabled:
+            raise DeviceMergeDisabled()
         return source
 
     devices = (
@@ -53,13 +62,14 @@ def merge_devices(db: Session, *, bot_username: str, source_username: str, targe
         .all()
     )
     if source.status == UserStatus.disabled:
-        # A previous invocation already copied the bindings. Repair legacy
-        # source rows if needed, but do not touch the target again.
-        if any(device.user_id == source.id and device.status in ("active", "limited") for device in devices):
-            crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
+        if source.device_merge_target_id == target.id:
+            return source
+        if moving_owner and source.device_merge_target_id is None:
+            crud.update_user(db, target, UserModify(status=UserStatusModify.disabled), commit=False)
             db.commit()
-            db.refresh(source)
-        return source
+            db.refresh(target)
+            raise DeviceMergeDisabled(target)
+        raise DeviceMergeDisabled()
 
     target_hwids = {device.hwid for device in devices if device.user_id == target.id}
     if crud.UNKNOWN_DEVICE_HWID in target_hwids and any(
@@ -91,6 +101,7 @@ def merge_devices(db: Session, *, bot_username: str, source_username: str, targe
     db.flush()
     crud.reconcile_disabled_user_devices(db, target, was_disabled=True)
     crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
+    source.device_merge_target_id = target.id
     db.commit()
     db.refresh(source)
     return source

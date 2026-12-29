@@ -310,3 +310,73 @@ def test_upgrade_batches_recheck_owner_status_and_lock_owners():
         rows = conn.execute(text("SELECT status, last_seen FROM user_devices ORDER BY id")).all()
         assert rows == [("active", "old"), ("disabled", "old"), ("disabled", "old")]
         assert len(selectors) >= 3
+
+
+def test_independent_disabled_source_blocks_new_target(db):
+    from app.db.models import User
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import DeviceMergeDisabled, merge_devices
+
+    source = db.query(User).filter_by(username="source").one()
+    target = db.query(User).filter_by(username="target").one()
+    source.status = UserStatus.disabled
+    db.commit()
+    with pytest.raises(DeviceMergeDisabled):
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert target.status == UserStatus.active
+    with pytest.raises(DeviceMergeDisabled) as failure:
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target", moving_owner=True)
+    assert failure.value.target.id == target.id
+    assert target.status == UserStatus.disabled
+
+
+def test_completed_merge_rejects_another_target(db):
+    from app.db.models import User
+    from app.services.user_device_merge import DeviceMergeDisabled, merge_devices
+
+    source = db.query(User).filter_by(username="source").one()
+    other = User(username="other", bot=source.bot)
+    db.add(other)
+    db.commit()
+    merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    with pytest.raises(DeviceMergeDisabled):
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="other")
+
+
+def test_owner_move_conflict_schedules_target_removal(db, monkeypatch):
+    import asyncio
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fastapi import BackgroundTasks
+
+    from app import xray
+    from app.db.models import User
+    from app.models.user import UserStatus
+
+    source = db.query(User).filter_by(username="source").one()
+    target = db.query(User).filter_by(username="target").one()
+    source.status = UserStatus.disabled
+    db.commit()
+    path = Path(__file__).resolve().parents[1] / "app/routers/user_device_merge.py"
+    spec = importlib.util.spec_from_file_location("disabled_merge_router", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    removed = []
+    monkeypatch.setattr(
+        xray, "operations", SimpleNamespace(remove_user=lambda dbuser: removed.append(dbuser.username)), raising=False
+    )
+    bg = BackgroundTasks()
+    response = module.merge_user_devices(
+        module.DeviceMergeRequest(
+            bot_username="mybot", source_username="source", target_username="target", moving_owner=True
+        ),
+        bg,
+        db,
+        SimpleNamespace(),
+    )
+    assert response.status_code == 409
+    asyncio.run(bg())
+    assert removed == ["target"]
+    assert target.status == UserStatus.disabled

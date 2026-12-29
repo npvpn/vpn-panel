@@ -109,6 +109,7 @@ def upgrade() -> None:
         sa.Column("completed", sa.Boolean(), nullable=False, server_default=sa.text("0")),
     )
     op.create_index("ix_mass_disable_operations_admin_id", "mass_disable_operations", ["admin_id"])
+    op.add_column("users", sa.Column("device_merge_target_id", sa.Integer(), nullable=True))
     op.add_column("users", sa.Column("mass_disable_operation", sa.String(36), nullable=True))
     op.add_column("users", sa.Column("mass_disable_started_at", sa.DateTime(), nullable=True))
     op.add_column("users", sa.Column("mass_disable_previous_status", sa.String(16), nullable=True))
@@ -122,5 +123,6 @@ def downgrade() -> None:
     op.drop_column("users", "mass_disable_previous_status")
     op.drop_column("users", "mass_disable_started_at")
     op.drop_column("users", "mass_disable_operation")
+    op.drop_column("users", "device_merge_target_id")
     op.drop_index("ix_mass_disable_operations_admin_id", table_name="mass_disable_operations")
     op.drop_table("mass_disable_operations")

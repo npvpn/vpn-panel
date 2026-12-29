@@ -947,3 +947,24 @@ def test_traffic_reset_reloads_user_disabled_after_initial_read(db):
     assert owner.status == UserStatus.limited
     crud.reset_user_data_usage(db, owner)
     assert owner.status == UserStatus.disabled
+
+
+def test_mass_enable_selects_incomplete_operation_when_timestamps_match(db):
+    from app.db import crud
+    from app.db.models import MassDisableOperation, User
+    from app.models.user import UserStatus
+
+    owner = db.query(User).filter_by(username="owner").one()
+    stamp = datetime(2026, 1, 1)
+    db.add_all(
+        [
+            MassDisableOperation(id="z", created_at=stamp, completed=True),
+            MassDisableOperation(id="a", created_at=stamp, completed=False),
+        ]
+    )
+    owner.status = UserStatus.disabled
+    owner.mass_disable_operation = "a"
+    owner.mass_disable_previous_status = "active"
+    db.commit()
+    crud.activate_all_disabled_users(db)
+    assert owner.status == UserStatus.active
