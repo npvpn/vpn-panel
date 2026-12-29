@@ -372,3 +372,25 @@ def test_link_reset_and_rebind_immediately_before_active_device_lock(mysql_engin
     assert attempts == (2 if deadlock_once else 1)
     with Session(mysql_engine) as verify:
         assert verify.query(UserDevice).one().device_model == "new client"
+
+
+def test_disabled_device_migration_round_trip(mysql_engine):
+    """MySQL сохраняет индекс внешнего ключа до удаления таблицы операций."""
+    import runpy
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    migration = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "app/db/migrations/versions/2704abcd0001_disabled_devices.py")
+    )
+    seen = datetime(2026, 1, 1)
+    with Session(mysql_engine) as db:
+        db.add(UserDevice(user_id=1, hwid="old", status="disabled", last_seen=seen))
+        db.execute(text("UPDATE users SET status = 'disabled' WHERE id = 1"))
+        db.commit()
+    with mysql_engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        for action, expected in (("downgrade", "active"), ("upgrade", "disabled")):
+            migration[action]()
+            assert conn.execute(text("SELECT status, last_seen FROM user_devices")).one() == (expected, seen)

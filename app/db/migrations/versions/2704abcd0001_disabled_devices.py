@@ -124,5 +124,5 @@ def downgrade() -> None:
     op.drop_column("users", "mass_disable_started_at")
     op.drop_column("users", "mass_disable_operation")
     op.drop_column("users", "device_merge_target_id")
-    op.drop_index("ix_mass_disable_operations_admin_id", table_name="mass_disable_operations")
+    # MySQL needs the admin_id index until the foreign key is dropped with the table.
     op.drop_table("mass_disable_operations")
