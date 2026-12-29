@@ -1,0 +1,96 @@
+"""Transfer current device bindings while preserving both panel users."""
+
+from sqlalchemy.orm import Session
+
+from app.db import crud
+from app.db.models import User, UserDevice
+from app.models.user import UserModify, UserStatus, UserStatusModify
+
+
+class DeviceMergeNotFound(Exception):
+    """One of the requested panel users does not exist."""
+
+
+class DeviceMergeForbidden(Exception):
+    """Requested users do not belong to the supplied bot."""
+
+
+class DeviceMergeAmbiguous(Exception):
+    """Both users have a device without a reliable hardware identifier."""
+
+
+def merge_devices(db: Session, *, bot_username: str, source_username: str, target_username: str) -> User:
+    """Copy current bindings and disable the source in one transaction.
+
+    Locks both owners in ID order, then their devices. Repeating the operation
+    never reactivates detached/revoked target devices or duplicates a HWID.
+    """
+    bot = crud.get_bot(db, bot_username)
+    if bot is None:
+        raise DeviceMergeForbidden
+    users = (
+        db.query(User)
+        .filter(User.username.in_((source_username, target_username)))
+        .order_by(User.id)
+        .with_for_update()
+        .all()
+    )
+    by_username = {str(user.username).casefold(): user for user in users}
+    source = by_username.get(source_username.casefold())
+    target = by_username.get(target_username.casefold())
+    if source is None or target is None:
+        raise DeviceMergeNotFound
+    if source.bot_id != bot.id or target.bot_id != bot.id:
+        raise DeviceMergeForbidden
+    if source.id == target.id:
+        return source
+
+    devices = (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id.in_((source.id, target.id)))
+        .order_by(UserDevice.user_id, UserDevice.id)
+        .with_for_update()
+        .all()
+    )
+    if source.status == UserStatus.disabled:
+        # A previous invocation already copied the bindings. Repair legacy
+        # source rows if needed, but do not touch the target again.
+        if any(device.user_id == source.id and device.status in ("active", "limited") for device in devices):
+            crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
+            db.commit()
+            db.refresh(source)
+        return source
+
+    target_hwids = {device.hwid for device in devices if device.user_id == target.id}
+    if crud.UNKNOWN_DEVICE_HWID in target_hwids and any(
+        device.user_id == source.id
+        and device.status in ("active", "limited")
+        and device.hwid == crud.UNKNOWN_DEVICE_HWID
+        for device in devices
+    ):
+        raise DeviceMergeAmbiguous
+    for device in devices:
+        if device.user_id != source.id or device.status not in ("active", "limited") or device.hwid in target_hwids:
+            continue
+        db.add(
+            UserDevice(
+                user_id=target.id,
+                hwid=device.hwid,
+                device_os=device.device_os,
+                ver_os=device.ver_os,
+                device_model=device.device_model,
+                user_agent=device.user_agent,
+                last_ip=device.last_ip,
+                status="disabled" if target.status == UserStatus.disabled else device.status,
+                first_seen=device.first_seen,
+                linked_at=device.linked_at,
+                last_seen=device.last_seen,
+            )
+        )
+        target_hwids.add(device.hwid)
+    db.flush()
+    crud.reconcile_disabled_user_devices(db, target, was_disabled=True)
+    crud.update_user(db, source, UserModify(status=UserStatusModify.disabled), commit=False)
+    db.commit()
+    db.refresh(source)
+    return source

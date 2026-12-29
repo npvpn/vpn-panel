@@ -286,6 +286,7 @@
   "userDialog.devicesEmpty": "هیچ دستگاهی یافت نشد",
   "userDialog.devicesClose": "بستن",
   "userDialog.showDeviceHistory": "نمایش تاریخچه",
+  "userDialog.deviceStatus.disabled": "اشتراک غیرفعال است",
   "userDialog.deviceStatus.active": "فعال",
   "userDialog.deviceStatus.limited": "محدود",
   "userDialog.deviceStatus.unlinked": "جدا شده",

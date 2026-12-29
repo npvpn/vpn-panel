@@ -311,6 +311,7 @@ class BotAccessUserModify(BaseModel):
     expire: int | None = Field(default=None, ge=0)
     device_limit: int | None = Field(default=None, ge=0, le=2_147_483_647)
     status: Literal["active", "disabled"] | None = None
+    preserve_disabled: bool = False
     model_config = ConfigDict(extra="forbid")
 
 

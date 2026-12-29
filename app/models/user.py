@@ -224,6 +224,7 @@ class UserCreate(User):
 
 class UserModify(User):
     status: UserStatusModify = None
+    preserve_disabled: bool = False
     data_limit_reset_strategy: UserDataLimitResetStrategy = None
     bs_extra: int | None = Field(
         default=None,

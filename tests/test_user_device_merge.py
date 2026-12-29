@@ -1,0 +1,228 @@
+"""Перенос привязок устройств при объединении аккаунтов."""
+
+import sys
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    share = MagicMock()
+    share.__name__ = "app.subscription.share"
+    monkeypatch.setitem(sys.modules, "app.subscription.share", share)
+    monkeypatch.setitem(sys.modules, "app.utils.report", MagicMock())
+    from app.db.base import Base
+    from app.db.models import Bot, User, UserDevice
+    from app.subscription import bot_settings
+
+    monkeypatch.setattr(bot_settings, "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": True})
+    engine = create_engine(f"sqlite:///{tmp_path / 'merge.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with Session(engine, autoflush=False) as session:
+        bot = Bot(username="mybot")
+        source = User(username="source", bot=bot, device_limit=2)
+        target = User(username="target", bot=bot, device_limit=1)
+        now = datetime(2026, 1, 1)
+        session.add_all(
+            [
+                UserDevice(user=source, hwid="phone", status="active", first_seen=now, linked_at=now, last_seen=now),
+                UserDevice(
+                    user=source, hwid="tablet", status="limited", first_seen=now + timedelta(minutes=1), last_seen=now
+                ),
+                UserDevice(user=source, hwid="retired", status="unlinked", first_seen=now, last_seen=now),
+                UserDevice(
+                    user=target, hwid="laptop", status="active", first_seen=now + timedelta(minutes=2), last_seen=now
+                ),
+                UserDevice(user=target, hwid="tablet", status="revoked", first_seen=now, last_seen=now),
+            ]
+        )
+        session.commit()
+        yield session
+    engine.dispose()
+
+
+def test_merge_keeps_history_does_not_restore_revoked_and_is_idempotent(db):
+    """Копируются только привязки, совпадение с revoked остаётся revoked."""
+    from app.db.models import User, UserDevice
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import merge_devices
+
+    first = merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert first.username == "source" and first.status == UserStatus.disabled
+    source = db.query(User).filter_by(username="source").one()
+    target = db.query(User).filter_by(username="target").one()
+    src = {d.hwid: d.status for d in db.query(UserDevice).filter_by(user_id=source.id)}
+    dst = {d.hwid: d.status for d in db.query(UserDevice).filter_by(user_id=target.id)}
+    assert src == {"phone": "disabled", "tablet": "disabled", "retired": "unlinked"}
+    assert dst == {"phone": "active", "tablet": "revoked", "laptop": "limited"}
+    merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert db.query(UserDevice).filter_by(user_id=target.id).count() == 3
+
+
+def test_merge_rejects_cross_bot_without_changes(db):
+    """Чужой бот не может переносить устройства."""
+    from app.db.models import User
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import DeviceMergeForbidden, merge_devices
+
+    with pytest.raises(DeviceMergeForbidden):
+        merge_devices(db, bot_username="other", source_username="source", target_username="target")
+    assert db.query(User).filter_by(username="source").one().status == UserStatus.active
+
+
+def test_merge_keeps_target_disabled_and_device_history(db):
+    """Выключенная целевая подписка не получает работающих привязок."""
+    from app.db.models import User, UserDevice
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import merge_devices
+
+    target = db.query(User).filter_by(username="target").one()
+    target.status = UserStatus.disabled
+    db.commit()
+    merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert target.status == UserStatus.disabled
+    devices = {d.hwid: d for d in db.query(UserDevice).filter_by(user_id=target.id)}
+    assert devices["phone"].status == devices["laptop"].status == "disabled"
+    assert devices["tablet"].status == "revoked"
+    assert devices["phone"].last_seen == datetime(2026, 1, 1)
+
+
+def test_merge_same_user_is_noop_and_missing_source_is_not_found(db):
+    """Одинаковый пользователь сохраняет доступ, отсутствующий — 404."""
+    from app.db.models import User
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import DeviceMergeNotFound, merge_devices
+
+    merge_devices(db, bot_username="mybot", source_username="source", target_username="SOURCE")
+    assert db.query(User).filter_by(username="source").one().status == UserStatus.active
+    with pytest.raises(DeviceMergeNotFound):
+        merge_devices(db, bot_username="mybot", source_username="missing", target_username="target")
+
+
+def test_merge_route_checks_sudo_and_schedules_xray_removal(db, monkeypatch):
+    """Только суперпользователь может вызвать маршрут; ответ подтверждает перенос."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import event
+
+    from app import xray
+    from app.db import get_db
+    from app.db.models import UserDevice
+    from app.models.admin import Admin
+
+    path = Path(__file__).resolve().parents[1] / "app/routers/user_device_merge.py"
+    spec = importlib.util.spec_from_file_location("user_device_merge_test_router", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    app = FastAPI()
+    app.include_router(module.router)
+    app.dependency_overrides[get_db] = lambda: db
+    requests = []
+    monkeypatch.setattr(
+        xray, "operations", SimpleNamespace(remove_user=lambda dbuser: requests.append(dbuser.username)), raising=False
+    )
+    payload = {"bot_username": "mybot", "source_username": "source", "target_username": "target"}
+    with TestClient(app) as client:
+        assert client.post("/api/users/merge-devices", json=payload).status_code == 401
+        monkeypatch.setattr(Admin, "get_admin", lambda token, db: SimpleNamespace(is_sudo=False))
+        assert (
+            client.post("/api/users/merge-devices", json=payload, headers={"Authorization": "Bearer token"}).status_code
+            == 403
+        )
+        app.dependency_overrides[Admin.check_sudo_admin] = lambda: SimpleNamespace(is_sudo=True)
+        response = client.post("/api/users/merge-devices", json=payload)
+        before = [(d.id, d.status, d.last_seen) for d in db.query(UserDevice).order_by(UserDevice.id)]
+        statements = []
+
+        def log_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement.lower())
+
+        event.listen(db.bind, "before_cursor_execute", log_statement)
+        repeated = client.post("/api/users/merge-devices", json=payload)
+        event.remove(db.bind, "before_cursor_execute", log_statement)
+        after = [(d.id, d.status, d.last_seen) for d in db.query(UserDevice).order_by(UserDevice.id)]
+    assert response.status_code == repeated.status_code == 200 and response.json() == {"merged": True}
+    assert requests == ["source", "source"]
+    assert before == after
+    assert not any(statement.lstrip().startswith("update user_devices") for statement in statements)
+
+
+def test_upgrade_marks_only_disabled_users_devices_and_preserves_last_seen():
+    """Миграция переносит старые привязки без изменения истории."""
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+
+    path = Path(__file__).resolve().parents[1] / "app/db/migrations/versions/2704abcd0001_disabled_devices.py"
+    spec = importlib.util.spec_from_file_location("disabled_devices_migration", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE admins (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT NOT NULL)"))
+        conn.execute(
+            text("CREATE TABLE user_devices (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, last_seen TEXT)")
+        )
+        conn.execute(text("INSERT INTO users VALUES (1, 'disabled'), (2, 'active')"))
+        conn.execute(
+            text(
+                "INSERT INTO user_devices VALUES (1,1,'active','old'), (2,1,'limited','old'), (3,1,'revoked','old'), (4,1,'unlinked','old'), (5,2,'active','old')"
+            )
+        )
+        migration.op = Operations(MigrationContext.configure(conn))
+        migration.upgrade()
+        rows = conn.execute(text("SELECT status, last_seen FROM user_devices ORDER BY id")).all()
+        assert rows == [
+            ("disabled", "old"),
+            ("disabled", "old"),
+            ("revoked", "old"),
+            ("unlinked", "old"),
+            ("active", "old"),
+        ]
+
+
+def test_ambiguous_unknown_hwid_rejects_merge_without_disabling_source(db):
+    """Две записи без HWID нельзя объединить автоматически."""
+    from app.db import crud
+    from app.db.models import User, UserDevice
+    from app.models.user import UserStatus
+    from app.services.user_device_merge import DeviceMergeAmbiguous, merge_devices
+
+    source = db.query(User).filter_by(username="source").one()
+    target = db.query(User).filter_by(username="target").one()
+    now = datetime(2026, 1, 1)
+    db.add_all(
+        [
+            UserDevice(user=source, hwid=crud.UNKNOWN_DEVICE_HWID, user_agent="App/1", first_seen=now, last_seen=now),
+            UserDevice(user=target, hwid=crud.UNKNOWN_DEVICE_HWID, user_agent="App/1", first_seen=now, last_seen=now),
+        ]
+    )
+    db.commit()
+    with pytest.raises(DeviceMergeAmbiguous):
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+    assert source.status == UserStatus.active
+    assert db.query(UserDevice).filter_by(user_id=target.id).count() == 3
+
+
+def test_merge_rejects_target_of_other_bot(db):
+    """Нельзя объединить устройства пользователей разных ботов."""
+    from app.db.models import Bot, User
+    from app.services.user_device_merge import DeviceMergeForbidden, merge_devices
+
+    target = db.query(User).filter_by(username="target").one()
+    target.bot = Bot(username="another")
+    db.commit()
+    with pytest.raises(DeviceMergeForbidden):
+        merge_devices(db, bot_username="mybot", source_username="source", target_username="target")

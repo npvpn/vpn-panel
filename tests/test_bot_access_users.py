@@ -1182,7 +1182,7 @@ def test_projection_failure_preserves_mutation_and_updates_other_nodes(
     if mutation == "revoke":
         assert response.json()["subscription_url"] != old_token
     if mutation != "create":
-        expected_status = "revoked" if mutation == "revoke" else "active"
+        expected_status = "revoked" if mutation == "revoke" else "disabled" if mutation == "disable" else "active"
         assert db.query(UserDevice).filter_by(user_id=own.id).one().status == expected_status
     assert offline.users == excluded.users == {}
     assert "[bot_access.projection] failed" in caplog.text

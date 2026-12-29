@@ -277,6 +277,8 @@ def add_user_device(
     hard_mode = bool(resolve_bot_settings(cast(DBUser, dbuser)).get("sub_device_limit_hard_mode"))
     try:
         return crud.create_user_device(db, dbuser, device, hard_mode=hard_mode)
+    except crud.SubscriptionDisabled as error:
+        raise HTTPException(status_code=403, detail="Subscription disabled") from error
     except crud.UserDeviceLimitReachedError as error:
         raise HTTPException(status_code=403, detail="Device limit reached") from error
     except crud.UserDeviceAlreadyExistsError as error:

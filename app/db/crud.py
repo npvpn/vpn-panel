@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from threading import Lock
 from typing import Any, Literal, NamedTuple, TypeVar, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -28,6 +28,7 @@ from app.db.models import (
     GlobalSetting,
     HostCompositionSnapshot,
     ManagedSetting,
+    MassDisableOperation,
     NextPlan,
     Node,
     NodeUsage,
@@ -1136,6 +1137,17 @@ def update_user(
     Returns:
         User: The updated user object.
     """
+    if modify.status is not None or modify.preserve_disabled:
+        _lock_device_owner(db, dbuser)
+    was_disabled = dbuser.status == UserStatus.disabled
+    requested_status = modify.status
+    if modify.preserve_disabled and was_disabled and requested_status == UserStatus.active:
+        requested_status = None
+    if requested_status is not None:
+        dbuser.mass_disable_operation = None
+        dbuser.mass_disable_started_at = None
+        dbuser.mass_disable_previous_status = None
+
     if modify.bs_extra is not None and modify.bs_limit_total is not None:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
 
@@ -1167,8 +1179,8 @@ def update_user(
             if dbproxy:
                 dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=False) for tag in tags]
 
-    if modify.status is not None:
-        dbuser.status = modify.status
+    if requested_status is not None:
+        dbuser.status = requested_status
 
     if modify.data_limit is not None:
         dbuser.data_limit = modify.data_limit or None
@@ -1244,6 +1256,11 @@ def update_user(
         set_user_bs_extra_amount(db, dbuser, modify.bs_extra)
     elif modify.bs_limit_total is not None:
         set_user_bs_limit_total(db, dbuser, modify.bs_limit_total)
+
+    if was_disabled and requested_status == UserStatus.active:
+        dbuser.status = _reactivated_user_status(dbuser)
+    if requested_status is not None:
+        reconcile_disabled_user_devices(db, dbuser, was_disabled=was_disabled)
 
     dbuser.edit_at = datetime.utcnow()
 
@@ -1362,6 +1379,44 @@ def _lock_device_owner(db: Session, dbuser: User) -> None:
     db.query(User).filter(User.id == dbuser.id).populate_existing().with_for_update().one()
 
 
+def _reactivated_user_status(user: User) -> UserStatus:
+    """Respect existing traffic and expiry limits when leaving Disabled."""
+    if user.data_limit and user.used_traffic >= user.data_limit:
+        return UserStatus.limited
+    if user.expire and user.expire <= datetime.utcnow().timestamp():
+        return UserStatus.expired
+    return UserStatus.active
+
+
+def reconcile_disabled_user_devices(db: Session, user: User, *, was_disabled: bool) -> None:
+    """Apply a user status transition. Caller owns the user lock and transaction."""
+    is_disabled = user.status == UserStatus.disabled
+    if not is_disabled and not was_disabled:
+        return
+    if is_disabled:
+        db.query(UserDevice).filter(UserDevice.user_id == user.id, UserDevice.status.in_(("active", "limited"))).update(
+            {UserDevice.status: "disabled", UserDevice.last_seen: UserDevice.last_seen}, synchronize_session="fetch"
+        )
+        return
+
+    from app.subscription.bot_settings import resolve_bot_settings
+
+    hard_mode = bool(resolve_bot_settings(user).get("sub_device_limit_hard_mode"))
+    devices = (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == user.id, UserDevice.status.in_(("active", "limited", "disabled")))
+        .order_by(func.coalesce(UserDevice.linked_at, UserDevice.first_seen), UserDevice.id)
+        .with_for_update()
+        .all()
+    )
+    limit = cast(int | None, user.device_limit)
+    for index, device in enumerate(devices):
+        status = "limited" if hard_mode and limit and index >= limit else "active"
+        db.query(UserDevice).filter(UserDevice.id == device.id).update(
+            {UserDevice.status: status, UserDevice.last_seen: UserDevice.last_seen}, synchronize_session="fetch"
+        )
+
+
 class SubscriptionChanged(Exception):
     """The subscription was reset between validating its link and locking the owner."""
 
@@ -1425,6 +1480,8 @@ def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, h
 
 def _create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool) -> UserDevice:
     _lock_device_owner(db, dbuser)
+    if dbuser.status == UserStatus.disabled:
+        raise SubscriptionDisabled
     dbdevice = _locked_device_by_hwid(db, dbuser, device.hwid)
     if dbdevice is not None and dbdevice.status not in ("revoked", "unlinked"):
         raise UserDeviceAlreadyExistsError
@@ -1701,7 +1758,7 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     # снимет сама джоба на следующем тике (≤ JOB_REVIEW_BS_NODES_INTERVAL), заодно
     # вернув юзера на ноды в xray.
     db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
-    if dbuser.status not in (UserStatus.expired or UserStatus.disabled):
+    if dbuser.status not in (UserStatus.expired, UserStatus.disabled):
         dbuser.status = UserStatus.active.value
 
     if dbuser.next_plan:
@@ -1740,7 +1797,8 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     db.add(usage_log)
 
     dbuser.node_usages.clear()
-    dbuser.status = UserStatus.active.value
+    if dbuser.status != UserStatus.disabled:
+        dbuser.status = UserStatus.active.value
 
     dbuser.data_limit = dbuser.next_plan.data_limit + (
         0 if dbuser.next_plan.add_remaining_traffic else dbuser.data_limit - dbuser.used_traffic
@@ -1887,52 +1945,76 @@ def reset_all_users_data_usage(db: Session, admin: Admin | None = None):
 
 
 def disable_all_active_users(db: Session, admin: Admin | None = None):
-    """
-    Disable all active users or users under a specific admin.
-
-    Args:
-        db (Session): Database session.
-        admin (Optional[Admin]): Admin to filter users by, if any.
-    """
+    """Remember exactly which users this mass operation disabled."""
+    if admin:
+        db.query(Admin).filter(Admin.id == admin.id).with_for_update().one()
+    pending = (
+        db.query(MassDisableOperation)
+        .filter(
+            MassDisableOperation.admin_id == (admin.id if admin else None),
+            MassDisableOperation.completed.is_(False),
+        )
+        .with_for_update()
+        .first()
+    )
+    if pending is not None:
+        db.commit()
+        return
     query = db.query(User).filter(User.status.in_((UserStatus.active, UserStatus.on_hold)))
     if admin:
-        query = query.filter(User.admin == admin)
-
-    query.update(
-        {User.status: UserStatus.disabled, User.last_status_change: datetime.utcnow()}, synchronize_session=False
-    )
-
+        query = query.filter(User.admin_id == admin.id)
+    users = query.order_by(User.id).with_for_update().all()
+    operation = str(uuid4())
+    now = datetime.utcnow()
+    if users:
+        db.add(MassDisableOperation(id=operation, admin_id=admin.id if admin else None, created_at=now))
+    for user in users:
+        previous = user.status.value if hasattr(user.status, "value") else str(user.status)
+        user.status = UserStatus.disabled
+        user.mass_disable_operation = operation
+        user.mass_disable_started_at = now
+        user.mass_disable_previous_status = previous
+        user.last_status_change = now
+        reconcile_disabled_user_devices(db, user, was_disabled=False)
     db.commit()
 
 
 def activate_all_disabled_users(db: Session, admin: Admin | None = None):
-    """
-    Activate all disabled users or users under a specific admin.
-
-    Args:
-        db (Session): Database session.
-        admin (Optional[Admin]): Admin to filter users by, if any.
-    """
-    query_for_active_users = db.query(User).filter(User.status == UserStatus.disabled)
-    query_for_on_hold_users = db.query(User).filter(
-        and_(
-            User.status == UserStatus.disabled,
-            User.expire.is_(None),
-            User.on_hold_expire_duration.isnot(None),
-            User.online_at.is_(None),
-        )
-    )
+    """Restore only users from the most recent mass operation for this admin."""
     if admin:
-        query_for_active_users = query_for_active_users.filter(User.admin == admin)
-        query_for_on_hold_users = query_for_on_hold_users.filter(User.admin == admin)
-
-    query_for_on_hold_users.update(
-        {User.status: UserStatus.on_hold, User.last_status_change: datetime.utcnow()}, synchronize_session=False
+        db.query(Admin).filter(Admin.id == admin.id).with_for_update().one()
+    operation_query = db.query(MassDisableOperation).filter(
+        MassDisableOperation.admin_id == (admin.id if admin else None)
     )
-    query_for_active_users.update(
-        {User.status: UserStatus.active, User.last_status_change: datetime.utcnow()}, synchronize_session=False
+    latest = (
+        operation_query.order_by(MassDisableOperation.created_at.desc(), MassDisableOperation.id.desc())
+        .with_for_update()
+        .first()
     )
-
+    if latest is None:
+        db.commit()
+        return
+    if latest.completed:
+        db.commit()
+        return
+    query = db.query(User).filter(User.mass_disable_operation == latest.id)
+    if admin:
+        query = query.filter(User.admin_id == admin.id)
+    users = query.order_by(User.id).with_for_update().all()
+    for user in users:
+        if user.status != UserStatus.disabled:
+            continue
+        user.status = (
+            UserStatus.on_hold
+            if user.mass_disable_previous_status == UserStatus.on_hold.value
+            else _reactivated_user_status(user)
+        )
+        user.mass_disable_operation = None
+        user.mass_disable_started_at = None
+        user.mass_disable_previous_status = None
+        user.last_status_change = datetime.utcnow()
+        reconcile_disabled_user_devices(db, user, was_disabled=True)
+    latest.completed = True
     db.commit()
 
 

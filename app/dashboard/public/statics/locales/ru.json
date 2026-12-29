@@ -383,6 +383,7 @@
   "userDialog.devicesEmpty": "Устройства не найдены",
   "userDialog.devicesClose": "Закрыть",
   "userDialog.showDeviceHistory": "Показать историю",
+  "userDialog.deviceStatus.disabled": "Подписка выключена",
   "userDialog.deviceStatus.active": "Активно",
   "userDialog.deviceStatus.limited": "Ограничено",
   "userDialog.deviceStatus.unlinked": "Отвязано",

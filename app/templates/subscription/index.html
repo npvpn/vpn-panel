@@ -866,7 +866,7 @@ get alternativeApps() {
               {% endif %}
             </div>
           {% endmacro %}
-          {% set show_setup = page_state not in ("expired", "revoked") %}
+          {% set show_setup = page_state not in ("expired", "revoked", "disabled") %}
           <div x-show="currentPage === 'settings'" class="page-header{{ ' page-header--mobile-only' if not show_setup }}">
             <div class="page-header__top{{ ' page-header__top--actions-only' if not show_setup }}">
               {% if show_setup %}

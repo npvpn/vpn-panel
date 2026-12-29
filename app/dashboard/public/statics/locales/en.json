@@ -383,6 +383,7 @@
   "userDialog.devicesEmpty": "No devices found",
   "userDialog.devicesClose": "Close",
   "userDialog.showDeviceHistory": "Show history",
+  "userDialog.deviceStatus.disabled": "Subscription disabled",
   "userDialog.deviceStatus.active": "Active",
   "userDialog.deviceStatus.limited": "Limited",
   "userDialog.deviceStatus.unlinked": "Unlinked",

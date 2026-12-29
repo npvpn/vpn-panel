@@ -81,7 +81,7 @@ export const DevicesModal = ({
   const isLinked = (status: string) => status === "active" || status === "limited";
   const visibleDevices = showHistory
     ? devices
-    : devices.filter((device) => isLinked(device.status));
+    : devices.filter((device) => isLinked(device.status) || device.status === "disabled");
 
   const getStatusColor = (status?: string) => {
     if (!status || status.toLowerCase() === "active") return "green";
