@@ -818,6 +818,7 @@
   "hostsDialog.injection.diagnostics.groupNumber": "Группа {{group}}",
   "hostsDialog.injection.diagnostics.empty_group": "Нет подходящих источников. Проверьте тег/выражение, фильтр видимости и переключатель ВКЛ у хостов.",
   "hostsDialog.injection.diagnostics.empty_injection": "Нет источников и не добавлено собственное подключение: этот хост не попадёт в подписку.",
+  "hostsDialog.injection.diagnostics.placeholder_source": "Информационная заглушка не даёт подключения. Выберите сервер.",
   "hostsDialog.injection.diagnostics.disabled_source": "Хост выключен. Включите его; для использования только в сборке скройте отдельную строку в подписке.",
   "hostsDialog.injection.diagnostics.visibility_mismatch": "Хост не проходит фильтр «скрытые/видимые» этой группы.",
   "hostsDialog.injection.diagnostics.missing_source": "Хост не существует или уже удалён.",

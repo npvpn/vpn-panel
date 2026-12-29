@@ -133,3 +133,17 @@ def test_preview_explains_unavailable_child_of_selected_location():
     result = diagnose_injection(root, hosts, lambda _: {}, {"in"})
     assert result.groups[0].host_ids == [3]
     assert [(i.group, i.host_id, i.code, i.path) for i in result.issues] == [(1, 2, "disabled_source", "NL #1")]
+
+
+def test_empty_nested_selector_is_reported_alongside_working_location():
+    from app.xray.host_injection import diagnose_injection
+
+    root = {"id": 9, "host_injection": directive({"type": "ids", "values": [1, 2]}, selectFrom="ALL")}
+    hosts = [
+        {"id": 1, "remark": "NL", "inbound_tag": "in", "host_injection": directive()},
+        {"id": 2, "inbound_tag": "in", "host_injection": directive({"type": "ids", "values": [3]})},
+        {"id": 3, "inbound_tag": "in", "is_hidden": True},
+    ]
+    result = diagnose_injection(root, hosts, lambda _: {}, {"in"})
+    assert result.groups[0].host_ids == [3]
+    assert [(i.code, i.path, i.level) for i in result.issues] == [("empty_group", "NL #1", "warning")]

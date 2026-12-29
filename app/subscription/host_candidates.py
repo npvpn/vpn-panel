@@ -223,7 +223,14 @@ def prepare_candidates(
     return candidates
 
 
-def compose_endpoints(recipient, candidates, *, targets=None, selected_ids: set[int] | None = None):
+def compose_endpoints(
+    recipient,
+    candidates,
+    *,
+    targets=None,
+    selected_ids: set[int] | None = None,
+    parents: dict[int, set[int]] | None = None,
+):
     """Раскрываем сборки только в каталоге доступных пользователю подключений."""
     from time import monotonic
 
@@ -290,7 +297,11 @@ def compose_endpoints(recipient, candidates, *, targets=None, selected_ids: set[
     if injection.addVirtualHostAsOutbound:
         add_source(recipient, prefix="proxy")
     catalog = InjectionCatalog(
-        [item["host"] for item in candidates], injection_for=injection_for, deadline=deadline, denied_ids=denied_ids
+        [item["host"] for item in candidates],
+        injection_for=injection_for,
+        deadline=deadline,
+        denied_ids=denied_ids,
+        parents=parents,
     )
     prefixes = set()
     for group in injection.injectHosts:

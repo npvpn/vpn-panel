@@ -107,12 +107,17 @@ class InjectionCatalog:
     injection_for: Callable[[Mapping], HostInjection | None]
     deadline: float
     denied_ids: Collection[int] = ()
+    parents: dict[int, set[int]] | None = None
 
     def _children(self, host, groups, *, inspect_group):
         for group in groups:
+            matches = select_injected_hosts(group, host, self.hosts, deadline=self.deadline)
             if inspect_group is not None:
-                inspect_group(group, host)
-            yield from select_injected_hosts(group, host, self.hosts, deadline=self.deadline)
+                inspect_group(group, host, bool(matches))
+            if self.parents is not None:
+                for source in matches:
+                    self.parents.setdefault(source["id"], set()).add(host["id"])
+            yield from matches
 
     def expand(
         self,
@@ -120,7 +125,7 @@ class InjectionCatalog:
         recipient: Mapping,
         *,
         report: Callable[[str, int], None],
-        inspect_group: Callable[[InjectionGroup, Mapping], None] | None = None,
+        inspect_group: Callable[[InjectionGroup, Mapping, bool], None] | None = None,
     ) -> list[tuple[Mapping, bool]]:
         """One ordered pool per outer group. A permitted path wins over a denied one."""
         visited: dict[int, bool] = {}
@@ -197,6 +202,8 @@ def _source_issue(group, parent, host_id, host, active_inbounds):
         return "self_source"
     if host is None:
         return "missing_source"
+    if host.get("is_placeholder"):
+        return "placeholder_source"
     if host.get("is_disabled"):
         return "disabled_source"
     if host.get("inbound_tag") not in active_inbounds:
@@ -236,8 +243,10 @@ def diagnose_injection(
     by_id = {host.get("id"): host for host in hosts}
     eligible = [host for host in hosts if host.get("inbound_tag") in active_inbounds]
 
-    def inspect_group(group, parent, *, index):
+    def inspect_group(group, parent, matched, *, index):
         path = "" if parent is recipient else f"{parent.get('remark') or ''} #{parent['id']}".strip()
+        if parent is not recipient and not matched:
+            issue("empty_group", group=index, path=path)
         if group.selector.type == "sameTagAsRecipient" and not parent.get("group_tag"):
             issue("recipient_tag_missing", group=index, path=path)
         if isinstance(group.selector, IdSelector):

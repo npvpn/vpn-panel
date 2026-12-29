@@ -817,6 +817,7 @@
   "hostsDialog.injection.diagnostics.groupNumber": "Group {{group}}",
   "hostsDialog.injection.diagnostics.empty_group": "No matching sources. Check the tag/pattern, visibility filter and host ON switches.",
   "hostsDialog.injection.diagnostics.empty_injection": "No sources and no own connection: this host will be omitted from the subscription.",
+  "hostsDialog.injection.diagnostics.placeholder_source": "An informational placeholder cannot provide a connection. Select a server.",
   "hostsDialog.injection.diagnostics.disabled_source": "Host is OFF. Enable it; hide its standalone entry to use it only as a source.",
   "hostsDialog.injection.diagnostics.visibility_mismatch": "Host does not match the group’s hidden/visible filter.",
   "hostsDialog.injection.diagnostics.missing_source": "Host does not exist or has been deleted.",

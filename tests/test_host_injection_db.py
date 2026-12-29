@@ -281,3 +281,22 @@ def test_migration_upgrade_downgrade_preserves_old_hosts():
             module.downgrade()
         assert [c["name"] for c in sa.inspect(conn).get_columns("hosts")] == ["id", "remark"]
         assert conn.execute(sa.text("SELECT remark FROM hosts")).scalar() == "AU"
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_placeholder_in_nested_location_is_not_a_server(db, draft):
+    from app.models.host_injection import InjectionPreviewRequest
+
+    leaf = crud.add_host(db, "VLESS", payload())[0]
+    leaf.is_placeholder = not draft
+    db.commit()
+    parent = crud.add_host(db, "VLESS", payload(host_injection=injection([leaf.id])))[-1]
+    request = InjectionPreviewRequest.model_validate(
+        {
+            "recipient": {"host_injection": injection([parent.id])},
+            "hosts": [{"id": leaf.id, "is_placeholder": True}] if draft else [],
+        }
+    )
+    result = service.preview_injection(db, request, {"VLESS"})
+    assert result.groups[0].host_ids == []
+    assert any(i.code == "placeholder_source" and i.host_id == leaf.id for i in result.issues)

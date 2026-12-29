@@ -86,6 +86,7 @@ def db(tmp_path):
 
 @pytest.fixture
 def client(db, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("app.models.user.generate_v2ray_links", _share_stub.generate_v2ray_links)
     app = FastAPI()
     app.include_router(bot_access_router.router)
 

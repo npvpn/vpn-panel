@@ -126,6 +126,7 @@ def test_preview_preserves_draft_identity_and_excludes_connection_secrets():
     host = {
         "id": "rhf-generated",
         "host_id": 12,
+        "is_placeholder": True,
         "inbound_tag": "VLESS",
         "group_tag": "edited",
         "is_hidden": True,
@@ -136,6 +137,7 @@ def test_preview_preserves_draft_identity_and_excludes_connection_secrets():
     }
     result = run_form(op="preview", host=host)
     validated = InjectionPreviewHost.model_validate(result)
+    assert validated.is_placeholder
     assert validated.id == 12 and validated.group_tag == "edited" and validated.is_hidden
     assert validated.host_injection == {"enabled": False} and validated.client_config_id == 4
     assert "sni" not in result and "password" not in result
