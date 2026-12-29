@@ -201,7 +201,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, dis
     device.user = dbuser
     monkeypatch.setattr(page.crud, "get_user_registered_devices", lambda *_a: [device])
 
-    ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked, disabled=disabled)
+    ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
 
     assert ctx["service_name"] == "Test VPN"
     assert ctx["support"]["mode"] == mode

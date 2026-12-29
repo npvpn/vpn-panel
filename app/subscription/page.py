@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from app.db import Session, crud
 from app.models.settings import CLIENT_APPS_KEY
-from app.models.user import UserResponse
+from app.models.user import UserResponse, UserStatus
 from app.subscription.bot_settings import resolve_bot_settings
 from app.subscription.client_apps import build_client_apps_view
 from app.subscription.support import build_support_context
@@ -29,14 +29,12 @@ def resolve_pay_url(bot_settings: dict) -> str:
     return value
 
 
-def build_subscription_page_context(
-    db: Session, dbuser, token: str, *, revoked: bool = False, disabled: bool = False
-) -> dict:
+def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked: bool = False) -> dict:
     """Контекст jinja-шаблона страницы подписки (HTML-ветка)."""
     bot_settings = resolve_bot_settings(dbuser)
     devices = crud.get_user_registered_devices(db, dbuser)
     serialized_devices = devices_json(devices)
-    if revoked or disabled:
+    if revoked or dbuser.status == UserStatus.disabled:
         # Кастомные шаблоны тоже получают только поля для отображения.
         page_user: SimpleNamespace | UserResponse = SimpleNamespace(
             username=dbuser.username,

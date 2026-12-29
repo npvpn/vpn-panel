@@ -460,7 +460,7 @@ def test_disabled_html_priority_and_safe_context(sub, monkeypatch, revoked, expe
     request = MagicMock(headers={"Accept": "text/html"})
     response = sub.user_subscription(request, _TOKEN, MagicMock(), MagicMock(), "", None, None, None, None)
     assert (response.status_code, response.body) == (200, expected.encode())
-    assert context.call_args.kwargs == {"revoked": revoked, "disabled": not revoked}
+    assert context.call_args.kwargs == {"revoked": revoked}
     crud.backfill_validated_subscription_token.assert_not_called()
     crud.is_device_limit_reached.assert_not_called()
 

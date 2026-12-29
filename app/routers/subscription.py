@@ -351,7 +351,7 @@ def user_subscription(
     if "text/html" in accept_header:
         # HTML-ветка (страница подписки) обрабатывается отдельно от генерации конфигов.
         is_disabled = not is_revoked and bool(dbuser.status == UserStatus.disabled)
-        html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked, disabled=is_disabled)
+        html_context = build_subscription_page_context(db, dbuser, token, revoked=is_revoked)
         if is_revoked:
             template = "revoked.html"
         elif is_disabled:
