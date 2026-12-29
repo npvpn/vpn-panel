@@ -15,6 +15,7 @@ from app.models.user import UserStatus
 from app.utils.crypto import get_cert_SANs
 from app.xray.node_config import _NodeJsonCache, inline_local_certificates
 from app.xray.vless_encryption import inbound_client_encryption
+from app.xray.vless_flow import supports_xtls_flow
 from app.xray.xhttp_extra import inbound_xhttp_extra
 from config import DEBUG, XRAY_EXCLUDE_INBOUND_TAGS, XRAY_FALLBACKS_INBOUND_TAG
 
@@ -162,7 +163,13 @@ class XRayConfig(dict):
             # stream settings
             if stream := inbound.get("streamSettings"):
                 net = stream.get("network", "tcp")
-                net_settings = stream.get(f"{net}Settings", {})
+                if net in ("raw", "tcp"):
+                    # Xray prefers rawSettings even when it is an empty object.
+                    net_settings = stream.get("rawSettings")
+                    if net_settings is None:
+                        net_settings = stream.get("tcpSettings") or {}
+                else:
+                    net_settings = stream.get(f"{net}Settings", {})
                 security = stream.get("security")
                 tls_settings = stream.get(f"{security}Settings")
 
@@ -395,15 +402,7 @@ class XRayConfig(dict):
 
                         client = {"email": f"{user_id}.{username}", **settings}
 
-                        # XTLS currently only supports transmission methods of TCP and mKCP
-                        if client.get("flow") and (
-                            inbound.get("network", "tcp") not in ("tcp", "raw", "kcp")
-                            or (
-                                inbound.get("network", "tcp") in ("tcp", "raw", "kcp")
-                                and inbound.get("tls") not in ("tls", "reality")
-                            )
-                            or inbound.get("header_type") == "http"
-                        ):
+                        if client.get("flow") and not supports_xtls_flow(inbound):
                             del client["flow"]
 
                         clients.append(client)
