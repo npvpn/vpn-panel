@@ -109,13 +109,15 @@ def test_defaults_have_empty_chat_fields():
         assert getattr(BotSettingsPayload(), key) == ""
 
 
-def _response_headers(bot_settings: dict, *, revoked: bool = False, interval: int = 12) -> dict:
+def _response_headers(
+    bot_settings: dict, *, revoked: bool = False, interval: int = 12, suffix: str = "/v2ray-json"
+) -> dict:
     from types import SimpleNamespace
 
     from app.subscription.subscription_service import build_subscription_response_headers
 
     return build_subscription_response_headers(
-        request=SimpleNamespace(url="http://h:8001/sub/TOKEN/v2ray-json?x=1"),
+        request=SimpleNamespace(url=f"http://h:8001/sub/TOKEN{suffix}?x=1"),
         user=SimpleNamespace(username="u1"),
         bot_settings={
             "sub_profile_url": "",
@@ -220,3 +222,14 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, dis
     else:
         assert ctx["user"] is dbuser
         assert ctx["devices"] == [device]
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/v2ray-json", "/clash"])
+def test_profile_link_opens_html_even_for_explicit_client_format(suffix):
+    headers = _response_headers({}, suffix=suffix)
+    assert headers["profile-web-page-url"] == f"http://h:8001/sub/TOKEN{'/' if suffix == '/' else ''}?x=1"
+
+
+def test_explicit_profile_link_takes_precedence_over_token_route():
+    url = "https://cab.example/profile"
+    assert _response_headers({"sub_profile_url": url})["profile-web-page-url"] == url

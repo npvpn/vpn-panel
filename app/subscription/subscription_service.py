@@ -3,6 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from fastapi import Request
 
@@ -109,6 +110,15 @@ def resolve_announce_text(
     return announce_text
 
 
+def _profile_page_url(request_url: str, token: str) -> str:
+    """У ссылки с явным форматом нет HTML-ветки. Сохраняем префикс прокси и параметры."""
+    url = urlsplit(request_url)
+    parent, _, suffix = url.path.rstrip("/").rpartition("/")
+    if suffix and unquote(parent.rsplit("/", 1)[-1]) == token:
+        return url._replace(path=parent).geturl()
+    return request_url
+
+
 def build_subscription_response_headers(
     *,
     request: Request,
@@ -129,7 +139,7 @@ def build_subscription_response_headers(
     # Единая сборка subscription-заголовков для обоих /sub эндпоинтов.
     headers = {
         "content-disposition": build_content_disposition(user.username),
-        "profile-web-page-url": bot_settings["sub_profile_url"] or str(request.url),
+        "profile-web-page-url": bot_settings["sub_profile_url"] or _profile_page_url(str(request.url), token),
         "support-url": resolve_support_url_header(bot_settings, str(request.url), token, revoked=is_revoked),
         "profile-title": encode_title(bot_settings["sub_profile_title"]),
         "announce": encode_title(announce_text),
