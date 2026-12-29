@@ -364,7 +364,7 @@ def modify_user(
     old_status = dbuser.status
     _t0 = time.monotonic()
     try:
-        dbuser = crud.update_user(db, dbuser, modified_user)
+        dbuser = crud.update_user(db, dbuser, modified_user, sync_access=True)
     except ValueError as err:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(err))
@@ -378,11 +378,7 @@ def modify_user(
         )
     user = UserResponse.model_validate(dbuser)
 
-    if user.status in [UserStatus.active, UserStatus.on_hold]:
-        bg.add_task(xray.operations.update_user, dbuser=dbuser)
-    else:
-        bg.add_task(xray.operations.remove_user, dbuser=dbuser)
-
+    # The committed delivery reads current access. A delayed ORM snapshot could undo a later ban.
     bg.add_task(report.user_updated, user=user, user_admin=dbuser.admin, by=admin)
 
     logger.info(f'User "{user.username}" modified')
@@ -439,8 +435,9 @@ def reset_user_data_usage(
     admin: Admin = Depends(Admin.get_current),
 ):
     """Reset user data usage"""
+    was_limited = dbuser.status == UserStatus.limited
     dbuser = crud.reset_user_data_usage(db=db, dbuser=dbuser)
-    if dbuser.status in [UserStatus.active, UserStatus.on_hold]:
+    if not was_limited and dbuser.status in [UserStatus.active, UserStatus.on_hold]:
         bg.add_task(xray.operations.add_user, dbuser=dbuser)
 
     user = UserResponse.model_validate(dbuser)

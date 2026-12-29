@@ -2824,3 +2824,27 @@ def test_quota_reset_replaces_pending_removal_for_offline_node(db, monkeypatch):
     assert user.status == UserStatus.active
     assert debts.one().id != previous
     assert [change.user_id for change in queued] == [user.id]
+
+
+def test_admin_put_queues_current_access_without_background_snapshot(db, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from fastapi import BackgroundTasks
+
+    from app.models.user import UserModify
+    from app.services import bot_access_delivery
+
+    monkeypatch.setitem(sys.modules, "app.utils.report", MagicMock())
+    spec = importlib.util.spec_from_file_location("admin_user_router_under_test", _ROOT / "app/routers/user.py")
+    router = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(router)
+    monkeypatch.setattr(router.UserResponse, "model_validate", lambda value: value)
+    user = db.query(User).filter_by(username="foreign_user").one()
+    queued = []
+    monkeypatch.setattr(bot_access_delivery, "queue_master_access", queued.extend)
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
+    for status in ("active", "disabled", "active"):
+        bg = BackgroundTasks()
+        router.modify_user(UserModify(status=status), bg, None, db, user, None)
+        assert all(task.func not in (operations.update_user, operations.remove_user) for task in bg.tasks)
+    assert [change.user_id for change in queued] == [user.id] * 3

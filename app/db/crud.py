@@ -1123,7 +1123,13 @@ def remove_users(db: Session, dbusers: list[User]):
 
 
 def update_user(
-    db: Session, dbuser: User, modify: UserModify, *, commit: bool = True, revoked_subscription: bool = False
+    db: Session,
+    dbuser: User,
+    modify: UserModify,
+    *,
+    commit: bool = True,
+    revoked_subscription: bool = False,
+    sync_access: bool = False,
 ) -> User:
     """
     Updates a user with new details.
@@ -1250,7 +1256,7 @@ def update_user(
 
     status_changed = previous_status != dbuser.status
     deliver_access = proxy_changed or (
-        commit and (status_changed or dbuser.status in (UserStatus.disabled, UserStatus.limited))
+        commit and (sync_access or status_changed or dbuser.status in (UserStatus.disabled, UserStatus.limited))
     )
     if deliver_access or not commit:
         db.flush()
@@ -1266,7 +1272,7 @@ def update_user(
         finally:
             if deliver_access:
                 try:
-                    if status_changed:
+                    if sync_access or status_changed:
                         bot_access_delivery.queue_master_access([change])
                 finally:
                     bot_access_delivery.schedule_ready_nodes()
