@@ -1247,9 +1247,10 @@ def update_user(
 
     dbuser.edit_at = datetime.utcnow()
 
-    if proxy_changed or not commit:
+    deliver_access = proxy_changed or (commit and dbuser.status in (UserStatus.disabled, UserStatus.limited))
+    if deliver_access or not commit:
         db.flush()
-    if proxy_changed:
+    if deliver_access:
         from app.services.bot_access_delivery import record_user_access
 
         record_user_access(db, dbuser)
@@ -1258,7 +1259,7 @@ def update_user(
         try:
             db.commit()
         finally:
-            if proxy_changed:
+            if deliver_access:
                 from app.services.bot_access_delivery import schedule_ready_nodes
 
                 schedule_ready_nodes()
@@ -1694,7 +1695,8 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     # снимет сама джоба на следующем тике (≤ JOB_REVIEW_BS_NODES_INTERVAL), заодно
     # вернув юзера на ноды в xray.
     db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
-    if dbuser.status not in (UserStatus.expired or UserStatus.disabled):
+    restore_access = dbuser.status == UserStatus.limited
+    if dbuser.status not in (UserStatus.expired, UserStatus.disabled):
         dbuser.status = UserStatus.active.value
 
     if dbuser.next_plan:
@@ -1702,7 +1704,15 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
         dbuser.next_plan = None
     db.add(dbuser)
 
+    if restore_access:
+        from app.services.bot_access_delivery import record_user_access
+
+        record_user_access(db, dbuser)
     db.commit()
+    if restore_access:
+        from app.services.bot_access_delivery import schedule_ready_nodes
+
+        schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 

@@ -2779,3 +2779,38 @@ def test_expiration_revocation_does_not_contact_disabled_node(client, db, monkey
     assert delivery.drain_node(101, sessionmaker(bind=db.get_bind())) is True
     assert db.query(BotAccessRevocation).count() == 1
     assert not api.events and not restarts
+
+
+def test_operator_disable_enqueues_offline_node(db, monkeypatch):
+    from app.db import crud
+    from app.db.models import BotAccessRevocation, Node
+    from app.models.user import UserModify
+
+    user = db.query(User).filter_by(username="foreign_user").one()
+    db.add(Node(id=102, name="offline2", address="127.0.0.1", port=62050, api_port=62051))
+    db.commit()
+    monkeypatch.setattr("app.services.bot_access_delivery.schedule_ready_nodes", lambda: None)
+    crud.update_user(db, user, UserModify(status="disabled"))
+    assert user.status == UserStatus.disabled
+    debt = db.query(BotAccessRevocation).filter_by(node_id=102, user_id=user.id).one()
+    assert debt.email == f"{user.id}.{user.username}"
+
+
+def test_quota_reset_replaces_pending_removal_for_offline_node(db, monkeypatch):
+    from app.db import crud
+    from app.db.models import BotAccessRevocation, Node
+
+    user = db.query(User).filter_by(username="foreign_user").one()
+    db.add(Node(id=102, name="offline2", address="127.0.0.1", port=62050, api_port=62051))
+    user.status = UserStatus.limited
+    db.commit()
+    from app.services import bot_access_delivery
+
+    monkeypatch.setattr(bot_access_delivery, "schedule_ready_nodes", lambda: None)
+    bot_access_delivery.record_user_access(db, user)
+    db.commit()
+    debts = db.query(BotAccessRevocation).filter_by(node_id=102, user_id=user.id)
+    previous = debts.one().id
+    crud.reset_user_data_usage(db, user)
+    assert user.status == UserStatus.active
+    assert debts.one().id != previous
