@@ -2848,3 +2848,6 @@ def test_admin_put_queues_current_access_without_background_snapshot(db, monkeyp
         router.modify_user(UserModify(status=status), bg, None, db, user, None)
         assert all(task.func not in (operations.update_user, operations.remove_user) for task in bg.tasks)
     assert [change.user_id for change in queued] == [user.id] * 3
+    bg = BackgroundTasks()
+    router.reset_user_data_usage(bg, db, user, None)
+    assert all(task.func != operations.add_user for task in bg.tasks)

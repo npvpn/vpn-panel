@@ -435,10 +435,8 @@ def reset_user_data_usage(
     admin: Admin = Depends(Admin.get_current),
 ):
     """Reset user data usage"""
-    was_limited = dbuser.status == UserStatus.limited
+    db.refresh(dbuser, with_for_update=True)
     dbuser = crud.reset_user_data_usage(db=db, dbuser=dbuser)
-    if not was_limited and dbuser.status in [UserStatus.active, UserStatus.on_hold]:
-        bg.add_task(xray.operations.add_user, dbuser=dbuser)
 
     user = UserResponse.model_validate(dbuser)
     bg.add_task(report.user_data_usage_reset, user=user, user_admin=dbuser.admin, by=admin)
