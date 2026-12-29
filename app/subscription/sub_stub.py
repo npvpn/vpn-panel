@@ -1,4 +1,4 @@
-"""V2Ray-заглушки подписки для revoked/expired/unsupported/device_limit.
+"""V2Ray-заглушки подписки для revoked/disabled/expired/unsupported/device_limit.
 
 Выбор текста — без тяжёлых зависимостей; сборка payload лениво импортирует v2ray.
 """
@@ -140,7 +140,9 @@ def build_v2ray_status_stub(
         "host": "",
         "sni": "",
     }
-    conf = V2rayJsonConfig()
+    # У файлового шаблона могут быть собственные серверы и маршруты.
+    # В ответе о состоянии подписки допустимы только заглушки.
+    conf = V2rayJsonConfig(configs={1: {"outbounds": []}}, default_id=1)
     for remark in text_list:
         conf.add(
             remark=remark,
