@@ -1745,6 +1745,7 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     Returns:
         User: The updated user object.
     """
+    _lock_device_owner(db, dbuser)
     usage_log = UserUsageResetLogs(
         user=dbuser,
         used_traffic_at_reset=dbuser.used_traffic,
@@ -1784,6 +1785,7 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
         User: The updated user object.
     """
 
+    _lock_device_owner(db, dbuser)
     if dbuser.next_plan is None:
         # Контракт функции -> User: возвращаем самого пользователя без изменений,
         # а не None. Иначе вызывающий код (review job) пропускает None в xray

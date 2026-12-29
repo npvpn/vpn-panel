@@ -929,3 +929,21 @@ def test_activating_next_plan_does_not_enable_disabled_user(db):
     crud.reset_user_by_next(db, owner)
     assert owner.status == UserStatus.disabled
     assert _device(db).status == "disabled"
+
+
+def test_traffic_reset_reloads_user_disabled_after_initial_read(db):
+    """Сброс расхода не включает пользователя, выключенного параллельно."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.status = UserStatus.limited
+    db.commit()
+    owner_id = owner.id
+    with Session(db.get_bind()) as other:
+        changed = other.get(User, owner_id)
+        crud.update_user(other, changed, UserModify(status=UserStatusModify.disabled))
+    assert owner.status == UserStatus.limited
+    crud.reset_user_data_usage(db, owner)
+    assert owner.status == UserStatus.disabled
