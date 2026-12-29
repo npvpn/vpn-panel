@@ -666,12 +666,10 @@ def test_disabled_page_explains_status_without_setup_or_key(cabinet):
     fallback = _fallback(html)
     assert '<h3 class="state-fallback__title">Подписка отключена</h3>' in fallback
     assert 'class="disabled-shield-icon"' in fallback
-    assert "Доступ к VPN отключён. Для восстановления доступа обратитесь в поддержку." in fallback
+    expected_hint = "Доступ к VPN отключён. Повторно настраивать устройства не нужно."
+    assert expected_hint in fallback
     tariff_hint = html.split('<p class="state-card__text">', 1)[1].split("</p>", 1)[0]
-    assert tariff_hint == (
-        "Доступ к VPN отключён. Для восстановления доступа обратитесь в поддержку. "
-        "Повторно настраивать устройства не нужно."
-    )
+    assert tariff_hint.strip() == expected_hint
     assert 'disabled: "Отключена"' in html
     assert "disabled: 'var(--red)'" in html
     assert 'class="state-card"' in html

@@ -6,7 +6,7 @@
   "expired": "Подписка истекла",
   "revoked": "Ключ доступа устарел"
 }.get(page_state) %}
-{% set disabled_hint = "Доступ к VPN отключён. Для восстановления доступа обратитесь в поддержку." %}
+{% set disabled_hint = "Доступ к VPN отключён. Повторно настраивать устройства не нужно." %}
 {% from "apple-install.html" import app_install_list, ios_install, mac_install %}
 {% macro copy_key_button(label='Копировать ключ', show_manual_copy=false) %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url{% if show_manual_copy %}, undefined, true{% endif %})">
@@ -849,7 +849,7 @@ get alternativeApps() {
               <p class="state-card__text">
                 {#- без кабинета (не заданы web_url и bot_url) не отправляем туда, где нет кнопки -#}
                 {%- if kind == "disabled" -%}
-                  {{ disabled_hint }} Повторно настраивать устройства не нужно.
+                  {{ disabled_hint }}
                 {%- elif kind == "revoked" -%}
                   Чтобы продолжить пользоваться сервисом, вставьте новый ключ в&nbsp;приложение
                   {%- if web_url or bot_url %}&nbsp;— для этого войдите в&nbsp;личный кабинет{% endif %}
