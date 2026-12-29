@@ -219,3 +219,38 @@ def test_invalid_config_and_collision_return_partial_inventory(topology):
     assert rows[42]["roles"] == ["linked"]
     assert rows[43]["roles"] == ["linked"]
     assert rows[44]["sources"] == [{"host_id": 41, "remark": "H41", "roles": ["direct"]}]
+
+
+def test_nested_location_uses_only_leaf_nodes_of_a_common_bot(topology):
+    db, client = topology
+    first, other = Bot(username="first"), Bot(username="other")
+    db.add_all([first, other])
+
+    def sources(*ids):
+        group = {"selector": {"type": "ids", "values": list(ids)}, "tagPrefix": "proxy", "selectFrom": "ALL"}
+        return {"injectHosts": [group]}
+
+    host(db, 51, nodes=[1], bots=[first], is_hidden=True)
+    host(db, 52, nodes=[1], bots=[other], is_hidden=True)
+    host(db, 53, bots=[first, other], host_injection=sources(52, 51))
+    host(db, 54, bots=[first], host_injection=sources(53))
+    db.commit()
+
+    rows = client.get("/api/node/1/hosts").json()["hosts"]
+    auto = next(row for row in rows if row["host_id"] == 54)
+    assert auto["sources"] == [{"host_id": 51, "remark": "H51", "roles": ["direct"]}]
+
+
+def test_malformed_nested_source_marks_outer_inventory_incomplete(topology):
+    db, client = topology
+    host(db, 61, nodes=[1])
+    host(db, 62, nodes=[2], host_injection={"broken": True})
+    for host_id, sources in [(63, [61, 62]), (64, [63])]:
+        group = {"selector": {"type": "ids", "values": sources}, "selectFrom": "ALL", "tagPrefix": "proxy"}
+        host(db, host_id, host_injection={"injectHosts": [group]})
+    db.commit()
+
+    result = client.get("/api/node/1/hosts").json()
+    assert result["incomplete_host_ids"] == [62, 63, 64]
+    auto = next(row for row in result["hosts"] if row["host_id"] == 64)
+    assert [s["host_id"] for s in auto["sources"]] == [61]

@@ -223,19 +223,18 @@ def prepare_candidates(
     return candidates
 
 
-def compose_endpoints(recipient, candidates, *, targets=None):
-    """Не рекурсивный инжект: только разрешённые endpoints, без чужих шаблонов."""
+def compose_endpoints(recipient, candidates, *, targets=None, selected_ids: set[int] | None = None):
+    """Раскрываем сборки только в каталоге доступных пользователю подключений."""
     from time import monotonic
 
     from app.models.host_injection import MAX_ENDPOINTS, SELECTION_SECONDS
-    from app.xray.host_injection import InjectionError, select_injected_hosts
+    from app.xray.host_injection import InjectionCatalog, InjectionError
 
     injection = recipient["injection"]
     deadline = monotonic() + SELECTION_SECONDS
     by_id = {item["host"].get("id"): item for item in candidates}
-    catalog = [item["host"] for item in candidates]
     selected = []
-    counts = {}
+    counts: dict[str, int] = {}
     used = set()
     has_bs = False
     blocked = False
@@ -243,12 +242,24 @@ def compose_endpoints(recipient, candidates, *, targets=None):
     torrent_blocked = False
     personal_excluded = False
 
-    def add_source(item, prefix=None, name=None):
+    denied_ids = {i for i, item in by_id.items() if item.get("torrent_personal")}
+
+    def injection_for(host):
+        nonlocal torrent_blocked
+        item = by_id[host["id"]]
+        if selected_ids is not None:
+            selected_ids.add(host["id"])
+        # A blocked node closes the whole profile, even for an empty or repeated subtree.
+        if item.get("torrent_node_blocked"):
+            torrent_blocked = True
+        return item["injection"]
+
+    def add_source(item, prefix=None, name=None, personal=False):
         nonlocal blocked, has_bs, unavailable, torrent_blocked, personal_excluded
-        if item.get("torrent_node_blocked", False):
+        if item.get("torrent_node_blocked"):
             torrent_blocked = True
             return
-        personal = item.get("torrent_personal", False)
+        personal = personal or item.get("torrent_personal", False)
         personal_excluded = personal_excluded or personal
         if item["blocked"]:
             blocked = True
@@ -278,22 +289,27 @@ def compose_endpoints(recipient, candidates, *, targets=None):
 
     if injection.addVirtualHostAsOutbound:
         add_source(recipient, prefix="proxy")
+    catalog = InjectionCatalog(
+        [item["host"] for item in candidates], injection_for=injection_for, deadline=deadline, denied_ids=denied_ids
+    )
     prefixes = set()
     for group in injection.injectHosts:
         if group.tagPrefix in prefixes:
             raise InjectionError("duplicate_group_prefix")
         if group.tagPrefix is not None:
             prefixes.add(group.tagPrefix)
-        hosts = select_injected_hosts(group, recipient["host"], catalog, deadline=deadline)
-        if not hosts:
-            logger.warning("Host %s: empty_injection_group", recipient["host"].get("id"))
-        for host in hosts:
-            item = by_id[host["id"]]
-            if item["injection"] and not item["injection"].addVirtualHostAsOutbound:
-                logger.warning("Host %s: virtual_source_skipped source=%s", recipient["host"].get("id"), host["id"])
-                continue
+        sources = catalog.expand(
+            group,
+            recipient["host"],
+            report=lambda code, source: logger.warning(
+                "Host %s: %s source=%s", recipient["host"].get("id"), code, source
+            ),
+        )
+        for host, denied in sources:
             name = host.get("group_tag") if group.useHostTagAsTag else None
-            add_source(item, prefix=group.tagPrefix, name=name or host.get("remark"))
+            add_source(by_id[host["id"]], prefix=group.tagPrefix, name=name or host.get("remark"), personal=denied)
+        if not sources:
+            logger.warning("Host %s: empty_injection_group", recipient["host"].get("id"))
     if torrent_blocked or (personal_excluded and all(ep.denied for _, ep in selected)):
         return [], False, False, True
     return selected, has_bs, blocked and not unavailable, False

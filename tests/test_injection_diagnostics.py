@@ -60,7 +60,7 @@ def test_disabled_override_and_recipient_visibility():
     assert {"recipient_disabled", "recipient_hidden"} <= codes(result)
 
 
-def test_virtual_source_and_duplicate_prefix():
+def test_empty_virtual_source_and_duplicate_prefix():
     from app.xray.host_injection import diagnose_injection
 
     data = directive()
@@ -68,7 +68,7 @@ def test_virtual_source_and_duplicate_prefix():
     source = {"id": 1, "inbound_tag": "in", "group_tag": "MAIN", "is_hidden": True, "host_injection": directive()}
     before = deepcopy(source)
     result = diagnose_injection({"id": 9, "host_injection": data}, [source], lambda _: {}, {"in"})
-    assert {"virtual_source", "duplicate_group_prefix", "empty_injection"} <= codes(result)
+    assert {"empty_group", "duplicate_group_prefix", "empty_injection"} <= codes(result)
     assert source == before
 
 
@@ -94,3 +94,42 @@ def test_selector_timeout_is_visible(monkeypatch):
         lambda *a, **kw: (_ for _ in ()).throw(module.InjectionError("selector_timeout")),
     )
     assert "selector_timeout" in codes(preview(directive()))
+
+
+def test_preview_expands_nested_template_with_cycles_and_repeated_sources():
+    from app.xray.host_injection import diagnose_injection
+
+    def ids(*values):
+        return directive({"type": "ids", "values": list(values)}, selectFrom="ALL")
+
+    recipient = {"id": 9, "inbound_tag": "in", "host_injection": ids(1, 3)}
+    hosts = [
+        recipient,
+        {"id": 1, "inbound_tag": "in", "client_config_id": 1},
+        {"id": 2, "inbound_tag": "in", "host_injection": ids(1, 9, 4, 3)},
+        {"id": 3, "inbound_tag": "in"},
+        {"id": 4, "inbound_tag": "in", "is_hidden": True},
+    ]
+    result = diagnose_injection(recipient, hosts, lambda i: {"npvpn": ids(2)} if i == 1 else {}, {"in"})
+    assert result.groups[0].host_ids == [4, 3]
+    assert "injection_cycle" in codes(result)
+
+
+def test_preview_explains_unavailable_child_of_selected_location():
+    from app.xray.host_injection import diagnose_injection
+
+    location = {
+        "id": 1,
+        "remark": "NL",
+        "inbound_tag": "in",
+        "host_injection": directive({"type": "ids", "values": [2, 3]}),
+    }
+    hosts = [
+        location,
+        {"id": 2, "inbound_tag": "in", "is_hidden": True, "is_disabled": True},
+        {"id": 3, "inbound_tag": "in", "is_hidden": True},
+    ]
+    root = {"id": 9, "host_injection": directive({"type": "ids", "values": [1]}, selectFrom="ALL")}
+    result = diagnose_injection(root, hosts, lambda _: {}, {"in"})
+    assert result.groups[0].host_ids == [3]
+    assert [(i.group, i.host_id, i.code, i.path) for i in result.issues] == [(1, 2, "disabled_source", "NL #1")]
