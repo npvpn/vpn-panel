@@ -827,15 +827,16 @@ get alternativeApps() {
             {%- endif -%}
           {% endmacro %}
           {% if page_state not in ("revoked", "expired") and user.status == "limited" and user.data_limit and user.used_traffic >= user.data_limit %}
-            <section class="state-card" x-show="currentPage !== 'devices'">
+            <section class="state-card">
               <h3 class="tariff-card__title">Трафик исчерпан</h3>
               <p>Использовано {{ "%.1f"|format(user.used_traffic / 1073741824) }} из {{ "%.1f"|format(user.data_limit / 1073741824) }} ГиБ. VPN приостановлен.</p>
               {% if user.data_limit_reset_strategy == "month" %}
                 <p>Лимит обновляется каждые 30 дней, пока подписка действует.</p>
               {% endif %}
               {% if pay_url or web_url or bot_url %}
-                <p>Чтобы продолжить пользоваться VPN, выберите подходящий платный тариф.</p>
+                <p>Чтобы продолжить пользоваться VPN, оплатите подписку.</p>
                 {{ main_action("expired") }}
+                {% if pay_url and (web_url or bot_url) %}{{ main_action("cabinet") }}{% endif %}
               {% endif %}
             </section>
           {% endif %}

@@ -1140,6 +1140,7 @@ def update_user(
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
 
     # A reset also reconciles old accounts when there are no configured proxies left.
+    previous_status = dbuser.status
     proxy_changed = revoked_subscription
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
@@ -1247,22 +1248,28 @@ def update_user(
 
     dbuser.edit_at = datetime.utcnow()
 
-    deliver_access = proxy_changed or (commit and dbuser.status in (UserStatus.disabled, UserStatus.limited))
+    status_changed = previous_status != dbuser.status
+    deliver_access = proxy_changed or (
+        commit and (status_changed or dbuser.status in (UserStatus.disabled, UserStatus.limited))
+    )
     if deliver_access or not commit:
         db.flush()
     if deliver_access:
-        from app.services.bot_access_delivery import record_user_access
+        from app.services import bot_access_delivery
 
-        record_user_access(db, dbuser)
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
 
     if commit:
         try:
             db.commit()
         finally:
             if deliver_access:
-                from app.services.bot_access_delivery import schedule_ready_nodes
-
-                schedule_ready_nodes()
+                try:
+                    if status_changed:
+                        bot_access_delivery.queue_master_access([change])
+                finally:
+                    bot_access_delivery.schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 
@@ -1705,14 +1712,18 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
     db.add(dbuser)
 
     if restore_access:
-        from app.services.bot_access_delivery import record_user_access
+        from app.services import bot_access_delivery
 
-        record_user_access(db, dbuser)
-    db.commit()
-    if restore_access:
-        from app.services.bot_access_delivery import schedule_ready_nodes
-
-        schedule_ready_nodes()
+        change = bot_access_delivery.describe_access(dbuser)
+        bot_access_delivery.record_users_access(db, [change])
+    try:
+        db.commit()
+    finally:
+        if restore_access:
+            try:
+                bot_access_delivery.queue_master_access([change])
+            finally:
+                bot_access_delivery.schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 

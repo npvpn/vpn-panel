@@ -40,3 +40,7 @@ def test_traffic_quota_is_not_a_device_limit():
     assert 'href="https://pay.example.com/TOKEN"' in html
     assert "Трафик исчерпан" not in _render("index.html")
     assert "Трафик исчерпан" not in _render("revoked.html", exhausted=True)
+    both = _render("limited.html", exhausted=True, pay_url="https://pay.example.com")
+    assert "Трафик исчерпан" in both
+    assert "x-show" not in both.split("Трафик исчерпан")[0].rsplit("<section", 1)[-1]
+    assert 'href="https://cab.example.com"' in both
