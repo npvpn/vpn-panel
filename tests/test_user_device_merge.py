@@ -226,3 +226,87 @@ def test_merge_rejects_target_of_other_bot(db):
     db.commit()
     with pytest.raises(DeviceMergeForbidden):
         merge_devices(db, bot_username="mybot", source_username="source", target_username="target")
+
+
+def test_downgrade_recalculates_devices_by_limit_and_preserves_history():
+    """Откат раскладывает устройства по приоритету, не меняет last_seen."""
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+
+    path = Path(__file__).resolve().parents[1] / "app/db/migrations/versions/2704abcd0001_disabled_devices.py"
+    spec = importlib.util.spec_from_file_location("disabled_devices_downgrade", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE admins (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT NOT NULL, device_limit INTEGER)"))
+        conn.execute(text("CREATE TABLE global_settings (key TEXT PRIMARY KEY, data JSON NOT NULL)"))
+        conn.execute(
+            text(
+                "CREATE TABLE user_devices (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, last_seen TEXT, first_seen TEXT, linked_at TEXT)"
+            )
+        )
+        conn.execute(text("INSERT INTO global_settings VALUES ('panel', '{\"sub_device_limit_hard_mode\": true}')"))
+        conn.execute(text("INSERT INTO users VALUES (1, 'disabled', 1), (2, 'disabled', NULL)"))
+        conn.execute(
+            text(
+                "INSERT INTO user_devices VALUES (1,1,'active','old','2020-01-03',NULL), (2,1,'limited','old','2020-01-01',NULL), (3,1,'unlinked','old','2019-01-01',NULL), (4,2,'active','old','2020-01-02',NULL)"
+            )
+        )
+        migration.op = Operations(MigrationContext.configure(conn))
+        migration.upgrade()
+        migration.downgrade()
+        rows = conn.execute(text("SELECT status, last_seen FROM user_devices ORDER BY id")).all()
+        assert rows == [("limited", "old"), ("active", "old"), ("unlinked", "old"), ("active", "old")]
+
+
+def test_upgrade_batches_recheck_owner_status_and_lock_owners():
+    """Повторная проверка не выключает устройства уже включённого владельца."""
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import event, select, text
+    from sqlalchemy.dialects import mysql
+
+    path = Path(__file__).resolve().parents[1] / "app/db/migrations/versions/2704abcd0001_disabled_devices.py"
+    spec = importlib.util.spec_from_file_location("disabled_devices_batched", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    migration.BATCH_SIZE = 1
+    assert "FOR UPDATE" in str(select(migration.users.c.id).with_for_update().compile(dialect=mysql.dialect()))
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE admins (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT NOT NULL)"))
+        conn.execute(
+            text("CREATE TABLE user_devices (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, last_seen TEXT)")
+        )
+        conn.execute(text("INSERT INTO users VALUES (1, 'disabled'), (2, 'disabled'), (3, 'disabled')"))
+        conn.execute(
+            text("INSERT INTO user_devices VALUES (1,1,'active','old'), (2,2,'limited','old'), (3,3,'active','old')")
+        )
+        selectors = []
+        changed = []
+
+        def intercept(connection, _cursor, statement, _parameters, _context, _executemany):
+            sql = statement.lower().lstrip()
+            if sql.startswith("select users.id"):
+                selectors.append(statement)
+            if sql.startswith("update user_devices") and not changed:
+                changed.append(True)
+                connection.execute(text("UPDATE users SET status = 'active' WHERE id = 1"))
+
+        event.listen(conn, "before_cursor_execute", intercept)
+        migration.op = Operations(MigrationContext.configure(conn))
+        migration.upgrade()
+        event.remove(conn, "before_cursor_execute", intercept)
+        rows = conn.execute(text("SELECT status, last_seen FROM user_devices ORDER BY id")).all()
+        assert rows == [("active", "old"), ("disabled", "old"), ("disabled", "old")]
+        assert len(selectors) >= 3
