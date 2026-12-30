@@ -1,4 +1,4 @@
-"""V2Ray-заглушки подписки для revoked/expired/unsupported/device_limit.
+"""V2Ray-заглушки подписки для revoked/disabled/expired/unsupported/device_limit.
 
 Выбор текста — без тяжёлых зависимостей; сборка payload лениво импортирует v2ray.
 """
@@ -78,10 +78,13 @@ def pick_status_stub_text_list(
     device_limited_hard: bool,
     unsupported_client: bool,
     settings: Mapping[str, Sequence[str]],
+    disabled: bool = False,
 ) -> list[str]:
     """Приоритет статусов как в generate_subscription."""
     if revoked:
         return list(settings["sub_revoked_server_text"])
+    if disabled:
+        return list(settings["sub_disabled_server_text"])
     if expired:
         return list(settings["sub_expired_server_text"])
     if device_limited_hard:
@@ -137,7 +140,9 @@ def build_v2ray_status_stub(
         "host": "",
         "sni": "",
     }
-    conf = V2rayJsonConfig()
+    # У файлового шаблона могут быть собственные серверы и маршруты.
+    # В ответе о состоянии подписки допустимы только заглушки.
+    conf = V2rayJsonConfig(configs={1: {"outbounds": []}}, default_id=1)
     for remark in text_list:
         conf.add(
             remark=remark,

@@ -205,6 +205,22 @@ def test_add_hwid_when_other_device_is_limited(client, db, device_status):
         assert _device(fresh, "other").status == "limited"
 
 
+def test_disabled_page_hides_device_history_and_key(db):
+    """После отключения привязка остаётся в БД, на странице показываем пустое состояние."""
+    from app.db import crud
+    from app.models.user import UserModify, UserStatusModify
+    from app.subscription import page
+
+    device = _device(db)
+    owner = device.user
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    context = page.build_subscription_page_context(db, owner, "token")
+    assert _device(db).status == "disabled"
+    assert context["devices"] == []
+    assert json.loads(context["devices_json"]) == []
+    assert not hasattr(context["user"], "subscription_url")
+
+
 def test_page_lists_current_devices_and_api_lists_all_statuses(client, db, monkeypatch):
     """Страница включает текущие привязки, API также возвращает историю."""
     from app.db.models import UserDevice
@@ -562,3 +578,422 @@ def test_limit_reduction_refresh_and_unlink_preserve_device(client, db):
     assert _device(db, "third").id == device_id
     assert _device(db, "third").status == "unlinked"
     assert collect_counts(db)[bot_id] == (2, 0, 0, 2)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("suffix", ["", "/v2ray", "/devices/{id}/revoke"])
+def test_disabled_after_link_validation_does_not_change_devices_or_token(
+    routes, client, db, monkeypatch, suffix, legacy
+):
+    """Выключение до блокировки запрещает изменение устройства и заполнение токена."""
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserStatus
+    from app.utils.jwt import create_subscription_token
+
+    _, sub = routes
+    device = _device(db)
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    token = create_subscription_token("owner")
+    device.user.subscription_token = None if legacy else token
+    db.commit()
+    device_id = device.id
+    before = _device_response(device)
+    resolve = sub.resolve_subscription_context
+
+    def disable_after_validation(token, session):
+        context = resolve(token, session)
+        with Session(session.get_bind()) as other:
+            owner = _device(other).user
+            owner.status = UserStatus.disabled
+            other.commit()
+        return context
+
+    monkeypatch.setattr(sub, "resolve_subscription_context", disable_after_validation)
+    _isolate_subscription_render(sub, monkeypatch)
+    monkeypatch.setattr(sub, "_update_user_sub_bg", lambda *_: pytest.fail("stale background update"))
+
+    def render(_db, ctx, _plan):
+        assert ctx.is_disabled and not ctx.is_revoked and not ctx.user.proxies and not ctx.user.inbounds
+        return sub.Response("disabled")
+
+    monkeypatch.setattr(sub, "render_subscription", render)
+    response = client.get(f"/sub/{token}{suffix.format(id=device_id)}", headers={"x-hwid": "phone"})
+    if suffix.endswith("revoke"):
+        assert response.status_code == 403
+    else:
+        assert (response.status_code, response.text) == (200, "disabled")
+    db.expire_all()
+    assert device.user.status == UserStatus.disabled
+    assert device.user.subscription_token == (None if legacy else token)
+    assert _device_response(device) == before
+
+
+def test_link_generation_revocation_precedes_disabled(db):
+    """При одновременном отзыве и выключении раскрывается только отзыв."""
+    from app.db import crud
+    from app.models.user import UserStatus
+
+    owner = _device(db).user
+    generation = crud._LinkGeneration.capture(owner)
+    with Session(db.get_bind()) as other:
+        changed = _device(other).user
+        changed.status = UserStatus.disabled
+        changed.sub_revoked_at = datetime.utcnow()
+        changed.subscription_token = "new-generation"
+        other.commit()
+    with pytest.raises(crud.SubscriptionChanged):
+        generation.lock_and_check(db, owner)
+
+
+def test_web_reset_disabled_keeps_current_key_and_devices(client, db):
+    """Только условный сброс кабинета запрещён для выключенной подписки."""
+    from app.models.user import UserStatus
+
+    device = _device(db)
+    device.user.status = UserStatus.disabled
+    device.user.subscription_token = "current"
+    db.commit()
+    response = client.post("/api/user/owner/revoke_sub_if_enabled")
+    assert response.status_code == 409
+    db.expire_all()
+    assert device.user.subscription_token == "current"
+    assert device.status == "active"
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_info_returns_live_status_and_omits_disabled_credentials(client, db, disabled):
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserStatus
+    from app.utils.jwt import create_subscription_token
+
+    device = _device(db)
+    token = create_subscription_token("owner")
+    device.user.subscription_token = token
+    device.user.status = UserStatus.disabled if disabled else UserStatus.active
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    db.commit()
+    response = client.get(f"/sub/{token}/info")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == ("disabled" if disabled else "active")
+    if disabled:
+        assert data["links"] == [] and data["proxies"] == {} and not data["subscription_url"]
+        assert token not in response.text
+    else:
+        assert data["proxies"] and token in data["subscription_url"]
+
+
+def test_web_reset_enabled_returns_no_content(client, db, routes, monkeypatch):
+    from app.db.models import Proxy
+    from app.models.proxy import ProxyTypes
+
+    user_route, _ = routes
+    monkeypatch.setattr(user_route.xray, "operations", MagicMock(), raising=False)
+    device = _device(db)
+    device.user.subscription_token = "current"
+    db.add(
+        Proxy(
+            user_id=device.user_id,
+            type=ProxyTypes.VLESS,
+            settings={"id": "35e4e39c-7d5c-4f4b-8b71-558e4f37ff53", "flow": ""},
+        )
+    )
+    db.commit()
+    response = client.post("/api/user/owner/revoke_sub_if_enabled")
+    assert (response.status_code, response.content) == (204, b"")
+    db.expire_all()
+    assert device.user.subscription_token != "current"
+    assert device.status == "revoked"
+
+
+def test_disable_and_restore_device_statuses_preserve_history(db, monkeypatch):
+    """При выключении привязки скрыты, затем ранняя занимает место."""
+    from app.db import crud
+    from app.db.models import User, UserDevice
+    from app.models.user import UserModify, UserStatusModify
+    from app.subscription import bot_settings
+
+    monkeypatch.setattr(bot_settings, "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": True})
+    owner = db.query(User).filter_by(username="owner").one()
+    phone = _device(db)
+    phone.linked_at = SEEN + timedelta(minutes=5)
+    earlier = UserDevice(user=owner, hwid="tablet", status="limited", first_seen=SEEN, linked_at=SEEN, last_seen=SEEN)
+    unlinked = UserDevice(user=owner, hwid="old", status="unlinked", first_seen=SEEN, last_seen=SEEN)
+    db.add_all([earlier, unlinked])
+    db.commit()
+    phone_seen = phone.last_seen
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    assert (phone.status, earlier.status, unlinked.status) == ("disabled", "disabled", "unlinked")
+    assert phone.last_seen == phone_seen and earlier.last_seen == SEEN
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.active))
+    assert (earlier.status, phone.status, unlinked.status) == ("active", "limited", "unlinked")
+    assert phone.last_seen == phone_seen and earlier.last_seen == SEEN
+
+
+def test_reset_traffic_preserves_disabled_status(db):
+    """Сброс расхода не включает выключенного пользователя."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserStatus
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.status = UserStatus.disabled
+    db.commit()
+    crud.reset_user_data_usage(db, owner)
+    assert owner.status == UserStatus.disabled
+
+
+def test_mass_enable_restores_only_corresponding_batch_and_not_individually_disabled(db, monkeypatch):
+    """Повтор и индивидуальная блокировка не включают чужие устройства."""
+    from app.db import crud
+    from app.db.models import User, UserDevice
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+    from app.subscription import bot_settings
+
+    monkeypatch.setattr(bot_settings, "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": True})
+    first = db.query(User).filter_by(username="owner").one()
+    second = db.query(User).filter_by(username="foreign").one()
+    already = User(username="already", status=UserStatus.disabled)
+    db.add_all([already, UserDevice(user=already, hwid="already", status="disabled")])
+    db.commit()
+    crud.disable_all_active_users(db)
+    assert first.status == second.status == already.status == UserStatus.disabled
+    crud.update_user(db, first, UserModify(status=UserStatusModify.disabled))
+    crud.activate_all_disabled_users(db)
+    assert first.status == already.status == UserStatus.disabled
+    assert second.status == UserStatus.active
+    assert _device(db).status == "disabled"
+    crud.activate_all_disabled_users(db)
+    assert first.status == already.status == UserStatus.disabled
+
+
+def test_preserve_disabled_updates_future_expiry_without_enabling(db):
+    """Продление с preserve_disabled не отменяет ручное выключение."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.subscription_token = "original-key"
+    db.commit()
+    owner_id = owner.id
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    until = int((datetime.utcnow() + timedelta(days=30)).timestamp())
+    for _ in range(2):
+        crud.update_user(db, owner, UserModify(status=UserStatusModify.active, expire=until, preserve_disabled=True))
+        db.expire_all()
+        saved = db.query(User).filter_by(username="owner").one()
+        assert saved.id == owner_id
+        assert saved.subscription_token == "original-key"
+        assert saved.sub_revoked_at is None
+        assert saved.status == UserStatus.disabled
+        assert saved.expire == until
+        assert _device(db).status == "disabled"
+
+
+def test_create_device_is_rejected_when_owner_disabled(db):
+    """Прямое создание не обходит выключенную подписку."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserDeviceCreate, UserStatus
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.status = UserStatus.disabled
+    db.commit()
+    with pytest.raises(crud.SubscriptionDisabled):
+        crud.create_user_device(db, owner, UserDeviceCreate(hwid="new"))
+    assert crud.get_user_device_by_hwid(db, owner, "new") is None
+
+
+def test_transition_is_rolled_back_with_outer_transaction(db):
+    """При ошибке вызывающей транзакции статусы откатываются вместе."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled), commit=False)
+    assert _device(db).status == "disabled"
+    db.rollback()
+    assert owner.status == UserStatus.active
+    assert _device(db).status == "active"
+
+
+@pytest.mark.parametrize("hard_mode, expected", [(True, ["active", "limited"]), (False, ["active", "active"])])
+def test_restore_respects_current_device_limit_mode(db, monkeypatch, hard_mode, expected):
+    """После отключения используются текущие лимит и режим."""
+    from app.db import crud
+    from app.db.models import User, UserDevice
+    from app.models.user import UserModify, UserStatusModify
+    from app.subscription import bot_settings
+
+    monkeypatch.setattr(bot_settings, "resolve_bot_settings", lambda _user: {"sub_device_limit_hard_mode": hard_mode})
+    owner = db.query(User).filter_by(username="owner").one()
+    second = UserDevice(
+        user=owner, hwid="second", status="limited", first_seen=SEEN + timedelta(minutes=2), last_seen=SEEN
+    )
+    db.add(second)
+    db.commit()
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.active))
+    assert [_device(db).status, second.status] == expected
+
+
+def test_preserve_disabled_keeps_mass_operation_membership(db):
+    """Продление выключенного массово пользователя не меняет основание."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    crud.disable_all_active_users(db)
+    operation = owner.mass_disable_operation
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.active, expire=2147483647, preserve_disabled=True))
+    assert owner.mass_disable_operation == operation
+
+
+def test_mass_enable_does_not_restore_older_operation_after_latest_is_cancelled(db):
+    """Повтор массового включения не откатывает более раннюю операцию."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    first = db.query(User).filter_by(username="owner").one()
+    second = db.query(User).filter_by(username="foreign").one()
+    second.status = UserStatus.disabled
+    db.commit()
+    crud.disable_all_active_users(db)
+    crud.activate_all_disabled_users(db)
+    crud.update_user(db, first, UserModify(status=UserStatusModify.disabled))
+    crud.update_user(db, second, UserModify(status=UserStatusModify.active))
+    crud.disable_all_active_users(db)
+    crud.update_user(db, second, UserModify(status=UserStatusModify.disabled))
+    crud.activate_all_disabled_users(db)
+    crud.activate_all_disabled_users(db)
+    assert first.status == second.status == UserStatus.disabled
+
+
+def test_activating_expired_user_keeps_user_expired(db):
+    """Включение устройства не должно продлевать истёкший срок."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.expire = int((datetime.utcnow() - timedelta(days=1)).timestamp())
+    db.commit()
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.active))
+    assert owner.status == UserStatus.expired
+
+
+def test_repeated_mass_disable_does_not_replace_open_batch(db):
+    """Новая подписка после массового отключения не изменяет незавершённый пакет."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserStatus
+
+    first = db.query(User).filter_by(username="owner").one()
+    second = db.query(User).filter_by(username="foreign").one()
+    second.status = UserStatus.disabled
+    db.commit()
+    crud.disable_all_active_users(db)
+    operation = first.mass_disable_operation
+    second.status = UserStatus.active
+    db.commit()
+    crud.disable_all_active_users(db)
+    assert second.status == UserStatus.active
+    assert first.mass_disable_operation == operation
+    crud.activate_all_disabled_users(db)
+    assert first.status == second.status == UserStatus.active
+
+
+def test_mass_enable_does_not_restore_user_moved_to_other_admin(db):
+    """Администратор не включает пользователя, который ему больше не принадлежит."""
+    from app.db import crud
+    from app.db.models import Admin, User
+    from app.models.user import UserStatus
+
+    first = db.query(User).filter_by(username="owner").one()
+    admin_a = Admin(username="admin-a")
+    admin_b = Admin(username="admin-b")
+    first.admin = admin_a
+    db.add_all([admin_a, admin_b])
+    db.commit()
+    crud.disable_all_active_users(db, admin_a)
+    first.admin = admin_b
+    db.commit()
+    crud.activate_all_disabled_users(db, admin_a)
+    assert first.status == UserStatus.disabled
+
+
+def test_activating_next_plan_does_not_enable_disabled_user(db):
+    """Смена отложенного тарифа не отменяет административную блокировку."""
+    from app.db import crud
+    from app.db.models import NextPlan, User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    crud.update_user(db, owner, UserModify(status=UserStatusModify.disabled))
+    owner.next_plan = NextPlan(data_limit=100, expire=2147483647, add_remaining_traffic=True)
+    db.commit()
+    crud.reset_user_by_next(db, owner)
+    assert owner.status == UserStatus.disabled
+    assert _device(db).status == "disabled"
+
+
+@pytest.mark.parametrize("mass", [False, True])
+def test_traffic_reset_reloads_user_disabled_after_initial_read(db, mass):
+    """Сброс расхода не включает пользователя, выключенного параллельно."""
+    from app.db import crud
+    from app.db.models import User
+    from app.models.user import UserModify, UserStatus, UserStatusModify
+
+    owner = db.query(User).filter_by(username="owner").one()
+    owner.status = UserStatus.limited
+    db.commit()
+    owner_id = owner.id
+    with Session(db.get_bind()) as other:
+        changed = other.get(User, owner_id)
+        crud.update_user(other, changed, UserModify(status=UserStatusModify.disabled))
+    assert owner.status == UserStatus.limited
+    if mass:
+        crud.reset_all_users_data_usage(db)
+    else:
+        crud.reset_user_data_usage(db, owner)
+    assert owner.status == UserStatus.disabled
+
+
+def test_mass_enable_selects_incomplete_operation_when_timestamps_match(db):
+    from app.db import crud
+    from app.db.models import MassDisableOperation, User
+    from app.models.user import UserStatus
+
+    owner = db.query(User).filter_by(username="owner").one()
+    stamp = datetime(2026, 1, 1)
+    db.add_all(
+        [
+            MassDisableOperation(id="z", created_at=stamp, completed=True),
+            MassDisableOperation(id="a", created_at=stamp, completed=False),
+        ]
+    )
+    owner.status = UserStatus.disabled
+    owner.mass_disable_operation = "a"
+    owner.mass_disable_previous_status = "active"
+    db.commit()
+    crud.activate_all_disabled_users(db)
+    assert owner.status == UserStatus.active

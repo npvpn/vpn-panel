@@ -1651,6 +1651,10 @@ html:has([data-ios-setup]) {
     font-size: 16px;
 }
 
+.device-count--neutral {
+    color: var(--text-secondary);
+}
+
 .platform-btn:not(.platform-btn--active):hover {
     background-color: var(--surface-2);
 }
@@ -1884,6 +1888,11 @@ html:has([data-ios-setup]) {
     background: var(--surface-2);
 }
 
+.empty-devices .state-fallback__icon {
+    margin-bottom: 0;
+    background: var(--surface-2);
+}
+
 .state-fallback__title {
     margin: 0 0 8px;
     font-family: var(--font-family);
@@ -1901,6 +1910,12 @@ html:has([data-ios-setup]) {
     line-height: 143%;
     letter-spacing: -0.04em;
     color: var(--text-secondary);
+}
+
+.state-fallback__text--disabled {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 150%;
 }
 
 /* кнопка заглушки — как на ПК и на мобилке (у остальных кнопок там 40 и 12) */

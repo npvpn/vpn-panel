@@ -109,13 +109,15 @@ def test_defaults_have_empty_chat_fields():
         assert getattr(BotSettingsPayload(), key) == ""
 
 
-def _response_headers(bot_settings: dict, *, revoked: bool = False, interval: int = 12) -> dict:
+def _response_headers(
+    bot_settings: dict, *, revoked: bool = False, interval: int = 12, suffix: str = "/v2ray-json"
+) -> dict:
     from types import SimpleNamespace
 
     from app.subscription.subscription_service import build_subscription_response_headers
 
     return build_subscription_response_headers(
-        request=SimpleNamespace(url="http://h:8001/sub/TOKEN/v2ray-json?x=1"),
+        request=SimpleNamespace(url=f"http://h:8001/sub/TOKEN{suffix}?x=1"),
         user=SimpleNamespace(username="u1"),
         bot_settings={
             "sub_profile_url": "",
@@ -153,8 +155,11 @@ def test_response_headers_take_profile_update_interval_from_panel():
     assert _response_headers({}, interval=7)["profile-update-interval"] == "7"
 
 
-@pytest.mark.parametrize(("revoked", "mode", "has_chat"), [(False, "menu", True), (True, "telegram", False)])
-def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mode, has_chat):
+@pytest.mark.parametrize(
+    ("revoked", "disabled", "mode", "has_chat"),
+    [(False, False, "menu", True), (True, False, "telegram", False), (False, True, "menu", True)],
+)
+def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, disabled, mode, has_chat):
     import sys
     import types
     from types import SimpleNamespace
@@ -180,7 +185,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     dbuser = SimpleNamespace(
         bot=SimpleNamespace(source_bot_id=7, title="  Test VPN  "),
         username="test",
-        status="active",
+        status="disabled" if disabled else "active",
         used_traffic=42,
         data_limit=None,
         expire=None,
@@ -206,7 +211,8 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
         assert ctx["support"]["chat"]["bot_id"] == 7
 
     assert ctx["user"].username == "test"
-    if revoked:
+    if revoked or disabled:
+        assert ctx["user"].status == (None if revoked else "disabled")
         assert not hasattr(ctx["user"], "subscription_url")
         assert not hasattr(ctx["user"], "subscription_token")
         assert not hasattr(ctx["user"], "links")
@@ -216,3 +222,14 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     else:
         assert ctx["user"] is dbuser
         assert ctx["devices"] == [device]
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/v2ray-json", "/clash"])
+def test_profile_link_opens_html_even_for_explicit_client_format(suffix):
+    headers = _response_headers({}, suffix=suffix)
+    assert headers["profile-web-page-url"] == f"http://h:8001/sub/TOKEN{'/' if suffix == '/' else ''}?x=1"
+
+
+def test_explicit_profile_link_takes_precedence_over_token_route():
+    url = "https://cab.example/profile"
+    assert _response_headers({"sub_profile_url": url})["profile-web-page-url"] == url

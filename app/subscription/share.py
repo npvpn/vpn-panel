@@ -159,6 +159,7 @@ def generate_subscription(
     subset: AddressContext | None = None,
     bs_usage_suffix: Callable[[], str] | None = None,
     torrent: TorrentContext | None = None,
+    disabled: bool = False,
 ) -> str:
     bs = bs or BsContext.empty()
     torrent = torrent or TorrentContext.empty()
@@ -216,11 +217,14 @@ def generate_subscription(
     incy_v2ray_mode = config_format == "incy" and render_format == "v2ray"
 
     # Special handling for inactive tokens: placeholder nodes for V2Ray/INCY
-    if render_format in ("v2ray", "v2ray-json") and (revoked or expired or unsupported_client or device_limited_hard):
+    if render_format in ("v2ray", "v2ray-json") and (
+        revoked or disabled or expired or unsupported_client or device_limited_hard
+    ):
         from app.subscription.sub_stub import build_v2ray_status_stub, pick_status_stub_text_list
 
         text_list = pick_status_stub_text_list(
             revoked=revoked,
+            disabled=disabled,
             expired=expired,
             device_limited_hard=device_limited_hard,
             unsupported_client=unsupported_client,

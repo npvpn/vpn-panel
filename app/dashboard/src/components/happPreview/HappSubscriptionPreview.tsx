@@ -53,6 +53,9 @@ export const HappScenarioSelect: FC<ScenarioSelectProps> = ({
         <option value="expired">
           {t("panelSettings.previewScenarioExpired")}
         </option>
+        <option value="disabled">
+          {t("panelSettings.previewScenarioDisabled")}
+        </option>
         <option value="revoked">
           {t("panelSettings.previewScenarioRevoked")}
         </option>

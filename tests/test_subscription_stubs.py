@@ -103,3 +103,11 @@ def test_build_v2ray_status_stub_empty_v2ray_returns_empty_base64():
 
 def test_build_v2ray_status_stub_empty_v2ray_json_returns_empty_array():
     assert build_v2ray_status_stub([], "v2ray-json", as_base64=False) == "[]"
+
+
+def test_disabled_stub_precedes_expired_and_follows_revoked():
+    """Выключенная подписка имеет собственную заглушку с заданным приоритетом."""
+    settings = {**STUB_SETTINGS, "sub_disabled_server_text": ["Выключена"]}
+    common = dict(expired=True, disabled=True, device_limited_hard=True, unsupported_client=True, settings=settings)
+    assert pick_status_stub_text_list(revoked=False, **common) == ["Выключена"]
+    assert pick_status_stub_text_list(revoked=True, **common) == STUB_SETTINGS["sub_revoked_server_text"]

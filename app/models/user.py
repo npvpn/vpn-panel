@@ -227,6 +227,7 @@ class UserModify(User):
         default=None, min_length=1, description="Require the current owner before applying this update."
     )
     status: UserStatusModify = None
+    preserve_disabled: bool = False
     data_limit_reset_strategy: UserDataLimitResetStrategy = None
     bs_extra: int | None = Field(
         default=None,

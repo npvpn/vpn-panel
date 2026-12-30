@@ -1118,3 +1118,22 @@ def test_legacy_user_render_keeps_old_location_without_exposing_it_to_external_b
 
     assert len(render(None, True)) == 1
     assert not render("outside_bot", False)
+
+
+@pytest.mark.parametrize("config_format", ["v2ray-json", "incy"])
+def test_disabled_profile_does_not_inherit_file_endpoints(sub_user, monkeypatch, config_format):
+    """Файловый шаблон оператора может содержать дополнительные рабочие серверы."""
+    monkeypatch.setattr(panel_config, "USE_CUSTOM_JSON_DEFAULT", True)
+    template = {"outbounds": [{"tag": "operator", "settings": {"address": "operator.example.com"}}]}
+    monkeypatch.setattr(V2rayJsonConfig, "_file_template", lambda _self: template)
+    active = share.generate_subscription(user=sub_user, config_format=config_format, as_base64=False, reverse=False)
+    assert "operator.example.com" in active
+    payload = share.generate_subscription(
+        user=sub_user, config_format=config_format, as_base64=False, reverse=False, disabled=True
+    )
+    assert "operator.example.com" not in payload
+    profiles = json.loads(payload)
+    assert profiles
+    for profile in profiles:
+        (stub,) = profile["outbounds"]
+        assert stub["settings"]["vnext"][0]["address"] == JSON_STUB_ADDRESS

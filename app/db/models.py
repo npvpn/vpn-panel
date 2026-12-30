@@ -219,6 +219,15 @@ class XrayTemplateVersion(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class MassDisableOperation(Base):
+    __tablename__ = "mass_disable_operations"
+
+    id = Column(String(36), primary_key=True)
+    admin_id = Column(Integer, ForeignKey("admins.id", ondelete="CASCADE"), nullable=True, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    completed = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -250,6 +259,10 @@ class User(Base):
     subscription_token = Column(String(256), nullable=True, default=None)
     subscription_url_prefix_override: Mapped[str | None] = mapped_column(String(512))
     subscription_bot_transfer_id: Mapped[str | None] = mapped_column(String(36))
+    device_merge_target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mass_disable_operation: Mapped[str | None] = mapped_column(String(36), index=True)
+    mass_disable_started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    mass_disable_previous_status: Mapped[str | None] = mapped_column(String(16))
     bot_id = Column(Integer, ForeignKey("bots.id"), nullable=True, index=True)
     legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     bot = relationship("Bot", back_populates="users")

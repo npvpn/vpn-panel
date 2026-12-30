@@ -3,6 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from fastapi import Request
 
@@ -59,6 +60,7 @@ class SubscriptionRenderContext:
     subset: AddressContext
     response_headers: dict[str, str]
     user_id: int
+    is_disabled: bool = False
 
 
 def _version_gte(version_str: str, min_version: str) -> bool:
@@ -86,12 +88,15 @@ def resolve_announce_text(
     bot_settings: dict,
     get_user_note: Callable[[UserResponse, str], str],
     torrent: TorrentContext | None = None,
+    is_disabled: bool = False,
 ) -> str:
     # Приоритет announce совпадает с историческим поведением роутера.
     torrent = torrent or TorrentContext.empty()
     announce_text = get_user_note(user, str(bot_settings["sub_client_note"])) or ""
     if is_revoked and str(bot_settings["sub_revoked_announce_text"]).strip():
         return get_user_note(user, bot_settings["sub_revoked_announce_text"])
+    if is_disabled:
+        return get_user_note(user, str(bot_settings.get("sub_disabled_announce_text") or ""))
     if is_expired and str(bot_settings["sub_expired_announce_text"]).strip():
         return get_user_note(user, bot_settings["sub_expired_announce_text"])
     if device_limited and str(bot_settings["sub_device_limit_announce_text"]).strip():
@@ -103,6 +108,15 @@ def resolve_announce_text(
     if bs.has_blocks and str(bot_settings["sub_bs_limit_announce_text"]).strip():
         return get_user_note(user, bot_settings["sub_bs_limit_announce_text"])
     return announce_text
+
+
+def _profile_page_url(request_url: str, token: str) -> str:
+    """У ссылки с явным форматом нет HTML-ветки. Сохраняем префикс прокси и параметры."""
+    url = urlsplit(request_url)
+    parent, _, suffix = url.path.rstrip("/").rpartition("/")
+    if suffix and unquote(parent.rsplit("/", 1)[-1]) == token:
+        return url._replace(path=parent).geturl()
+    return request_url
 
 
 def build_subscription_response_headers(
@@ -125,7 +139,7 @@ def build_subscription_response_headers(
     # Единая сборка subscription-заголовков для обоих /sub эндпоинтов.
     headers = {
         "content-disposition": build_content_disposition(user.username),
-        "profile-web-page-url": bot_settings["sub_profile_url"] or str(request.url),
+        "profile-web-page-url": bot_settings["sub_profile_url"] or _profile_page_url(str(request.url), token),
         "support-url": resolve_support_url_header(bot_settings, str(request.url), token, revoked=is_revoked),
         "profile-title": encode_title(bot_settings["sub_profile_title"]),
         "announce": encode_title(announce_text),

@@ -120,7 +120,7 @@ def save_panel_settings(db: Session, payload: PanelSettingsPayload) -> dict[str,
     row = _panel_settings_row_for_update(db)
     existing = dict(row.data) if row is not None and row.data else {}
     data = payload.model_dump()
-    for key in ("torrent_enabled", "torrent_minutes"):
+    for key in ("torrent_enabled", "torrent_minutes", "sub_disabled_announce_text", "sub_disabled_server_text"):
         if key not in payload.model_fields_set and key in existing:
             data[key] = existing[key]
     if data.get("torrent_enabled"):
