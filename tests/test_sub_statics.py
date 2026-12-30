@@ -135,6 +135,8 @@ def test_styles_linked_separately_with_version(template):
     html = _render(template)
     links = re.findall(r'<link rel="stylesheet" href="/statics/subscription/styles/([\w-]+\.css)\?v=abc123"', html)
     assert links[:4] == ["fonts.css", "variables.css", "components.css", "index.css"]
+    if template in ("index.html", "expired.html"):
+        assert links[4] == "install-apps.css"
     assert "@import" not in (_SUB_DIR / "styles" / "index.css").read_text(encoding="utf-8")
 
 
@@ -149,6 +151,7 @@ def test_scripts_and_images_have_version():
     for path in [
         "scripts/cabinet-link.js",
         "scripts/status-poll.js",
+        "scripts/install-app-layout.js",
         "assets/qr-logo.png",
         "assets/happ.svg",
         "assets/incy.svg",

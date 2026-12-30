@@ -288,20 +288,42 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
         < ios.index("снова войдите в основной")
     )
     assert "happ-instrukciya-720x1280-web.mp4" in ios
-    assert "installButtonLabel(app, link, kind)" in ios
-    assert "kind === 'site'" in ios
-    assert "siteLinkAsIcon(app)" in ios
+    assert 'class="apple-setup__ios-app"' in ios
+    assert 'x-for="link in linksWithUrl(app)"' in ios
+    assert 'x-text="iosInstallLabel(link)"' in ios
+    assert '@click="selectClient(app)"' in ios
+    assert 'x-if="app.id === primaryApp?.id"' in ios
+    assert ios.count("Рекомендуем") == 1
     assert "installButtonLabel" not in macos
     assert "siteLinkAsIcon" not in macos
 
-    assert "Скачайте приложение напрямую" in macos
+    mac_notice = html[html.index('class="mac-install-notice"') : ios_start]
+    assert "Скачайте приложение напрямую" in mac_notice
     assert "happ-desktop/releases/latest/download/Happ.macOS.universal.dmg" in html
     assert "incy-platforms/main/RELEASE.json" in html
-    assert 'href="https://support.apple.com/ru-ru/118283"' in macos
-    assert "Об этом Mac" in macos
+    assert 'href="https://support.apple.com/ru-ru/118283"' in mac_notice
+    assert 'class="mac-picker"' in macos
+    assert "Приложение для Mac" in macos and "Тип приложения" in macos
     assert "macPrimaryOptions" in macos and "macAlternativeOptions" in macos
     assert "option.direct.length" in macos and "option.store.length" in macos
     assert 'x-if="option.officialSite"' in macos
+
+
+def test_ios_key_hint_follows_app_list():
+    html = _render("index.html")
+    ios_start = html.index("""<template x-if="currentPlatform === 'ios'">""")
+    mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
+    ios = html[ios_start:mac_start]
+    key_card = html.split('<h3 class="setup-card__title">Добавьте ключ</h3>', 1)[1].split("</section>", 1)[0]
+    hint = re.search(r'<details class="setup-card__ios-key-hint">(.*?)</details>', ios, re.S)
+    assert hint is not None
+    assert ios.index('class="apple-setup__ios-apps"') < ios.index("</ul>") < hint.start()
+    assert "setup-card__ios-key-hint" not in key_card
+    assert "<summary>" in hint[1]
+    assert "Happ Plus перестал открываться?" in hint[1]
+    assert "Установите другое приложение из списка выше и добавьте в него текущий ключ." in hint[1]
+    assert "удалите неиспользуемое подключение в разделе «Устройства»." in hint[1]
+    assert "<button" not in hint[1] and "<a " not in hint[1]
 
 
 @pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
@@ -321,36 +343,18 @@ def test_subscription_mac_download_behavior():
     assert result.returncode == 0, result.stderr
 
 
-def _assert_install_chip_bindings(html: str) -> None:
-    assert 'x-for="link in installButtons(app)"' in html
-    assert 'x-data="{ kind: installLinkKind(link.url) }"' in html
-    assert ':href="link.url"' in html
-    assert ':href="siteLinkAsIcon(app).url"' in html
-
-    link_start = html.index('class="app-chip app-chip--platform"')
-    link = html[link_start : html.index("</a>", link_start)]
-    file_block = link[link.index("kind === 'file'") : link.index("kind === 'site'")]
-    site_block = link[link.index("kind === 'site'") :]
-
-    assert "getAppIcon(app)" in link
-    assert "installButtonLabel(app, link, kind)" in link
-    assert "selectClient(app)" in link
-    assert "M12 3v12" in file_block
-    assert "M12 3v12" not in site_block
-
-
-def test_platform_chips_keep_store_look_and_mark_file_downloads():
-    """NPVPN-2528: название клиента и действие находятся в одной ссылке."""
+def test_platform_app_rows_group_links_and_mark_file_downloads():
     html = _render("index.html")
-    marker = "x-if=\"primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'\""
+    marker = "['android', 'windows'].includes(currentPlatform)"
     primary_start = html.index(marker)
     download_card = html.rfind("Скачайте приложение", 0, primary_start)
     assert download_card != -1
     section = html[primary_start : html.index("Добавьте ключ", primary_start)]
-    alternatives_at = section.index("Также подойдут")
-
-    _assert_install_chip_bindings(section[:alternatives_at])
-    _assert_install_chip_bindings(section[alternatives_at:])
+    assert 'class="install-app-row"' in section
+    assert 'x-for="link in appRowLinks(app)"' in section
+    assert ':href="link.url"' in section
+    assert '@click="selectClient(app)"' in section
+    assert "M5 17.5H15" in section
 
 
 @pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")

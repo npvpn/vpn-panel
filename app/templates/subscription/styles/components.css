@@ -807,16 +807,12 @@
     overflow-wrap: anywhere;
 }
 
-.apple-setup__field + .apple-setup__field,
-.apple-setup__menu li + li {
+.apple-setup__field + .apple-setup__field {
     border-top: 1px solid var(--border);
 }
 
 .apple-setup__field dt,
-#ios-region-guide .apple-setup__separator p,
-.apple-setup__menu-description,
-.apple-setup__menu-caption,
-.apple-setup__processor p {
+#ios-region-guide .apple-setup__separator p {
     color: var(--text-secondary);
 }
 
@@ -861,8 +857,7 @@
     margin: 8px 0 0;
 }
 
-#ios-region-guide .apple-setup__separator p,
-.apple-setup__processor p {
+#ios-region-guide .apple-setup__separator p {
     font-size: 14px;
     font-weight: 400;
     line-height: 1.43;
@@ -878,12 +873,9 @@
     transform: translateY(-2px) rotate(45deg);
 }
 
-.apple-setup__chevron--open {
+.apple-setup__chevron--open,
+.setup-card__ios-key-hint[open] .apple-setup__chevron {
     transform: translateY(2px) rotate(-135deg);
-}
-
-.apple-setup__mac-app {
-    width: 100%;
 }
 
 .apple-setup__app-name {
@@ -899,6 +891,102 @@
     border-radius: 6px;
 }
 
+.apple-setup__ios-apps {
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.apple-setup__ios-app {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 13px;
+    padding-block: 16px;
+}
+
+.apple-setup__ios-app + .apple-setup__ios-app {
+    border-top: 1px solid var(--border);
+}
+
+.apple-setup__ios-app:first-of-type {
+    padding-block-start: 0;
+}
+
+.apple-setup__ios-app:last-of-type {
+    padding-block-end: 0;
+}
+
+.apple-setup__ios-app .apple-setup__app-name {
+    min-width: 0;
+    font-size: 16px;
+    line-height: 20px;
+    overflow-wrap: anywhere;
+}
+
+.apple-setup__ios-app .app-chip__icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 22%;
+}
+
+.apple-setup__ios-app-details {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.apple-setup__ios-recommendation {
+    color: var(--text-secondary);
+    font-size: 14px;
+    font-weight: 400;
+}
+
+.apple-setup__ios-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.btn-secondary.apple-setup__ios-link {
+    height: 40px;
+    padding: 8px 12px;
+    background-color: color-mix(in srgb, var(--control-secondary-bg), var(--control-secondary-content) 5%);
+    font-size: 14px;
+    line-height: 24px;
+    text-decoration: none;
+}
+
+.btn-secondary.apple-setup__ios-link:hover,
+.btn-secondary.apple-setup__ios-link:focus-visible {
+    background-color: color-mix(in srgb, var(--control-secondary-hover-bg), var(--control-secondary-content) 5%);
+}
+
+.btn-secondary.apple-setup__ios-link:active {
+    background-color: var(--control-secondary-pressed-bg);
+}
+
+.apple-setup__ios-link:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+}
+
+@media (min-width: 640px) {
+    .apple-setup__ios-app {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+    }
+
+    .apple-setup__ios-links {
+        justify-content: flex-end;
+    }
+}
+
 .apple-setup__site-link {
     display: inline-flex;
     flex-shrink: 0;
@@ -909,154 +997,11 @@
     color: var(--blue);
 }
 
-.apple-setup__mac-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 16px;
-    margin-top: 8px;
-}
-
-.apple-setup__download,
-.apple-setup__store-link,
-.apple-setup__inline-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    text-decoration: none;
-}
-
-.apple-setup__download,
-.apple-setup__store-link,
-.apple-setup__menu-link {
-    min-height: 40px;
-    font: 500 14px/1.43 var(--font-family);
-}
-
-.apple-setup__download {
-    box-sizing: border-box;
-    width: fit-content;
-    padding: 8px 16px;
-    border: 0;
-    border-radius: 12px;
-    background: var(--surface);
-    color: var(--text-primary);
-    cursor: pointer;
-    transition: background-color .15s;
-}
-
-.apple-setup__download:hover {
-    background: var(--download-button-hover-bg);
-}
-
-.apple-setup__store-link,
-.apple-setup__inline-link,
-.apple-setup__menu-link {
-    color: var(--blue);
-}
-
-.apple-setup__menu,
-.apple-setup__menu ul {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-}
-
-.apple-setup__menu {
-    box-sizing: border-box;
-    width: 100%;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    background: var(--surface);
-}
-
-.apple-setup__download-menu {
-    margin-top: 8px;
-}
-
-.apple-setup__menu-link {
-    box-sizing: border-box;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    width: 100%;
-    padding: 8px 16px;
-    text-decoration: none;
-    transition: background-color .15s;
-}
-
-.apple-setup__menu-link:hover {
-    background-color: var(--mac-menu-hover-bg);
-}
-
 .apple-setup__toggle:focus-visible,
 .apple-setup__copy:focus-visible,
-.apple-setup__download:focus-visible,
-.apple-setup__site-link:focus-visible,
-.apple-setup__menu-link:focus-visible {
+.apple-setup__site-link:focus-visible {
     outline: 2px solid var(--blue);
     outline-offset: 2px;
-}
-
-.apple-setup__menu-link:focus-visible {
-    outline-offset: -2px;
-}
-
-.apple-setup__menu-link svg,
-.apple-setup__processor svg,
-.apple-setup__store-link svg {
-    flex-shrink: 0;
-}
-
-.apple-setup__menu-caption {
-    margin: 0;
-    padding: 12px 16px 4px;
-    font-size: 14px;
-    font-weight: 400;
-}
-
-.apple-setup__menu-description {
-    display: block;
-    margin-top: 2px;
-    font-weight: 400;
-}
-
-.apple-setup__processor {
-    display: flex;
-    gap: 8px;
-    padding: 12px 16px;
-    border-top: 1px solid var(--border);
-    font-size: 14px;
-    line-height: 1.43;
-}
-
-.apple-setup__processor p {
-    margin: 4px 0 0;
-}
-
-@media (min-width: 640px) {
-    .apple-setup__mac-actions--store-menu {
-        display: grid;
-        grid-template-columns: auto minmax(0, 1fr);
-        justify-items: start;
-    }
-
-    .apple-setup__store-menu {
-        width: fit-content;
-        max-width: 100%;
-        grid-row: 2;
-        grid-column: 1;
-    }
-
-    .apple-setup__mac-actions--has-download .apple-setup__store-menu {
-        grid-column: 2;
-    }
-
-    .apple-setup__download-menu {
-        max-width: 448px;
-    }
 }
 
 .terminal-code {
@@ -1110,6 +1055,55 @@
     align-items: stretch;
     gap: 4px;
     width: 100%;
+}
+
+html:has([data-ios-setup]) {
+    scrollbar-gutter: stable;
+    overflow-anchor: none;
+}
+
+.setup-card__ios-key-hint {
+    align-self: stretch;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+    color: color-mix(in srgb, var(--text-secondary) 80%, var(--text-primary));
+    font-size: 14px;
+    line-height: 20px;
+}
+
+.setup-card__ios-key-hint > summary {
+    display: flex;
+    min-height: 40px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-weight: 500;
+    list-style: none;
+    cursor: pointer;
+}
+
+.setup-card__ios-key-hint > summary::-webkit-details-marker {
+    display: none;
+}
+
+.setup-card__ios-key-hint > summary:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+}
+
+.setup-card__ios-key-hint-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.setup-card__ios-key-hint p {
+    margin: 0;
+    font-size: inherit;
+    font-weight: 400;
+    line-height: inherit;
+    letter-spacing: inherit;
 }
 
 .setup-card .primary-btn,
