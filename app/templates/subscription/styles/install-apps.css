@@ -1,0 +1,296 @@
+.install-app-list,
+.mac-picker ul {
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.install-app-row {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 12px;
+    padding-block: 16px;
+}
+
+.install-app-row:first-child,
+.install-app-row:first-of-type {
+    padding-top: 0;
+}
+
+.install-app-row:last-child,
+.install-app-row:last-of-type {
+    padding-bottom: 0;
+}
+
+.install-app-row + .install-app-row,
+.mac-picker li + li {
+    border-top: 1px solid var(--border);
+}
+
+.install-app-identity {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+    font: 600 16px/20px var(--font-family);
+    overflow-wrap: anywhere;
+}
+
+.install-app-identity > span {
+    display: flex;
+    flex-shrink: 0;
+}
+
+.install-app-identity img {
+    width: 48px;
+    height: 48px;
+    border-radius: 22%;
+}
+
+.install-app-identity small,
+.mac-picker-link small {
+    display: block;
+    margin-top: 4px;
+    color: var(--text-secondary);
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 20px;
+}
+
+.install-app-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.btn-secondary.install-app-button {
+    min-width: 80px;
+    height: 40px;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 16px;
+    background-color: color-mix(in srgb, var(--control-secondary-bg), var(--control-secondary-content) 5%);
+    font: 600 12px/133% var(--font-family);
+    letter-spacing: -0.04em;
+    text-decoration: none;
+}
+
+.btn-secondary.install-app-button:hover,
+.btn-secondary.install-app-button[aria-expanded='true'] {
+    background-color: color-mix(in srgb, var(--control-secondary-hover-bg), var(--control-secondary-content) 5%);
+}
+
+.btn-secondary.install-app-button:active {
+    background-color: var(--control-secondary-pressed-bg);
+}
+
+.install-app-button:focus-visible,
+.mac-picker-close:focus-visible,
+.mac-picker-link:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+}
+
+.install-app-icon {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    color: #676b73;
+}
+
+[data-theme='dark'] .install-app-icon {
+    color: var(--text-secondary);
+}
+
+.install-app-button[aria-expanded='true'] .install-app-icon--chevron {
+    transform: rotate(180deg);
+}
+
+.mac-install-notice {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 20px 24px;
+    border-radius: 24px;
+    background: var(--surface-2);
+}
+
+.mac-install-notice p {
+    margin: 0;
+    font-size: 14px;
+    line-height: 20px;
+    letter-spacing: -0.02em;
+}
+
+.mac-install-notice p + p {
+    margin-top: 4px;
+}
+
+.mac-install-notice-secondary {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
+.mac-install-notice a {
+    color: var(--blue);
+    text-decoration: none;
+}
+
+.mac-install-notice a:hover {
+    text-decoration: underline;
+}
+
+.mac-picker-anchor {
+    position: relative;
+}
+
+.mac-picker {
+    position: fixed;
+    inset: auto 0 0;
+    box-sizing: border-box;
+    width: 100vw;
+    max-width: none;
+    max-height: 75dvh;
+    margin: 0;
+    padding: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 0;
+    border-radius: 20px 20px 0 0;
+    background: var(--surface);
+    color: var(--text-primary);
+}
+
+.mac-picker::backdrop {
+    background: var(--overlay-scrim);
+}
+
+html:has(.mac-picker:modal) {
+    overflow: hidden;
+    scrollbar-gutter: stable;
+}
+
+.mac-picker-body {
+    padding: 12px 16px max(16px, env(safe-area-inset-bottom));
+}
+
+.mac-picker-body:focus {
+    outline: none;
+}
+
+.mac-picker-heading {
+    display: flex;
+    min-height: 32px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 600;
+}
+
+.mac-picker-close {
+    display: grid;
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    place-items: center;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.mac-picker-link {
+    display: flex;
+    min-height: 40px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 0;
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 20px;
+    text-decoration: none;
+}
+
+.mac-picker-link:hover {
+    color: var(--blue);
+}
+
+.mac-picker-link small {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 16px;
+}
+
+.mac-picker:modal .mac-picker-heading {
+    color: var(--content-primary, var(--text-primary));
+    font: 600 20px/120% var(--font-family);
+    letter-spacing: -0.04em;
+}
+
+.mac-picker:modal .mac-picker-link {
+    padding-block: 12px;
+    color: var(--content-primary, var(--text-primary));
+    font: 500 16px/150% var(--font-family);
+    letter-spacing: -0.04em;
+}
+
+.mac-picker:modal .mac-picker-link small {
+    margin-top: 4px;
+    color: var(--content-secondary, var(--text-secondary));
+    font: 500 14px/143% var(--font-family);
+    letter-spacing: -0.04em;
+}
+
+@media (width < 640px) {
+    [data-app-actions-inline] [data-app-row] {
+        flex-flow: row wrap;
+        align-items: center;
+        justify-content: space-between;
+    }
+
+    [data-app-actions] {
+        max-width: 100%;
+    }
+
+    [data-app-actions] .btn-secondary {
+        max-width: 100%;
+        height: auto;
+        min-height: 40px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+
+@media (min-width: 640px) {
+    .install-app-row {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+    }
+
+    .install-app-actions {
+        justify-content: flex-end;
+    }
+
+    .mac-picker {
+        position: absolute;
+        z-index: 20;
+        inset: calc(100% + 6px) 0 auto auto;
+        width: min(280px, calc(100vw - 32px));
+        max-height: min(65dvh, 360px);
+        border-radius: 20px;
+        box-shadow: 0 6px 24px rgb(0 0 0 / 14%);
+    }
+
+    .mac-picker-body {
+        padding: 8px 16px;
+    }
+
+    .mac-picker-heading {
+        display: none;
+    }
+}

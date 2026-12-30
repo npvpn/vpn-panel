@@ -1,7 +1,7 @@
 {# NPVPN-2315: одна страница на все состояния подписки. expired/limited/revoked/disabled.html задают
    page_state и включают этот шаблон; без него — обычная страница. #}
 {% set page_state = page_state | default("") %}
-{% from "apple-install.html" import app_install_list, ios_install, mac_install %}
+{% from "apple-install.html" import app_install_list, ios_install, mac_install, mac_notice, platform_app_rows %}
 {% macro copy_key_button(label='Копировать ключ', show_manual_copy=false) %}
   <button type="button" class="text-btn copy-key-btn" @click="copyToClipboard(user.subscription_url{% if show_manual_copy %}, undefined, true{% endif %})">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 3H4V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 7H20V19C20 20.1046 19.1046 21 18 21H10C8.89543 21 8 20.1046 8 19V7Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -33,6 +33,7 @@
     <link rel="stylesheet" href="{{ sub_statics }}styles/variables.css?v={{ static_v }}">
     <link rel="stylesheet" href="{{ sub_statics }}styles/components.css?v={{ static_v }}">
     <link rel="stylesheet" href="{{ sub_statics }}styles/index.css?v={{ static_v }}">
+    <link rel="stylesheet" href="{{ sub_statics }}styles/install-apps.css?v={{ static_v }}">
     <link rel="preload" href="{{ sub_statics }}fonts/inter-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="{{ sub_statics }}fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="icon" href="data:,">
@@ -41,6 +42,7 @@
        не успевал загрузиться — «QRCode is not defined», вместо кода один логотип до перезагрузки. #}
     <script defer src="/statics/vendor/js/qrcode.min.js"></script>
     <script defer src="{{ sub_statics }}scripts/qr-code.js?v={{ static_v }}"></script>
+    <script defer src="{{ sub_statics }}scripts/install-app-layout.js?v={{ static_v }}"></script>
     <script defer src="/statics/vendor/js/alpinejs.js"></script>
     <script defer src="{{ sub_statics }}scripts/cabinet-link.js?v={{ static_v }}"></script>
     {# Смена статуса перезагружает страницу. При достижении или освобождении лимита
@@ -158,6 +160,12 @@
           // ?v= — версия статики (config.subscription_statics_version): поменялась картинка —
           // новый адрес, иначе браузер покажет старую иконку из кэша
           getAppIcon(app) {
+            if (app && (
+              [app.id, app.scheme].some((value) => value?.trim().toLowerCase() === 'wrabbit')
+              || /^wrabbit\b/i.test(app.name?.trim() || '')
+            )) {
+              return '{{ sub_statics }}assets/wrabbit.jpg?v={{ static_v }}';
+            }
             if (this.isHappApp(app)) {
               return '{{ sub_statics }}assets/happ.svg?v={{ static_v }}';
             }
@@ -196,6 +204,10 @@
             return (app?.install || []).filter((link) => link?.url);
           },
 
+          get iosApps() {
+            return [...this.primaryApps, ...this.alternativeApps].filter(app => this.linksWithUrl(app).length);
+          },
+
           // Сайт становится значком, только когда рядом уже есть магазин или файл.
           siteLinkAsIcon(app) {
             const sites = this.linksWithUrl(app).filter((link) => this.installLinkKind(link.url) === 'site');
@@ -217,6 +229,26 @@
               return `Сайт ${name}`;
             }
             return this.downloadLabel(name, link?.region);
+          },
+
+          appRowLinks(app) {
+            const links = this.linksWithUrl(app).map(link => ({ ...link, kind: this.installLinkKind(link.url) }));
+            const labels = { store: 'Google Play', site: 'Сайт', file: 'Скачать' };
+            return links.map(link => ({
+              ...link,
+              label: links.filter(item => item.kind === link.kind).length > 1
+                ? this.downloadLabel(labels[link.kind], link.region)
+                : labels[link.kind],
+            }));
+          },
+
+          iosInstallLabel(link) {
+            const kind = this.installLinkKind(link.url);
+            if (kind === 'file') return this.downloadLabel('Скачать', link.region);
+            if (kind === 'site') return this.downloadLabel('Сайт', link.region);
+            if (link.region === 'ru') return 'Для России';
+            if (link.region === 'global') return 'Другие страны';
+            return this.downloadLabel('App Store', link.region);
           },
 
           openRevokeModal(device) {
@@ -516,7 +548,11 @@ get alternativeApps() {
               direct: direct.map(({ url, arch }) => ({
                 url, label: architectureLabels[arch], description: architectureDescriptions[arch],
               })),
-              store: store.map(({ url, region }) => ({ url, label: this.downloadLabel('App Store', region) })),
+              store: store.sort((a, b) => Number(b.region === 'ru') - Number(a.region === 'ru')).map(({ url, region }) => ({
+                url,
+                label: this.downloadLabel('App Store', region),
+                description: region === 'ru' ? 'Россия' : region === 'global' ? 'Другие страны' : region === 'default' ? '' : region,
+              })),
             };
           },
           get macPrimaryOptions() {
@@ -558,6 +594,18 @@ get alternativeApps() {
           },
           toggleMacMenu(app, type) {
             this.macMenu = this.macMenuOpen(app, type) ? null : { appId: app.id, type };
+          },
+          syncMacPicker(dialog, open) {
+            const mobile = !window.matchMedia('(min-width: 640px)').matches;
+            if (dialog.open && (!open || dialog.matches(':modal') !== mobile)) dialog.close();
+            if (open && !dialog.open) {
+              if (mobile) {
+                dialog.showModal();
+                dialog.querySelector('.mac-picker-body')?.focus({ preventScroll: true });
+              } else {
+                dialog.show();
+              }
+            }
           },
           get statusText() {
             const statuses = {
@@ -735,7 +783,8 @@ get alternativeApps() {
     </script>
   </head>
   <body>
-    <div x-data="subscriptionManager" x-init="init()" x-cloak class="wrapper">
+    <div x-data="subscriptionManager" x-init="init()" x-cloak class="wrapper"
+      :data-ios-setup="currentPage === 'settings' && currentPlatform === 'ios' ? '' : null">
       {# Уведомление вверху экрана поверх всего. Само скрывается через 3 с. #}
       <div class="toast" role="status" :class="{ 'toast--visible': toastVisible }" :inert="toastVisible ? null : ''">
         <svg x-show="toastKind === 'success'" class="toast__icon" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1036,8 +1085,11 @@ get alternativeApps() {
             {# Вкладки платформ (макет NPVPN-2315): серые карточки «Скачайте приложение» и «Добавьте ключ»,
                у TV — две карточки-шага. #}
             <div x-show="selectedOs !== 'QR'" class="setup-steps">
+              <template x-if="selectedOs === 'Mac' && [...macPrimaryOptions, ...macAlternativeOptions].some(option => option.direct.length || option.store.length)">
+                {{ mac_notice() }}
+              </template>
               <template x-if="selectedOs !== 'TV'">
-                <section class="setup-card">
+                <section class="setup-card" x-data="installAppLayout">
                   <h3 class="setup-card__title">Скачайте приложение</h3>
 
                   <template x-if="currentPlatform === 'ios'">
@@ -1047,10 +1099,17 @@ get alternativeApps() {
                     {{ mac_install() }}
                   </template>
 
-                  <template x-if="primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'">
+                  <template x-if="primaryApps.length && !['ios', 'macos', 'android', 'windows', 'linux'].includes(currentPlatform)">
                     <div class="app-chips">
                       {{ app_install_list('primaryApps') }}
                     </div>
+                  </template>
+
+                  <template x-if="['android', 'windows'].includes(currentPlatform)">
+                    {{ platform_app_rows('[...primaryApps, ...alternativeApps]') }}
+                  </template>
+                  <template x-if="currentPlatform === 'linux' && primaryApps.length">
+                    {{ platform_app_rows('primaryApps', false) }}
                   </template>
 
                   {# команда apt — только для .deb: для AppImage, rpm и прочего она ничего не установит #}
@@ -1069,13 +1128,8 @@ get alternativeApps() {
                     </div>
                   </template>
 
-                  <template x-if="alternativeApps.length && !['ios', 'macos', 'androidtv'].includes(currentPlatform)">
-                    <div class="setup-card__group">
-                      <p class="setup-card__label">Также подойдут</p>
-                      <div class="app-chips">
-                        {{ app_install_list('alternativeApps') }}
-                      </div>
-                    </div>
+                  <template x-if="currentPlatform === 'linux' && alternativeApps.length">
+                    {{ platform_app_rows('alternativeApps', false) }}
                   </template>
                 </section>
               </template>
